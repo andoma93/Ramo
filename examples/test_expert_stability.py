@@ -4,10 +4,16 @@ import unittest
 from unittest.mock import patch
 
 from compare_stability import combine
-from expert_stability import measure, options, percentile, schedule
+from expert_stability import CHANGES, measure, options, percentile, schedule
 
 
 class StabilityTests(unittest.TestCase):
+    def test_distinct_prompt_workload_and_policy(self):
+        self.assertEqual(len(CHANGES), 12)
+        self.assertEqual(len(set(CHANGES)), len(CHANGES))
+        self.assertEqual(options("adaptive-6000"),
+                         dict(stream=True, expert_cache_mib=6000, async_experts=False, adaptive_cache=True))
+
     def test_schedule(self):
         steps = list(schedule(4, 512))
         self.assertEqual(len(steps), 21)

@@ -4,7 +4,9 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 
-def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts):
+def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache=False):
+    if type(adaptive_cache) is not bool or (adaptive_cache and not expert_cache_mib):
+        raise ValueError("Adaptive sizing requires a positive local expert cache budget.")
     if (type(expert_cache_mib) is not int
             or (expert_cache_mib != 0 and not 32 <= expert_cache_mib <= 65536)
             or type(async_experts) is not bool or (async_experts and not expert_cache_mib)):
@@ -16,12 +18,16 @@ def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_exp
 class GlobalExpertCache:
     """Assign fixed-size slots in a single pool. Only the owner changes metadata."""
 
-    def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0):
+    def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0, adaptive=False):
         self.capacity, self.size = capacity, size
         self.slots = min(capacity // size, count)
         self._free = list(reversed(range(self.slots)))
         self._reader = ThreadPoolExecutor(1, thread_name_prefix="ramo-read") if asynchronous else None
         self._cold, self._hot = OrderedDict(), OrderedDict()
+        # A large adaptive pool can protect a larger working set when a
+        # different prompt scans through many rarely used expert rows.
+        self._protected = (self.slots * 85 // 100 if adaptive and 0 < 4 * round_size <= self.slots
+                           else self.slots * 3 // 4)
         # A scan longer than the entire pool can evict every row before
         # its next use. Keep just the last selection per layer in that case.
         self._previous = {} if self.slots < round_size else None
@@ -32,6 +38,14 @@ class GlobalExpertCache:
         return dict(capacity_bytes=self.capacity, resident_bytes=(len(self._hot) + len(self._cold)) * self.size,
                     peak_bytes=self._peak, hits=self._hits, misses=self._misses, evictions=self._evictions,
                     bypassed=self._bypassed, overlap_batches=self._overlap)
+
+    def inherit_counters(self, previous):
+        """A rebuild discards the old resident rows, never their measurements."""
+        self._hits, self._misses = previous["hits"], previous["misses"]
+        self._evictions = previous["evictions"] + previous["resident_bytes"] // self.size
+        self._bypassed = previous["bypassed"]
+        self._peak = previous["peak_bytes"]
+        self._overlap = previous["overlap_batches"]
 
     def _touch(self, key):
         if key in self._hot:
@@ -44,7 +58,7 @@ class GlobalExpertCache:
 
     def _protect(self, key, slot):
         self._hot[key] = slot
-        if len(self._hot) > self.slots * 3 // 4:
+        if len(self._hot) > self._protected:
             old, index = self._hot.popitem(last=False)
             self._cold[old] = index
 

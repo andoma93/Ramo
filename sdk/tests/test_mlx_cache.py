@@ -3,6 +3,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -87,3 +89,39 @@ class ExpertPoolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_route(pair, [[8, 1]])
         self.assertEqual(pair[1].pool.cache.stats()["resident_bytes"], 0)
+
+    def test_resize_drains_metal_and_rebinds_every_layer(self):
+        from ramo._adaptive import AdaptiveBudget, MIB
+        from ramo._mlx import MLXBackend
+        first = self.bank(0, None, 8, True)
+        old = first[1].pool
+        second = self.bank(1, old, 8, True)
+        backend = MLXBackend.__new__(MLXBackend)
+        backend._budget = AdaptiveBudget(128, 24576)
+        backend.active_cache_mib = 128
+        backend._pool = old
+        backend._asynchronous = True
+        backend._last_evictions = 0
+        layers = [SimpleNamespace(mlp=SimpleNamespace(switch_mlp=bank, top_k=2))
+                  for _, bank in (first, second)]
+        backend.model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+        self.addCleanup(backend._release_pool)
+        before, pending = self.run_route(first, [[0, 3]])
+        sample = dict(pressure_level=1, available_bytes=(3072 + 64) * MIB)
+        with (patch("ramo._adaptive.snapshot", return_value=sample),
+              patch("ramo._mlx.snapshot", return_value=sample)):
+            backend._rebalance()
+        self.assertTrue(self.mx.array_equal(before, pending).item())
+        self.assertEqual(old.tensors, [])
+        self.assertEqual(old.buffers, [])
+        self.assertIsNot(old, backend._pool)
+        for pair in (first, second):
+            self.assertIs(pair[1].pool, backend._pool)
+            expected, actual = self.run_route(pair, [[0, 3]])
+            self.assertTrue(self.mx.array_equal(expected, actual).item())
+        stats = backend.expert_cache_stats()
+        self.assertEqual(stats["active_bytes"], 64 * MIB)
+        self.assertEqual(stats["capacity_bytes"], 128 * MIB)
+        self.assertEqual(stats["resizes"], 1)
+        self.assertEqual(stats["misses"], 6)
+        self.assertEqual(stats["evictions"], 2)

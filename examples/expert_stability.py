@@ -24,6 +24,15 @@ PROMPTS = (
 )
 PARAGRAPH = ("The observatory records the direction of the wind, the height of the tide and the time "
              "of sunrise. The night shift checks every instrument and records missing observations. ")
+CHANGES = PROMPTS + (
+    "Explain in simple terms why the Moon looks different throughout the month.",
+    "Una ricetta per fare il pane in casa inizia con",
+    "A bicycle travels 36 kilometers in two hours. Its average speed is",
+    "SELECT category, COUNT(*) AS frequency FROM events GROUP BY",
+    "A botanist comparing mosses and ferns will notice that",
+    "Translate into French: The wooden gate opens onto a small garden.",
+    "Give three steps for tracing a slow database query. First,",
+)
 
 
 def schedule(repeats, long_tokens):
@@ -47,9 +56,12 @@ def options(policy):
         size = int(value)
         if name == "fixed" and 1 <= size <= 48:
             return dict(stream=True, resident_layers=size)
-        if name in ("sync", "async", "plain") and 32 <= size <= 65536:
-            return dict(stream=True, expert_cache_mib=size, async_experts=name == "async")
-    raise ValueError("Choose fixed-N, sync-MiB, async-MiB, plain-MiB or resident.")
+        if name in ("sync", "async", "plain", "adaptive", "adaptive_async") and 32 <= size <= 65536:
+            config = dict(stream=True, expert_cache_mib=size, async_experts=name in ("async", "adaptive_async"))
+            if name in ("adaptive", "adaptive_async"):
+                config["adaptive_cache"] = True
+            return config
+    raise ValueError("Choose fixed-N, sync-MiB, async-MiB, plain-MiB, adaptive-MiB, adaptive_async-MiB or resident.")
 
 
 def percentile(values, fraction):
@@ -109,7 +121,10 @@ def timed(original, timer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--policy", required=True, help="fixed-N, sync-MiB, async-MiB, plain-MiB or resident")
+    parser.add_argument("--policy", required=True,
+                        help="fixed-N, sync-MiB, async-MiB, plain-MiB, adaptive-MiB, adaptive_async-MiB or resident")
+    parser.add_argument("--changes", action="store_true",
+                        help="Use 12 distinct prompts once each, replacing the repeat and long schedule")
     parser.add_argument("--cpu", action="store_true", required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
     parser.add_argument("--tokens", type=int, default=32)
@@ -137,21 +152,24 @@ def main():
     try:
         if args.policy.startswith("plain-"):
             model._advice.enabled = False
-        inputs = [model.encode(p) for p in PROMPTS]
-        if args.long_tokens:
+        inputs = [model.encode(p) for p in (CHANGES if args.changes else PROMPTS)]
+        if args.long_tokens and not args.changes:
             text = "".join(f"Entry {i}. {PARAGRAPH}" for i in range(100))
             inputs.append(model.encode(text)[:args.long_tokens])
         reference = {}
         rows = []
         release = version("ramo-sdk")
-        for step, (case, index) in enumerate(schedule(args.repeats, args.long_tokens)):
+        plan = ([("switch" if i else "first", i) for i in range(len(inputs))] if args.changes
+                else schedule(args.repeats, args.long_tokens))
+        for step, (case, index) in enumerate(plan):
             if snapshot()["pressure_level"] != 1:
                 raise SystemExit("Stopped under memory pressure.")
             result = measure(model, inputs[index], args.tokens, timer)
             if result["token_sha256"] != reference.setdefault(index, result["token_sha256"]):
                 raise SystemExit("Repeated prompt changed output. Discard these results.")
             row = dict(sdk=release, policy=args.policy, step=step, case=case, prompt=index,
-                       load_ms=load_ms, **result)
+                       load_ms=load_ms, active_mib=getattr(model, "active_cache_mib",
+                                                         kwargs.get("expert_cache_mib", "")), **result)
             rows.append(row)
     finally:
         model.close()

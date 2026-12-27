@@ -1,6 +1,8 @@
 # Local Qwen3 decode stability on an M5
 
-**Start with a shared pool of 5,184 MiB if memory allows.** For fewer long gaps between tokens on immediate repeats, try 6,000 MiB. Use ordinary synchronous loading initially. Keep one worker open to reuse weights. The Mac sheet runs each request in a new process. It cannot reproduce the warm numbers across separate clicks.
+These are 0.14.0 and 0.15.0 measurements. From 0.16.0 the Mac sheet can optionally [keep a model loaded](MODELS.md#keep-the-model-loaded). See the [changing-prompt benchmark](SWITCHING.md) for a workload without immediate repeats.
+
+**Start with a shared pool of 5,184 MiB if memory allows.** For fewer long gaps between tokens on immediate repeats, try 6,000 MiB. Use ordinary synchronous loading initially. Keep one worker open to reuse weights. The Mac sheet in 0.15.0 ran each request in a new process, so separate clicks could not reproduce those warm numbers.
 
 Three separate 21-request runs at 6,000 MiB reached **28.61, 28.69 and 24.79 decode tokens/s**. Together they delivered **27.24 tokens/s** during decode. Only 37 of 63 replies reached 28. Of 1,953 measured intervals, 676 took longer than 35.71 ms. Including prompt processing and final synchronization, the 2,016 output tokens took 106.32 seconds in total, or **18.96 tokens/s**. Model load and tokenization are excluded.
 

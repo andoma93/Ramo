@@ -116,7 +116,8 @@ class LocalModel:
     """
 
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
-                 resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False):
+                 resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False,
+                 adaptive_cache=False):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -135,7 +136,8 @@ class LocalModel:
             if not stream:
                 raise ValueError("A resident layer count requires expert streaming.")
         self._resident = resident_layers
-        validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts)
+        validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
+        self._adaptive_cache = adaptive_cache
         self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream
         if not path or str(path).startswith(("//", "\\\\")):
@@ -167,6 +169,8 @@ class LocalModel:
         options = {} if self._resident is None else dict(resident_layers=self._resident)
         if self._cache_mib:
             options.update(expert_cache_mib=self._cache_mib, async_experts=self._async_experts)
+            if self._adaptive_cache:
+                options["adaptive_cache"] = True
         if self._layers:
             options["gpu_layers"] = self._layers
         if self._threads:
@@ -310,11 +314,15 @@ class LocalModel:
         if not self._cache_mib:
             return {}
         stats = self._run("expert_cache_stats")
-        if (type(stats) is not dict or set(stats) != {
-                "capacity_bytes", "resident_bytes", "peak_bytes", "hits", "misses",
-                "evictions", "bypassed", "overlap_batches"}
+        fields = {"capacity_bytes", "resident_bytes", "peak_bytes", "hits", "misses",
+                  "evictions", "bypassed", "overlap_batches"}
+        if self._adaptive_cache:
+            fields.update(("active_bytes", "resizes"))
+        if (type(stats) is not dict or set(stats) != fields
                 or any(type(v) is not int or v < 0 for v in stats.values())
                 or stats["capacity_bytes"] != self._cache_mib * MIB
+                or (self._adaptive_cache and (stats["active_bytes"] % MIB
+                    or not max(32 * MIB, stats["resident_bytes"]) <= stats["active_bytes"] <= stats["capacity_bytes"]))
                 or not stats["resident_bytes"] <= stats["peak_bytes"] <= stats["capacity_bytes"]
                 or (not self._async_experts and stats["overlap_batches"])):
             self.close()

@@ -20,6 +20,8 @@ For CPU inference with GGUF use `ramo-llama/bin/python -m ramo serve --backend l
 
 For streamed Qwen3 MoE on this Mac, replace `--resident-layers 10` with `--expert-cache-mib 3240` to keep a shared local pool across requests. Optionally add `--async-experts`. Choose a budget within available memory. This mode excludes peer delegation. Authenticated `GET /v1/cluster` includes cumulative `expert_cache` counters while the pool is active. The counters expose aggregate usage across requests. Only give the key to clients you trust with this information. HTTP callers cannot change the pool size or loading policy.
 
+With a positive local expert cache, the operator can also set `--adaptive-cache`. The worker applies its [memory policy](../MODELS.md#adapt-the-cache-to-available-memory) between requests. The configured ceiling remains unchanged. Read `active_bytes` and `resizes` inside `expert_cache` to track the active allocation. The API client cannot change these settings.
+
 | Client setting | Value |
 | --- | --- |
 | Base URL | `http://127.0.0.1:8080/v1` |

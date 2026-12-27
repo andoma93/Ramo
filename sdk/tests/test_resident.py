@@ -229,6 +229,18 @@ class LocalCacheProtocolTests(unittest.TestCase):
                     self.assertIs(load["async_experts"], asynchronous)
                     self.assertEqual(report, dict(op="expert_cache_stats"))
 
+    def test_adaptive_ceiling_and_live_capacity_are_both_validated(self):
+        stats = counters(capacity_bytes=128 * MIB, active_bytes=64 * MIB, resizes=3)
+        child = self.script(frame(done=stats))
+        with self.mlx(expert_cache_mib=128, adaptive_cache=True) as model:
+            self.assertEqual(model.expert_cache_stats(), stats)
+            self.assertIs(json.loads(child.stdin.getvalue().splitlines()[0])["adaptive_cache"], True)
+        for value in (0, 31 * MIB, 129 * MIB, 64 * MIB + 1, True):
+            self.script(frame(done=dict(stats, active_bytes=value)))
+            with self.mlx(expert_cache_mib=128, adaptive_cache=True) as model:
+                with self.assertRaises(ProtocolError):
+                    model.expert_cache_stats()
+
     def test_invalid_worker_counters_close_the_worker(self):
         missing = counters()
         del missing["evictions"]

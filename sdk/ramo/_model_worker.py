@@ -8,12 +8,13 @@ from pathlib import Path
 
 
 def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None,
-         expert_cache_mib=0, async_experts=False):
+         expert_cache_mib=0, async_experts=False, adaptive_cache=False):
     from ramo._resident import validate_cache
-    validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts)
+    validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
     if backend == "mlx":
         from ramo._mlx import MLXBackend
-        return MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts)
+        return MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts,
+                          adaptive_cache=adaptive_cache)
     elif backend == "llama":
         if not gpu_layers:
             os.environ["GGML_METAL_DEVICES"] = "0"
@@ -117,7 +118,8 @@ def run(channel, source):
             raise ValueError("Invalid local configuration.")
         model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"),
                      request.get("gpu_layers", 0), request.get("threads"),
-                     request.get("expert_cache_mib", 0), request.get("async_experts", False))
+                     request.get("expert_cache_mib", 0), request.get("async_experts", False),
+                     request.get("adaptive_cache", False))
         send(done=True, offloaded=getattr(model, "offloaded", 0))
         for line in source:
             request = json.loads(line)

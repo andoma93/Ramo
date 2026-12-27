@@ -15,12 +15,16 @@ enum LocalBackend: String, Encodable {
 struct LocalExpertCache: Equatable {
     let mib: Int
     let asynchronous: Bool
+    let adaptive: Bool
+    let keepLoaded: Bool
 
-    init?(_ text: String, asynchronous: Bool) {
+    init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false) {
         guard text.utf8.count <= 5, text.utf8.allSatisfy({ (48...57).contains($0) }),
               let value = Int(text), (32...65_536).contains(value) else { return nil }
         mib = value
         self.asynchronous = asynchronous
+        self.adaptive = adaptive
+        self.keepLoaded = keepLoaded
     }
 }
 
@@ -47,6 +51,7 @@ struct LocalGeneration: Decodable {
     let expertCache: ExpertStats?
     let generationReadBytes: Int?
     let gapP95MS: Double?
+    let activeCacheMiB, requestIndex: Int?
 
     var hasCacheMeasurements: Bool { generationReadBytes != nil || gapP95MS != nil }
 
@@ -55,20 +60,26 @@ struct LocalGeneration: Decodable {
         case ttftMS = "ttft_ms", decodeTPS = "decode_tps", elapsedMS = "elapsed_ms", peakBytes = "peak_bytes"
         case expertCache = "expert_cache"
         case generationReadBytes = "generation_read_bytes", gapP95MS = "gap_p95_ms"
+        case activeCacheMiB = "active_cache_mib", requestIndex = "request_index"
     }
 
-    static func parse(_ line: Data, limit: Int, offload: Bool = false, cache: LocalExpertCache? = nil) -> LocalGeneration? {
+    static func parse(_ line: Data, limit: Int, offload: Bool = false, cache: LocalExpertCache? = nil,
+                      requestIndex: Int? = nil) -> LocalGeneration? {
         guard line.count <= 1_048_576, line.last == 10, !line.dropLast().contains(10),
               let result = try? JSONDecoder().decode(Self.self, from: line),
               (0...limit).contains(result.count), (result.peakBytes ?? 0) >= 0,
               (result.generationReadBytes ?? 0) >= 0, result.gapP95MS == nil || result.count >= 2,
+              result.requestIndex == requestIndex, (requestIndex ?? 1) > 0,
+              (cache?.keepLoaded == true) == (requestIndex != nil),
               offload ? (1...65_536).contains(result.offloaded ?? 0) : result.offloaded == nil,
               [result.elapsedMS, result.ttftMS, result.decodeTPS, result.gapP95MS].compactMap({ $0 }).allSatisfy({
                   $0.isFinite && $0 >= 0
               }) else { return nil }
         if let cache {
-            guard !offload, result.expertCache?.matches(cache) == true else { return nil }
-        } else if result.expertCache != nil || result.hasCacheMeasurements {
+            guard !offload, result.expertCache?.matches(cache) == true,
+                  cache.adaptive ? (32...cache.mib).contains(result.activeCacheMiB ?? 0) :
+                    result.activeCacheMiB == nil else { return nil }
+        } else if result.expertCache != nil || result.hasCacheMeasurements || result.activeCacheMiB != nil {
             return nil
         }
         return result
@@ -85,11 +96,13 @@ final class LocalModelRunner: ObservableObject {
         let gpuLayers: Int?
         let expertCacheMiB: Int?
         let asyncExperts: Bool?
+        let adaptiveCache: Bool?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
             case gpuLayers = "gpu_layers"
             case expertCacheMiB = "expert_cache_mib", asyncExperts = "async_experts"
+            case adaptiveCache = "adaptive_cache"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -106,16 +119,39 @@ final class LocalModelRunner: ObservableObject {
             self.gpuLayers = backend == .llama && allowMetal ? -1 : nil
             self.expertCacheMiB = cache?.mib
             self.asyncExperts = cache?.asynchronous
+            self.adaptiveCache = cache?.adaptive == true ? true : nil
+        }
+
+        var frame: Data? {
+            guard var data = try? JSONEncoder().encode(self), data.count < 65536 else { return nil }
+            data.append(10)
+            return data
         }
     }
 
     @Published private(set) var running = false
+    @Published private(set) var loaded = false
     @Published private(set) var result: LocalGeneration?
     @Published private(set) var error: String?
+    private struct Session {
+        let path: String
+        let cache: LocalExpertCache
+        let writer, reader: FileHandle
+        var requests = 0
+    }
+
+    private var session: Session?
+    private let idleSeconds: TimeInterval
+    private let isActive: @MainActor () -> Bool
     private weak var discovery: DiscoveryModel?
     private var child: Process?
     private var watchdog: DispatchWorkItem?
     private var monitors = Set<AnyCancellable>()
+
+    init(idleSeconds: TimeInterval = 120, isActive: @escaping @MainActor () -> Bool = { NSApp?.isActive == true }) {
+        self.idleSeconds = min(120, max(0, idleSeconds))
+        self.isActive = isActive
+    }
 
     deinit {
         if let child { Self.stop(child) }
@@ -151,7 +187,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.15.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.16.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -166,11 +202,15 @@ final class LocalModelRunner: ObservableObject {
         error = nil
     }
 
+    static func available(_ model: DiscoveryModel) -> Bool {
+        model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true &&
+            model.snapshot?.budget?.pauseReason != "pressure"
+    }
+
     func start(model: DiscoveryModel, environment: URL, backend: LocalBackend, checkpoint: URL,
                prompt: String, limit: Int, allowCPU: Bool, allowMetal: Bool, stream: Bool = false,
                cache: LocalExpertCache? = nil) {
-        guard !running, !model.localRunActive, model.ready, !model.configuring, !model.hasSessions,
-              model.snapshot?.connecting != true, NSApp?.isActive == true else { return }
+        guard child == nil, !model.localRunActive, Self.available(model), isActive() else { return }
         clear()
         guard let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
                                 stream: stream, allowCPU: allowCPU, allowMetal: allowMetal, hasMetal: model.hasMetal,
@@ -181,14 +221,24 @@ final class LocalModelRunner: ObservableObject {
             return
         }
         let offload = input.gpuLayers != nil
-        guard var data = try? JSONEncoder().encode(input), data.count < 65536 else {
+        guard let data = input.frame else {
             error = "Shorten the prompt and try again."
             return
         }
-        data.append(10)
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = python
         process.arguments = ["-I", "-B", "-m", "ramo._desktop"]
+        if cache?.keepLoaded == true {
+            process.arguments?.append("--session")
+            // Detect an unexpected exit even when no request is in flight.
+            process.terminationHandler = { [weak self] task in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.child === task else { return }
+                    self.finish()
+                    self.error = "The session ended. Check Ramo SDK 0.16.0, available memory and the prompt length."
+                }
+            }
+        }
         process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
         process.standardInput = stdin
         process.standardOutput = stdout
@@ -211,39 +261,79 @@ final class LocalModelRunner: ObservableObject {
         }
         child = process
         discovery = model
-        running = true
+        let reader = stdout.fileHandleForReading
+        if let cache, cache.keepLoaded {
+            session = Session(path: input.path, cache: cache, writer: writer, reader: reader)
+        }
         model.setLocalRunActive(true)
         // Observe resets directly. SwiftUI can coalesce a reset and the next idle snapshot.
         model.$snapshot.dropFirst().sink { [weak self] value in
-            if value == nil || value?.incoming != nil || value?.outgoings.isEmpty != true || value?.connecting == true {
+            if value == nil || value?.incoming != nil || value?.outgoings.isEmpty != true ||
+                value?.connecting == true || value?.budget?.pauseReason == "pressure" {
                 self?.cancel()
             }
         }.store(in: &monitors)
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in self?.cancel() }.store(in: &monitors)
+        submit(process, data: data, limit: limit, offload: offload, cache: cache, writer: writer, reader: reader)
+    }
+
+    // The loaded worker is the scope of consent. Only the prompt and token
+    // limit can vary. Losing the worker requires a fresh, explicit approval.
+    func generateAgain(prompt: String, limit: Int) {
+        guard loaded, !running, let process = child, let session, let model = discovery,
+              model.localRunActive, Self.available(model), isActive() else { return }
+        guard let data = Input(backend: .mlx, path: session.path, prompt: prompt, limit: limit, stream: true,
+                               allowCPU: true, allowMetal: true, hasMetal: model.hasMetal, cache: session.cache)?.frame else {
+            error = "Check your prompt and token limit."
+            return
+        }
+        submit(process, data: data, limit: limit, offload: false, cache: session.cache,
+               writer: session.writer, reader: session.reader)
+    }
+
+    private func scheduleTimeout(_ process: Process, generating: Bool) {
+        watchdog?.cancel()
+        let index = session?.requests
         let timer = DispatchWorkItem { [weak self, weak process] in
-            guard let self, let process, self.child === process else { return }
+            guard let self, let process, self.child === process, self.running == generating,
+                  self.session?.requests == index else { return }
             self.cancel()
-            self.error = "Generation stopped after three minutes."
+            self.error = generating ? "Generation stopped after three minutes." :
+                "The model was unloaded after two minutes of inactivity."
         }
         watchdog = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (generating ? 180 : idleSeconds), execute: timer)
+    }
 
-        let reader = stdout.fileHandleForReading
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, data] in
+    private func submit(_ process: Process, data: Data, limit: Int, offload: Bool, cache: LocalExpertCache?,
+                        writer: FileHandle, reader: FileHandle) {
+        clear()
+        running = true
+        session?.requests += 1
+        let index = session?.requests
+        scheduleTimeout(process, generating: true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Self.exchange(input: data, limit: limit, offload: offload, cache: cache,
-                                       writer: writer, reader: reader)
+                                       requestIndex: index, writer: writer, reader: reader)
             if result == nil { Self.stop(process) }
-            process.waitUntilExit()
+            if index == nil { process.waitUntilExit() }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.child === process else { return }
+                guard let self, self.child === process, self.session?.requests == index else { return }
+                if index != nil, let result, process.isRunning {
+                    self.running = false
+                    self.loaded = true
+                    self.result = result
+                    self.scheduleTimeout(process, generating: false)
+                    return
+                }
                 self.finish()
-                if process.terminationStatus == 0, let result {
+                if index == nil, process.terminationStatus == 0, let result {
                     self.result = result
                 } else if offload {
                     self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
                 } else if cache != nil {
-                    self.error = "Expert cache run failed. Check Ramo SDK 0.15.0, the streamed Qwen3 MoE model and available memory."
+                    self.error = "Expert cache run failed. Check Ramo SDK 0.16.0, the streamed Qwen3 MoE model and available memory."
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -252,20 +342,26 @@ final class LocalModelRunner: ObservableObject {
     }
 
     private nonisolated static func exchange(input: Data, limit: Int, offload: Bool, cache: LocalExpertCache?,
-                                             writer: FileHandle, reader: FileHandle) -> LocalGeneration? {
-        defer { try? reader.close() }
+                                             requestIndex: Int?, writer: FileHandle, reader: FileHandle) -> LocalGeneration? {
+        defer { if requestIndex == nil { try? reader.close() } }
         do {
-            defer { try? writer.close() }
+            defer { if requestIndex == nil { try? writer.close() } }
             try writer.write(contentsOf: input)
         } catch { return nil }
         var line = Data()
         var bytes = [UInt8](repeating: 0, count: 16384)
         while true {
             let count = Darwin.read(reader.fileDescriptor, &bytes, bytes.count)
-            if count == 0 { return LocalGeneration.parse(line, limit: limit, offload: offload, cache: cache) }
+            if count == 0 {
+                guard requestIndex == nil else { return nil }
+                return LocalGeneration.parse(line, limit: limit, offload: offload, cache: cache)
+            }
             if count < 0 && errno == EINTR { continue }
             guard count > 0, line.count + count <= 1_048_576 else { return nil }
             line.append(contentsOf: bytes[..<count])
+            if let requestIndex, bytes[..<count].contains(10) {
+                return LocalGeneration.parse(line, limit: limit, cache: cache, requestIndex: requestIndex)
+            }
         }
     }
 
@@ -282,6 +378,8 @@ final class LocalModelRunner: ObservableObject {
         watchdog = nil
         monitors.removeAll()
         child = nil
+        session = nil
+        loaded = false
         running = false
         discovery?.setLocalRunActive(false)
         discovery = nil
@@ -311,21 +409,25 @@ struct LocalModelSheet: View {
     @State private var cacheEnabled = false
     @State private var cacheBudget = "512"
     @State private var asyncExperts = false
+    @State private var adaptiveCache = false
+    @State private var keepLoaded = false
     @State private var selectionError: String?
 
     private var cache: LocalExpertCache? {
         guard backend == .mlx, stream, cacheEnabled else { return nil }
-        return LocalExpertCache(cacheBudget, asynchronous: asyncExperts)
+        return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache, keepLoaded: keepLoaded)
     }
 
     private var available: Bool {
-        model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true
+        LocalModelRunner.available(model)
     }
 
     private var canStart: Bool {
-        available && !runner.running && !model.localRunActive && environment != nil && checkpoint != nil &&
-            backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) && prompt.utf8.count <= 32768 &&
-            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!cacheEnabled || cache != nil)
+        guard available, !runner.running, prompt.utf8.count <= 32768,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if runner.loaded { return model.localRunActive }
+        return !model.localRunActive && environment != nil && checkpoint != nil &&
+            backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) && (!cacheEnabled || cache != nil)
     }
 
     var body: some View {
@@ -343,11 +445,26 @@ struct LocalModelSheet: View {
                     Button("Review") { model.reviewPending() }.buttonStyle(.borderedProminent)
                 }
                 .padding(10).background(.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+            } else if model.pressure || model.snapshot?.budget?.pauseReason == "pressure" {
+                Label("Memory pressure is high. Wait before trying again.", systemImage: "memorychip")
+                    .foregroundStyle(.orange)
             } else if !available {
                 Text("End current requests and sessions before running a local model.").foregroundStyle(.secondary)
             }
+            if runner.loaded && !runner.running {
+                HStack {
+                    Label("Model loaded", systemImage: "checkmark.circle.fill")
+                        .font(.headline).foregroundStyle(.tint)
+                    Spacer()
+                    Text("CPU and Metal approved · Unloads after 2 idle minutes")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let result = runner.result {
                 output(result)
+                if let status = runner.error {
+                    Text(status).font(.callout).foregroundStyle(.secondary)
+                }
             } else if runner.running {
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.large)
@@ -356,9 +473,12 @@ struct LocalModelSheet: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 210)
             } else {
-                if cacheEnabled {
+                if runner.loaded {
+                    sessionForm
+                } else if cacheEnabled {
                     // Keep the text field mounted when a validation message appears.
-                    ScrollView { form.padding(3) }.frame(height: 420)
+                    ScrollView { form.padding(3) }.frame(height: 382)
+                    permissions
                 } else {
                     form
                 }
@@ -370,9 +490,15 @@ struct LocalModelSheet: View {
             Divider()
             HStack {
                 if runner.running {
-                    Button("Stop", role: .destructive) { runner.cancel() }
-                } else if runner.result != nil {
-                    Button("Edit prompt") { runner.clear() }
+                    Button(keepLoaded ? "Stop and unload" : "Stop", role: .destructive) { runner.cancel() }
+                } else {
+                    if runner.result != nil {
+                        Button(runner.loaded ? "Next prompt" : "Edit prompt") { runner.clear() }
+                    }
+                    if runner.loaded {
+                        Button("Unload") { runner.cancel() }
+                            .help("Release the model and expert cache. Another run requires fresh approval.")
+                    }
                 }
                 Spacer()
                 Button("Close") {
@@ -394,13 +520,15 @@ struct LocalModelSheet: View {
             clearPermissions()
         }
         .onChange(of: stream) { _, enabled in if !enabled { cacheEnabled = false } }
-        .onChange(of: cacheEnabled) { _, enabled in if !enabled { asyncExperts = false } }
+        .onChange(of: cacheEnabled) { _, enabled in
+            if !enabled { asyncExperts = false; adaptiveCache = false; keepLoaded = false }
+        }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.15.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.16.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -415,27 +543,8 @@ struct LocalModelSheet: View {
                 selection("Environment", url: environment, python: true)
                 selection(backend == .mlx ? "MLX folder" : "GGUF file", url: checkpoint, python: false)
             }
-            HStack {
-                Text("Prompt").font(.headline)
-                Text("2,048-token context").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Stepper("Up to \(limit) tokens", value: $limit, in: 1...128).monospacedDigit()
-            }
-            TextField("Enter a prompt", text: $prompt, axis: .vertical)
-                .lineLimit(2...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                .accessibilityLabel("Prompt")
-            if prompt.utf8.count > 32768 {
-                Text("Shorten the prompt to 32 KiB of UTF-8 text.").font(.callout).foregroundStyle(.orange)
-            }
-            HStack(spacing: 20) {
-                Toggle("Allow local CPU", isOn: $allowCPU)
-                if backend == .mlx { Toggle("Allow Metal GPU", isOn: $allowMetal) }
-                else if model.hasMetal {
-                    Toggle("Allow Metal GPU for all GGUF layers", isOn: $allowMetal)
-                        .disabled(environment == nil || checkpoint == nil)
-                        .help("Choose a trusted environment and GGUF file to enable GPU offload")
-                }
-            }
+            promptEditor
+            if !cacheEnabled { permissions }
             if backend == .mlx {
                 streamingOptions
             } else if model.hasMetal {
@@ -450,6 +559,50 @@ struct LocalModelSheet: View {
             }
         }
         .toggleStyle(.checkbox)
+    }
+
+    private var permissions: some View {
+        HStack(spacing: 20) {
+            Toggle(keepLoaded ? "Allow CPU for this session" : "Allow local CPU", isOn: $allowCPU)
+            if backend == .mlx {
+                Toggle(keepLoaded ? "Allow Metal GPU for this session" : "Allow Metal GPU", isOn: $allowMetal)
+            } else if model.hasMetal {
+                Toggle("Allow Metal GPU for all GGUF layers", isOn: $allowMetal)
+                    .disabled(environment == nil || checkpoint == nil)
+                    .help("Choose a trusted environment and GGUF file to enable GPU offload")
+            }
+        }
+        .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder private var promptEditor: some View {
+        HStack {
+            Text("Prompt").font(.headline)
+            Text("2,048-token context").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Stepper("Up to \(limit) tokens", value: $limit, in: 1...128).monospacedDigit()
+        }
+        TextField("Enter a prompt", text: $prompt, axis: .vertical)
+            .lineLimit(2...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+            .accessibilityLabel("Prompt")
+        if prompt.utf8.count > 32768 {
+            Text("Shorten the prompt to 32 KiB of UTF-8 text.").font(.callout).foregroundStyle(.orange)
+        }
+    }
+
+    private var sessionForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(verbatim: checkpoint?.lastPathComponent ?? "MLX").font(.headline)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Text(adaptiveCache ? "Adaptive · Up to \(cacheBudget) MiB" : "Expert cache · \(cacheBudget) MiB")
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+            promptEditor
+            Text("Each prompt starts with a fresh context. Unload the model to change the environment or cache settings.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var streamingOptions: some View {
@@ -469,8 +622,22 @@ struct LocalModelSheet: View {
                     }
                 }
                 if cacheEnabled {
-                    Toggle("Load experts asynchronously", isOn: $asyncExperts)
-                        .help("Try to read missing experts while computing with cached weights.")
+                    Toggle("Keep model loaded between prompts", isOn: Binding(get: { keepLoaded }, set: { enabled in
+                        // A one-shot approval cannot silently become session consent.
+                        allowCPU = false
+                        allowMetal = false
+                        keepLoaded = enabled
+                    }))
+                    HStack(spacing: 16) {
+                        Toggle("Load experts asynchronously", isOn: $asyncExperts)
+                            .help("Try to read missing experts while computing with cached weights.")
+                        Toggle("Adaptive cache", isOn: $adaptiveCache)
+                            .help("Let Ramo choose a cache size within your limit.")
+                    }
+                    if adaptiveCache {
+                        Text("Ramo can use a smaller cache within your limit. The result shows the active size.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     if let cache {
                         if model.budget.availableMiB > 0 && cache.mib + model.budget.reserveMiB >= model.budget.availableMiB {
                             Label("This cache could leave too little RAM for the model.", systemImage: "exclamationmark.triangle")
@@ -481,7 +648,9 @@ struct LocalModelSheet: View {
                     }
                     Text("Only cached expert weights count toward this limit. Other weights, GPU buffers and reads in progress use extra RAM.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Text("Each run starts a new process with an empty expert cache. Reuse a model in the Python SDK to keep the cache warm between prompts.")
+                    Text(keepLoaded ?
+                         "Reuse weights with a fresh context each time. This session ends when you unload, close, leave it idle for two minutes or encounter memory pressure." :
+                         "By default, Ramo unloads the model and its expert cache after each prompt.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("By default, the first half of the expert banks stays in memory.")
@@ -507,7 +676,7 @@ struct LocalModelSheet: View {
     }
 
     private func choose(python: Bool) {
-        guard let window = NSApp.keyWindow, chooser == nil, !runner.running else { return }
+        guard let window = NSApp.keyWindow, chooser == nil, !runner.running, !runner.loaded else { return }
         let panel = LocalModelRunner.selectionPanel(environment: python, folder: python || backend == .mlx)
         chooser = panel
         panel.beginSheetModal(for: window) { response in
@@ -539,12 +708,19 @@ struct LocalModelSheet: View {
         cacheEnabled = false
         cacheBudget = "512"
         asyncExperts = false
+        adaptiveCache = false
+        keepLoaded = false
         selectionError = nil
         runner.clear()
     }
 
     private func generate() {
-        guard canStart, let environment, let checkpoint else { return }
+        guard canStart else { return }
+        if runner.loaded {
+            runner.generateAgain(prompt: prompt, limit: limit)
+            return
+        }
+        guard let environment, let checkpoint else { return }
         runner.start(model: model, environment: environment, backend: backend, checkpoint: checkpoint,
                      prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal, stream: stream,
                      cache: cache)
@@ -593,16 +769,24 @@ struct LocalModelSheet: View {
             }
             if let stats = result.expertCache {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Expert cache · This run", systemImage: "memorychip")
-                        .font(.system(.headline, design: .rounded)).foregroundStyle(.tint)
+                    HStack {
+                        Label(result.requestIndex.map { "Expert cache · Request \($0)" } ?? "Expert cache · This run",
+                              systemImage: "memorychip")
+                            .font(.system(.headline, design: .rounded)).foregroundStyle(.tint)
+                        Spacer()
+                        if let active = result.activeCacheMiB {
+                            Text("Adaptive · \(active) MiB").monospacedDigit().foregroundStyle(.secondary)
+                                .help("Active cache budget for this request, within your chosen limit.")
+                        }
+                    }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading),
                                              count: result.hasCacheMeasurements ? 3 : 4), spacing: 8) {
                         metric("Hits", stats.hits.formatted())
                         metric("Misses", stats.misses.formatted())
                         metric("Overlapped batches", stats.overlapBatches.formatted())
                             .help("Batches that overlapped expert loading with computation.")
-                        metric("Peak bytes", stats.peakBytes.formatted())
-                            .help("Maximum cached payload, excluding temporary working memory.")
+                        metric(result.requestIndex == nil ? "Peak bytes" : "Session peak", stats.peakBytes.formatted())
+                            .help("Maximum expert cache payload in bytes since loading. Hits, misses and overlaps cover this request only.")
                         if let bytes = result.generationReadBytes {
                             metric("Disk reads", bytes == 0 ? "0 B" : ByteCountFormatter.string(
                                 fromByteCount: Int64(bytes), countStyle: .file))

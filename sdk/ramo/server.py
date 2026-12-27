@@ -272,12 +272,17 @@ def configure_streaming(parser):
                              "Requires --stream-experts and excludes --resident-layers and peer delegation.")
     parser.add_argument("--async-experts", action="store_true",
                         help="Overlap expert loading and computation with a positive --expert-cache-mib budget")
+    parser.add_argument("--adaptive-cache", action="store_true",
+                        help="Adjust local MLX memory between prompts, up to --expert-cache-mib")
 
 
 def local_cache_options(args, *, sharing):
     """Keep local streaming independent from the peer storage cache."""
     size = args.expert_cache_mib
+    adaptive = getattr(args, "adaptive_cache", False)
     if size == 0:
+        if adaptive:
+            raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")
         if args.async_experts:
             raise ValueError("--async-experts requires a positive --expert-cache-mib budget.")
         return {}
@@ -287,7 +292,10 @@ def local_cache_options(args, *, sharing):
         raise ValueError("--expert-cache-mib requires --backend mlx, --gpu and --stream-experts.")
     if sharing or args.resident_layers is not None:
         raise ValueError("--expert-cache-mib excludes --resident-layers and peer delegation.")
-    return dict(expert_cache_mib=size, async_experts=args.async_experts)
+    options = dict(expert_cache_mib=size, async_experts=args.async_experts)
+    if adaptive:
+        options["adaptive_cache"] = True
+    return options
 
 
 def configure(parser):

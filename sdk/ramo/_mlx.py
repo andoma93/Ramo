@@ -13,15 +13,17 @@ from mlx_lm.sample_utils import greedy_sampler
 from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
+from ._adaptive import AdaptiveBudget, MIB, check_pressure
 from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
+from ._macos_io import snapshot
 from ._read_ahead import ReadAhead, map_weights
 from ._resident import GlobalExpertCache, validate_cache
 
 
 class MLXBackend:
     def __init__(self, path: Path, context: int, stream=False, resident_layers=None,
-                 expert_cache_mib=0, async_experts=False):
-        validate_cache("mlx", stream, resident_layers, expert_cache_mib, async_experts)
+                 expert_cache_mib=0, async_experts=False, adaptive_cache=False):
+        validate_cache("mlx", stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
         if not mx.metal.is_available():
             raise ValueError("Metal unavailable.")
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
@@ -32,6 +34,10 @@ class MLXBackend:
         self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
         if stream and config["model_type"] != "qwen3_moe":
             raise ValueError("Select a Qwen3 MoE checkpoint for expert streaming.")
+        self._budget = AdaptiveBudget(expert_cache_mib) if adaptive_cache else None
+        self.active_cache_mib = self._budget.choose() if self._budget else expert_cache_mib
+        self._asynchronous = async_experts
+        self._last_evictions = 0
         if stream:
             # Large prefills touch many more experts than single-token decode.
             # Return the large temporary gather buffers to the OS promptly.
@@ -68,8 +74,8 @@ class MLXBackend:
                 mlp = layers[i].mlp
                 args = (mlp.switch_mlp, mlp.num_experts, index, i)
                 if expert_cache_mib:
-                    mlp.switch_mlp = _CachedExperts(*args, self._pool, expert_cache_mib * 1024**2,
-                                                    total, async_experts, round_size, self._advice)
+                    mlp.switch_mlp = _CachedExperts(*args, self._pool, self.active_cache_mib * MIB,
+                                                    total, async_experts, round_size, self._advice, adaptive_cache)
                     self._pool = mlp.switch_mlp.pool
                 else:
                     mlp.switch_mlp = _MappedExperts(*args)
@@ -89,18 +95,53 @@ class MLXBackend:
         return mx.get_peak_memory()
 
     def expert_cache_stats(self):
-        return self._pool.cache.stats() if self._pool else {}
+        if not self._pool:
+            return {}
+        stats = self._pool.cache.stats()
+        if self._budget:
+            stats.update(capacity_bytes=self._budget.ceiling * MIB,
+                         active_bytes=self.active_cache_mib * MIB, resizes=self._budget.changes)
+        return stats
+
+    def _rebalance(self):
+        stats = self._pool.cache.stats()
+        target = self._budget.choose(self.active_cache_mib, stats["resident_bytes"],
+                                     evicted=stats["evictions"] > self._last_evictions)
+        self._last_evictions = stats["evictions"]
+        if target == self.active_cache_mib:
+            return
+        # A forward may still own references to the slot tensors. Drain it
+        # before closing the old tables. Never allocate two complete pools.
+        banks = [block.mlp.switch_mlp for block in self.model.model.layers]
+        self._release_pool()
+        mx.clear_cache()
+        check_pressure(snapshot()["pressure_level"])
+        total = sum(bank.count for bank in banks)
+        per_token = sum(block.mlp.top_k for block in self.model.model.layers)
+        replacement = _ExpertPool(banks[0], target * MIB, total, self._asynchronous, per_token, adaptive=True)
+        replacement.cache.inherit_counters(stats)
+        self._last_evictions = replacement.cache.stats()["evictions"]
+        for bank in banks:
+            bank.pool = replacement
+            bank._bind()
+        self._pool = replacement
+        self.active_cache_mib = target
 
     def tokens(self, prompt, limit):
         if any(not 0 <= t < self.vocab for t in prompt):
             raise ValueError("Invalid prompt ID.")
+        if self._budget:
+            self._rebalance()
         mx.reset_peak_memory()
         with wired_limit(self.model, [generation_stream]):
             if self._pool:
                 # Routing forces a host synchronization at every streamed
                 # layer. Looking ahead here delays the current token and reads
                 # weights for a complete extra pass at the output limit.
-                yield from _cached_decode(self.model, prompt, limit, self.eos)
+                for token in _cached_decode(self.model, prompt, limit, self.eos):
+                    if self._budget:
+                        check_pressure(snapshot()["pressure_level"])
+                    yield token
             else:
                 for token, _ in generate_step(mx.array(prompt), self.model, max_tokens=limit):
                     if token in self.eos:
@@ -163,14 +204,20 @@ class MLXBackend:
             del original
             mx.clear_cache()
 
-    def close(self):
+    def _release_pool(self):
         if self._pool:
+            self._pool.drain()
+            mx.synchronize(generation_stream)
+            mx.synchronize()
             for block in self.model.model.layers:
                 bank = block.mlp.switch_mlp
                 if isinstance(bank, _CachedExperts):
                     bank._drop()
             self._pool.close()
             self._pool = None
+
+    def close(self):
+        self._release_pool()
         mx.synchronize(generation_stream)
         mx.synchronize()
         if self._advice:
@@ -291,8 +338,9 @@ class _MappedExperts(_ExpertBank):
 class _ExpertPool:
     """Nine unified-memory tables shared by every compatible switch layer."""
 
-    def __init__(self, bank, capacity, count, asynchronous, round_size):
-        self.cache = GlobalExpertCache(capacity, bank.size, count, asynchronous, round_size=round_size)
+    def __init__(self, bank, capacity, count, asynchronous, round_size, adaptive=False):
+        self.cache = GlobalExpertCache(capacity, bank.size, count, asynchronous, round_size=round_size,
+                                       adaptive=adaptive)
         self.layout = [f[3:6] for f in bank.fields]
         self.buffers, self.tensors = [], []
         self.pending = None
@@ -323,10 +371,10 @@ class _CachedExperts(_MappedExperts):
     """Route directly into the pool, without repacking already resident weights."""
 
     def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous,
-                 round_size=0, advice=None):
+                 round_size=0, advice=None, adaptive=False):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
-        self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size)
+        self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size, adaptive)
         if self.pool.layout != [f[3:6] for f in self.fields]:
             raise ValueError("All cached layers must use the same expert layout.")
         self.advice = advice

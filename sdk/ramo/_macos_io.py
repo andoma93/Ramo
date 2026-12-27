@@ -20,7 +20,8 @@ except ImportError:
 _LIB = c.CDLL(None) if sys.platform == "darwin" else None
 _DISK = ("disk_read_bytes", "disk_write_bytes", "pageins")
 _COUNTERS = ("cpu_ns", "minor_faults", "major_faults", *_DISK)
-_GAUGES = ("rss_bytes", "footprint_bytes", "pressure_level", "system_file_backed_bytes")
+_GAUGES = ("rss_bytes", "footprint_bytes", "pressure_level", "system_file_backed_bytes",
+           "available_bytes")
 
 
 class _RUsageV2(c.Structure):
@@ -73,6 +74,9 @@ def _file_backed(out):
                 and _LIB.host_statistics64(host, 4, c.byref(stats), c.byref(words)) == 0
                 and words.value * 4 >= _VMStats.external_pages.offset + 4):
             out["system_file_backed_bytes"] = stats.external_pages * page_size.value
+            # Match the Mac agent. Free includes speculative pages. Inactive
+            # and file-backed counts overlap and must never be added together.
+            out["available_bytes"] = (stats._pages[0] + min(stats._pages[2], stats.external_pages)) * page_size.value
     finally:
         release(task, host)
 

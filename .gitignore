@@ -41,6 +41,8 @@ diagnostics/
 *.onnx
 *.pcap
 *.pcapng
+*.gputrace
+*.trace
 
 # Local desktop development
 __pycache__/

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @MainActor
 final class FakeAgent: AgentConnection {
@@ -925,7 +926,8 @@ struct ModelTests {
         let mlx = try fields(input(.mlx, metal: true, stream: true)!)
         precondition(mlx["gpu_layers"] == nil && mlx["stream"] as? Bool == true)
         for request in [cpu, gpu, mlx] {
-            precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil)
+            precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil &&
+                         request["adaptive_cache"] == nil)
         }
         for invalid in ["", "31", "65537", "0", "33.0", " 32", "+32", "1e2", "32 MiB"] {
             precondition(LocalExpertCache(invalid, asynchronous: true) == nil)
@@ -940,13 +942,37 @@ struct ModelTests {
             let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
             precondition(request["stream"] as? Bool == true && request["gpu_layers"] == nil &&
                          request["resident_layers"] == nil && request["expert_cache_mib"] as? Int == cache.mib &&
-                         request["async_experts"] as? Bool == cache.asynchronous)
+                         request["async_experts"] as? Bool == cache.asynchronous && request["adaptive_cache"] == nil)
             precondition(LocalGeneration.parse(frame, limit: 2, cache: cache) == nil)
         }
         func cached(_ stats: String) -> Data {
             Data((reply.dropLast() + ",\"expert_cache\":" + stats + "}\n").utf8)
         }
         let stats = #"{"hits":8,"misses":3,"peak_bytes":33554432,"overlap_batches":0}"#
+        let adaptive = LocalExpertCache("32", asynchronous: false, adaptive: true)!
+        let persistent = LocalExpertCache("32", asynchronous: true, adaptive: true, keepLoaded: true)!
+        for config in [adaptive, persistent] {
+            let request = try fields(input(.mlx, metal: true, stream: true, cache: config)!)
+            precondition(request["adaptive_cache"] as? Bool == true && request["request_index"] == nil &&
+                         request["session"] == nil)
+            precondition(input(.mlx, cpu: false, metal: true, stream: true, cache: config) == nil)
+            precondition(input(.mlx, stream: true, cache: config) == nil)
+            precondition(input(.llama, metal: true, cache: config) == nil)
+            precondition(LocalGeneration.parse(cached(stats), limit: 2, cache: config) == nil)
+        }
+        for size in ["0", "33", "-1", "true", "1.5", "null", "1", "32"] {
+            let data = cached(stats + ",\"active_cache_mib\":" + size)
+            let value = LocalGeneration.parse(data, limit: 2, cache: adaptive)
+            precondition((value != nil) == (size == "32"))
+        }
+        let indexed = cached(stats + ",\"active_cache_mib\":32,\"request_index\":2")
+        for index in [nil, 0, 1, 2, 3] {
+            let value = LocalGeneration.parse(indexed, limit: 2, cache: persistent, requestIndex: index)
+            precondition((value != nil) == (index == 2))
+        }
+        precondition(LocalGeneration.parse(indexed, limit: 2, cache: adaptive, requestIndex: 2) == nil)
+        precondition(LocalGeneration.parse(cached(stats + ",\"active_cache_mib\":1"), limit: 2, cache: synchronous) == nil)
+        precondition(LocalGeneration.parse(cached(stats + ",\"request_index\":1"), limit: 2, cache: synchronous) == nil)
         let sync = LocalGeneration.parse(cached(stats), limit: 2, cache: synchronous)
         precondition(sync?.expertCache?.hits == 8 && sync?.expertCache?.misses == 3 &&
                      sync?.expertCache?.peakBytes == 32 * 1_048_576 && sync?.expertCache?.overlapBatches == 0)
@@ -1000,8 +1026,140 @@ struct ModelTests {
         precondition(!runner.running && runner.result == nil && runner.error == nil)
     }
 
+    // Reexecute this binary through a disposable environment. No SDK, model
+    // or GPU is involved. A second request must reach the same live process.
+    static func fakeLocalWorker() throws {
+        let args = Array(CommandLine.arguments.dropFirst())
+        let base = ["-I", "-B", "-m", "ramo._desktop"]
+        let keep = args == base + ["--session"]
+        guard keep || args == base else { exit(1) }
+        var index = 0
+        let output = FileHandle.standardOutput
+        while let line = readLine() {
+            index += 1
+            let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+            guard request["backend"] as? String == "mlx", request["stream"] as? Bool == true,
+                  request["expert_cache_mib"] as? Int == 64, request["async_experts"] as? Bool == false,
+                  let prompt = request["prompt"] as? String, let limit = request["limit"] as? Int else { exit(1) }
+            if prompt == "wait" { sleep(8); exit(1) }
+            if prompt == "exit" { exit(1) }
+            var reply: [String: Any] = [
+                "text": "\(getpid())|\(prompt)|\(limit)", "count": 1, "elapsed_ms": 10,
+                "expert_cache": ["hits": index - 1, "misses": 1, "peak_bytes": 100, "overlap_batches": 0]
+            ]
+            if keep { reply["request_index"] = prompt == "stale" ? 1 : index }
+            if request["adaptive_cache"] as? Bool == true { reply["active_cache_mib"] = 32 }
+            let data = try JSONSerialization.data(withJSONObject: reply) + Data([10])
+            output.write(data.prefix(20))
+            output.write(data.dropFirst(20))
+            if !keep { return }
+        }
+    }
+
+    @MainActor static func localWorkerTests() async throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bin = folder.appendingPathComponent("bin")
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        try Data().write(to: folder.appendingPathComponent("pyvenv.cfg"))
+        try files.createSymbolicLink(at: bin.appendingPathComponent("python"),
+                                     withDestinationURL: Bundle.main.executableURL!)
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, metalName: "Test")
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let idle = screen(enabled: false, offer: false)
+        update(idle)
+        var foreground = true
+        let runner = LocalModelRunner(isActive: { foreground })
+        defer { runner.cancel() }
+
+        func launch(_ runner: LocalModelRunner, keep: Bool = true, adaptive: Bool = true) {
+            runner.start(model: model, environment: folder, backend: .mlx, checkpoint: folder,
+                         prompt: "first", limit: 2, allowCPU: true, allowMetal: true, stream: true,
+                         cache: LocalExpertCache("64", asynchronous: false, adaptive: adaptive, keepLoaded: keep))
+        }
+        func wait(_ done: () -> Bool) async throws {
+            for _ in 0..<300 {
+                if done() { return }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            preconditionFailure("Timed out waiting for the local worker.")
+        }
+        func pid(_ runner: LocalModelRunner) -> pid_t {
+            pid_t(runner.result!.text.split(separator: "|")[0])!
+        }
+        func stopped(_ process: pid_t) async throws {
+            try await wait { Darwin.kill(process, 0) == -1 && errno == ESRCH }
+            precondition(!model.localRunActive)
+        }
+
+        launch(runner, keep: false)
+        try await wait { !runner.running }
+        precondition(!runner.loaded && model.idle && runner.result?.requestIndex == nil &&
+                     runner.result?.activeCacheMiB == 32)
+        try await stopped(pid(runner))
+        launch(runner)
+        try await wait { !runner.running }
+        precondition(runner.loaded && model.localRunActive && !model.idle &&
+                     runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == 32)
+        let first = pid(runner)
+        runner.clear()
+        foreground = false
+        runner.generateAgain(prompt: "hidden", limit: 4)
+        foreground = true
+        launch(runner, keep: false)
+        precondition(!runner.running && runner.loaded && runner.result == nil)
+        runner.generateAgain(prompt: "next\nline", limit: 4)
+        runner.generateAgain(prompt: "busy", limit: 4)
+        try await wait { !runner.running }
+        precondition(runner.loaded && runner.result?.requestIndex == 2 && runner.result?.expertCache?.hits == 1 &&
+                     runner.result?.text == "\(first)|next\nline|4")
+        runner.cancel()
+        runner.generateAgain(prompt: "ended", limit: 4)
+        precondition(!runner.running && !runner.loaded && model.idle)
+        try await stopped(first)
+
+        let expiring = LocalModelRunner(idleSeconds: 0.1, isActive: { true })
+        launch(expiring, adaptive: false)
+        try await wait { !expiring.running && !expiring.loaded }
+        precondition(expiring.error?.contains("inactivity") == true && expiring.result?.requestIndex == 1)
+        try await stopped(pid(expiring))
+
+        for action in ["stale", "exit", "pending", "reset", "pressure"] {
+            launch(runner)
+            try await wait { !runner.running }
+            precondition(runner.loaded && runner.result?.requestIndex == 1)
+            let process = pid(runner)
+            switch action {
+            case "pending":
+                update(screen(session("test", "pending")))
+            case "reset":
+                model.reset()
+                _ = agent.take("reset")
+            case "pressure":
+                runner.generateAgain(prompt: "wait", limit: 2)
+                precondition(runner.running)
+                model.setPressure(true)
+                _ = agent.take("reset")
+                model.setPressure(false)
+            default:
+                runner.generateAgain(prompt: action, limit: 2)
+                try await wait { !runner.running }
+                precondition(runner.error != nil && runner.result == nil)
+            }
+            precondition(!runner.running && !runner.loaded)
+            try await stopped(process)
+            update(idle)
+            precondition(model.ready && model.idle && agent.commands.isEmpty)
+        }
+    }
+
     @MainActor static func main() async throws {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
+        if CommandLine.arguments.count > 1 { try fakeLocalWorker(); return }
         try modelTests()
         configurationTests()
         try workloadTests()
@@ -1013,6 +1171,7 @@ struct ModelTests {
         try dashboardTests()
         try hardwareTests()
         try localModelTests()
+        try await localWorkerTests()
         providersTest()
         let bridge = AgentBridge()
         var received = 0
