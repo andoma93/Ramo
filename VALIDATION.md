@@ -11,6 +11,18 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.17.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.17.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
+
+The Windows x64 and Linux x64 [release jobs](https://github.com/andoma93/Ramo/actions/runs/52152803912) passed and their archives matched the workflow digests. The hosted macOS job was queued at publication. Local Apple silicon checks passed for Swift, 86 Go race tests, 36 Rust tests, 280 SDK tests with Metal and the native helper, 13 benchmark tests, 31 portable desktop tests and a Tk smoke test. The base Python run completed 259 tests with eight skips. The wheel matched all 26 Python modules in the SDK package.
+
+### Experimental Metal decode
+
+On one 24 GiB M5, a headless `LocalModelRunner` used the installed SDK, real model and private pipes with simulated idle discovery state. It answered four 32-token requests with all three options on, retained the worker through a change in topic, reproduced the first text twice and unloaded. A separate desktop worker, four CLI generations and four authenticated loopback HTTP completions returned identical text on the same input. The server released its session on exit. No peer was used.
+
+The [changing-prompt benchmark](METAL.md#m5-results) covers 216 responses and 11,520 generated tokens across 24 public prompts, two output lengths and multiple configurations. Counts and token ID digests matched per input and length. None of the 48 responses with all three changes reached 35 decode tokens/s. The benchmark also isolates the fused kernel, which reached the threshold on one of 48 responses. See the [original](examples/results/metal-changes-m5.csv), [held-out](examples/results/metal-held-m5.csv) and [longer](examples/results/metal-long-m5.csv) runs for the individual readings.
+
 ## Version 0.16.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.16.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization.

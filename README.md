@@ -549,6 +549,8 @@ With a different prompt on each request, the 24 GiB M5 delivered **24.69 decode 
 
 The [experimental decoder](METAL.md) supports the full 4-bit Qwen3-30B-A3B checkpoint on Apple silicon. It starts off. Enable **Experimental Metal decode** in the Mac expert cache controls or add `--experimental-metal` to a local cached MLX command.
 
+On the 24 GiB M5 with a 6,000 MiB cache, all three changes together reached **24.98 decode tokens/s** across two runs with different prompts on every request, up from 24.43 with the same SDK. The second set of topics reached 23.90 compared with 23.64. For 128-token responses the rates were 27.57 and 27.34. The [kernel-only benchmark](METAL.md#m5-results) reached 25.89, 25.07 and 27.46 on those workloads. The 35 tokens/s goal remains open.
+
 - [x] Select eight experts on Metal and verify groups of hot layers with one host check. Recompute from the first miss and restore subsequent attention positions.
 - [x] Hint selected file ranges using the next router or recent activity, with a per-token budget and per-request history.
 - [x] Fuse the quantized gate, up and SwiGLU operations. Check BF16 outputs against MLX and compare greedy token IDs on changed and held-out prompts.
