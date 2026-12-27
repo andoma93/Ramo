@@ -11,6 +11,19 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.22.0 results
+
+All three [source builds](https://github.com/andoma93/Ramo/actions/runs/52169859399) passed, including the packaged Linux and Windows UI checks. Both archives matched the CI digests. The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.22.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified the public feed and update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. An in-place app upgrade remains untested.
+
+Local tests passed on Apple silicon across Swift, 96 top-level Go tests under the race detector (six more skipped), 36 Rust tests, 40 portable desktop tests and a Tk smoke test. With the bundled expert helper, the base Python suite completed 324 tests with nine skips and the MLX environment completed 359 with one skip. Six native MLX tests passed after installing the SDK wheel and rebuilding the optional extension.
+
+### Discovery and trusted reconnects
+
+- The [discovery tests](agent/discovery_test.go) cover version fields, malformed and legacy records, route expiry and ineligible peers. A live browse over USB networking saw one compatible v3 announcement without app or OS details. No grant was requested.
+- The [loopback tests](agent/reconnect_test.go) used isolated requester and provider identities. Desktop and SDK runs each required a first trust decision. After both agents restarted, an over-budget request failed without another approval prompt, a request within the limit received an automatic open-ended grant and revocation ended it. After another restart the requester needed approval again. Temporary callers could obtain one-time grants only.
+- Two separate runs of the packaged outbound agent on the M5 returned the same SDK fingerprint. A separate desktop launch with an isolated home waited for credential-store access, so the preference check used a test identity. Four independent desktop agent lifetimes used the M5's Wi-Fi interface and private test settings. Browsing, link selection and the 768 MiB limit survived relaunch. A safety reset preserved the choices. Explicitly disabling Wi-Fi and then closing the input pipe immediately left it disabled with a revised 512 MiB limit on restart. Offering stayed off throughout.
+- [Settings tests](agent/preferences_test.go) used simulated links for saved roles, missing and changed networks, cancellation, stale pairings and invalid files. Physical testing with two updated apps, normal desktop credential stores, restored offering and OS restarts is still required.
+
 ## Version 0.21.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.21.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
