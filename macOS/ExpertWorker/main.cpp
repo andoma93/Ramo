@@ -1,4 +1,4 @@
-// One local qwen3-mlx-q4-v1 bank. Only the two compiled tensor layouts are valid.
+// One local expert bank or one contiguous Qwen3 decoder stage. Fixed layouts only.
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -44,6 +44,17 @@ struct Layout {
 constexpr Layout tiny{8, 128, 128, 2};
 constexpr Layout qwen{128, 2048, 768, 8};
 static_assert(tiny.bankBytes() == 221184 && qwen.bankBytes() == 339738624);
+
+constexpr int heads = 32, kvHeads = 4, headDim = 128;
+constexpr int maxLayers = 4, maxTokens = 4096;
+constexpr int queryWidth = heads * headDim, kvWidth = kvHeads * headDim;
+constexpr std::size_t layerBytes = 350511616;
+// Indices of the four norms and the first tensor of each affine projection.
+enum Field : std::size_t {
+    inputNorm = 0, postNorm = 1, queryNorm = 2, keyNorm = 3,
+    query = 4, key = 7, value = 10, output = 13, router = 16,
+    expertBank = 19, layerFields = 28
+};
 
 // BF16 is little-endian on the local pipe. Reads may be unaligned.
 void finite(Input bytes) {
@@ -91,24 +102,111 @@ mx::array swiglu(const mx::array& gate, const mx::array& up) {
     return activation({gate, up})[0];
 }
 
+struct KVCache {
+    std::optional<mx::array> keys, values;
+
+    // Keep a BF16 prefix per layer. Match the 256-token growth of MLX-LM's
+    // KVCache without ever backing more than the negotiated context limit.
+    static mx::array append(std::optional<mx::array>& slot, const mx::array& update, int pos) {
+        const int end = pos + update.shape(2);
+        auto prefix = [](const mx::array& cache, int length) {
+            return mx::slice(cache, {0, 0, 0, 0}, {1, kvHeads, length, headDim});
+        };
+        if (pos == 0) slot.reset();
+        if (!slot || end > slot->shape(2)) {
+            auto extra = mx::zeros({1, kvHeads, std::min(256, maxTokens - pos), headDim}, mx::bfloat16);
+            if (pos) {
+                require(slot && pos <= slot->shape(2));
+                slot = mx::concatenate({prefix(*slot, pos), extra}, 2);
+            } else {
+                slot = extra;
+            }
+        }
+        slot = mx::slice_update(*slot, update, {0, 0, pos, 0}, {1, kvHeads, end, headDim});
+        return prefix(*slot, end);
+    }
+
+    // Only the newly written rows can introduce nonfinite cache state.
+    void validate(int pos, int rows) const {
+        for (auto buffer : {&keys, &values}) {
+            require(buffer->has_value());
+            const auto& data = buffer->value();
+            require(data.dtype() == mx::bfloat16 && data.flags().row_contiguous);
+            const auto stride = data.shape(2);
+            require(pos + rows <= stride);
+            for (int h = 0; h < kvHeads; ++h) {
+                auto start = data.data<Byte>() + (h * stride + pos) * headDim * 2;
+                finite({start, std::size_t(rows) * headDim * 2});
+            }
+        }
+    }
+};
+
+struct Tensor {
+    mx::Shape shape;
+    mx::Dtype type;
+    std::size_t bytes;
+};
+
 class Provider {
     std::optional<Layout> layout;
     std::size_t remaining = 0;
     std::size_t offset = 0;
+    std::vector<Tensor> fields;
     std::vector<mx::array> tensors;
+    std::vector<KVCache> caches;
+    int position = 0;
+
+    void describe(mx::Shape shape, mx::Dtype type) {
+        std::size_t bytes = mx::size_of(type);
+        for (auto size : shape) bytes *= size;
+        fields.push_back({shape, type, bytes});
+        remaining += bytes;
+    }
+
+    void projection(int inputs, int outputs, int count = 0) {
+        for (int i = 0; i < 3; ++i) {
+            mx::Shape shape;
+            if (count) shape.push_back(count);
+            shape.push_back(outputs);
+            shape.push_back(inputs / (i == 0 ? 8 : 64));
+            describe(shape, i == 0 ? mx::uint32 : mx::bfloat16);
+        }
+    }
+
+    void begin(Input body) {
+        require(body.size() == 2);
+        if (body[0] == 5) {
+            require(body[1] >= 1 && body[1] <= maxLayers);
+            layout = qwen;
+            caches.resize(body[1]);
+            for (int width : {qwen.width, qwen.width, headDim, headDim}) describe({width}, mx::bfloat16);
+            projection(qwen.width, queryWidth);
+            projection(qwen.width, kvWidth);
+            projection(qwen.width, kvWidth);
+            projection(queryWidth, qwen.width);
+            projection(qwen.width, qwen.experts);
+        } else {
+            require(body[0] == 1 && (body[1] == 1 || body[1] == 2));
+            layout = body[1] == 1 ? tiny : qwen;
+        }
+        const auto [experts, width, inner, top] = *layout;
+        projection(width, inner, experts);
+        projection(width, inner, experts);
+        projection(inner, width, experts);
+        if (!caches.empty()) {
+            require(fields.size() == layerFields && remaining == layerBytes);
+            remaining *= caches.size();
+        } else {
+            require(fields.size() == 9 && remaining == layout->bankBytes());
+        }
+    }
 
     void nextTensor() {
-        const auto [experts, width, inner, top] = *layout;
-        const auto index = tensors.size();
-        require(index < 9);
-        const bool down = index >= 6;
-        const bool weight = index % 3 == 0;
-        const int outputs = down ? width : inner;
-        const int columns = (down ? inner : width) / (weight ? 8 : 64);
-        const std::size_t bytes = std::size_t(experts) * outputs * columns * (weight ? 4 : 2);
+        const auto& tensor = fields[tensors.size() % fields.size()];
+        require(tensor.bytes <= remaining);
         // Upload directly into the final MLX allocation, one tensor at a time.
-        tensors.emplace_back(mx::allocator::malloc(bytes), mx::Shape{experts, outputs, columns},
-                             weight ? mx::uint32 : mx::bfloat16);
+        tensors.emplace_back(mx::allocator::malloc(tensor.bytes), tensor.shape, tensor.type);
     }
 
     void upload(Input data) {
@@ -126,10 +224,12 @@ class Provider {
                 offset = 0;
             }
         }
-        require(remaining || (offset == 0 && tensors.size() == 9));
+        const auto expected = caches.empty() ? fields.size() : layerFields * caches.size();
+        require(remaining || (offset == 0 && tensors.size() == expected));
     }
 
-    mx::array apply(const mx::array& input, const mx::array& indices, const mx::array& scores) const {
+    mx::array apply(const mx::array& input, const mx::array& indices, const mx::array& scores,
+                    std::size_t base = 0) const {
         const auto [experts, width, inner, top] = *layout;
         const int rows = indices.shape(1);
         const bool sorted = indices.size() >= 64;
@@ -146,6 +246,7 @@ class Provider {
         }
 
         auto project = [&](const mx::array& value, std::size_t start) {
+            start += base;
             return mx::gather_qmm(value, tensors[start], tensors[start + 1], tensors[start + 2],
                                   std::nullopt, ids, true, 64, 4, "affine", std::nullopt, sorted);
         };
@@ -156,6 +257,76 @@ class Provider {
         y = mx::reshape(y, {1, rows, top, width});
         auto result = mx::sum(mx::multiply(y, scores), -2);
         return mx::contiguous(mx::astype(result, mx::bfloat16));
+    }
+
+    mx::array decode(const mx::array& x, std::size_t layer, int pos) {
+        const auto base = layer * layerFields;
+        auto& cache = caches[layer];
+        const int rows = x.shape(1);
+        auto norm = [&](const mx::array& input, Field index) {
+            return mx::fast::rms_norm(input, tensors[base + index], 1e-6f);
+        };
+        auto linear = [&](const mx::array& input, Field index) {
+            auto i = base + index;
+            return mx::quantized_matmul(input, tensors[i], tensors[i + 1], tensors[i + 2],
+                                        true, 64, 4, "affine");
+        };
+        auto transpose = [](const mx::array& input) {
+            return mx::transpose(input, {0, 2, 1, 3});
+        };
+        auto project = [&](const mx::array& input, Field index, int count) {
+            return mx::reshape(linear(input, index), {1, rows, count, headDim});
+        };
+        auto rope = [&](const mx::array& input) {
+            return mx::fast::rope(transpose(input), headDim, false, 1000000.0f, 1.0f, pos);
+        };
+
+        auto normalized = norm(x, inputNorm);
+        auto q = rope(norm(project(normalized, query, heads), queryNorm));
+        auto k = rope(norm(project(normalized, key, kvHeads), keyNorm));
+        auto v = transpose(project(normalized, value, kvHeads));
+        auto keys = KVCache::append(cache.keys, k, pos);
+        auto values = KVCache::append(cache.values, v, pos);
+        auto attended = mx::fast::scaled_dot_product_attention(
+            q, keys, values, 1.0f / std::sqrt(float(headDim)), -1, rows == 1 ? "" : "causal");
+        auto h = mx::add(x, linear(mx::reshape(transpose(attended), {1, rows, queryWidth}), output));
+
+        auto hidden = norm(h, postNorm);
+        auto probabilities = mx::softmax(linear(hidden, router), -1, true);
+        auto partition = mx::argpartition(probabilities, -qwen.top, -1);
+        auto indices = mx::slice(partition, {0, 0, qwen.experts - qwen.top}, {1, rows, qwen.experts});
+        auto scores = mx::take_along_axis(probabilities, indices, -1);
+        scores = mx::divide(scores, mx::sum(scores, -1, true));
+        auto mixed = apply(hidden, indices, mx::expand_dims(scores, -1), base + expertBank);
+        return mx::add(h, mixed);
+    }
+
+    static Bytes encode(mx::array result, int rows, int width) {
+        const auto n = std::size_t(rows) * width * 2;
+        require(result.shape() == mx::Shape{1, rows, width} && result.dtype() == mx::bfloat16);
+        result.eval();
+        require(result.flags().row_contiguous && result.nbytes() == n);
+        finite({result.data<Byte>(), n});
+        Bytes reply(n + 1);
+        reply.front() = ok;
+        std::memcpy(reply.data() + 1, result.data<Byte>(), n);
+        return reply;
+    }
+
+    Bytes stage(Input body) {
+        require(body.size() >= 4 && body[1] >= 1 && body[1] <= maxRows);
+        const int rows = body[1];
+        const int pos = int(body[2]) * 256 + body[3];
+        require((pos == 0 || pos == position) && pos + rows <= maxTokens);
+        const auto bytes = body.subspan(4);
+        require(bytes.size() == std::size_t(rows) * qwen.width * 2);
+        finite(bytes);
+        auto x = bf16(bytes, {1, rows, qwen.width});
+        for (std::size_t i = 0; i < caches.size(); ++i) x = decode(x, i, pos);
+        auto reply = encode(mx::contiguous(x), rows, qwen.width);
+        for (const auto& cache : caches) cache.validate(pos, rows);
+        position = pos + rows;
+        return reply;
     }
 
     Bytes forward(Input body) const {
@@ -174,29 +345,26 @@ class Provider {
         auto result = apply(bf16(input, {1, rows, width}),
                             mx::array(ids.data(), {1, rows, top}, mx::uint32),
                             bf16(scores, {1, rows, top, 1}));
-        require(result.shape() == mx::Shape{1, rows, width} && result.nbytes() == n);
-        result.eval();
-        finite({result.data<Byte>(), n});
-        Bytes reply(n + 1);
-        reply.front() = ok;
-        std::memcpy(reply.data() + 1, result.data<Byte>(), n);
-        return reply;
+        return encode(result, rows, width);
     }
 
 public:
     Bytes handle(Input body) {
         require(!body.empty() && body.size() <= chunk + 1);
         if (!layout) {
-            require(body.size() == 2 && body[0] == 1 && (body[1] == 1 || body[1] == 2));
-            layout = body[1] == 1 ? tiny : qwen;
-            remaining = layout->bankBytes();
+            begin(body);
         } else if (remaining) {
             require(body[0] == 2);
             upload(body.subspan(1));
-        } else if (body[0] == 3) {
+        } else if (body[0] == 3 && caches.empty()) {
             return forward(body);
+        } else if (body[0] == 6 && !caches.empty()) {
+            return stage(body);
         } else {
             require(body.size() == 1 && body[0] == 4);
+            caches.clear();
+            position = 0;
+            fields.clear();
             tensors.clear();
             layout.reset();
             mx::synchronize();

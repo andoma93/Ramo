@@ -1,4 +1,4 @@
-"""Alternate local and peer Qwen3 inference on one checkpoint and one bank upload."""
+"""Alternate local and delegated Qwen3 inference with a single weight upload."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 from statistics import median
 
 from .client import Client, RamoError, Terms, _integer
+from ._expert_wire import STAGE_GRANTS
 from .model import LocalModel
 
 PROMPT = "The capital of Italy is"
@@ -80,7 +81,14 @@ def compare(model, storage, reference, *, limit=8, repetitions=10):
                 samples=samples)
 
 
-def _request(client, link):
+def _terms(stage_layers):
+    if stage_layers is None:
+        return Terms(384, 600, "qwen", model=True, cpu=True, gpu=True)
+    count = _integer(stage_layers, 1, len(STAGE_GRANTS))
+    return Terms(STAGE_GRANTS[count - 1], 600, "stage", model=True, cpu=True, gpu=True)
+
+
+def _request(client, link, terms):
     from .__main__ import verify, _safe
     client.select([link], browse=True)
     nearby = client.discover(4)
@@ -89,27 +97,30 @@ def _request(client, link):
     for i, peer in enumerate(nearby, 1):
         print(f"{i}. {_safe(peer.name)} (unverified)")
     n = _integer(int(input("Provider number: ")), 1, len(nearby))
-    terms = Terms(384, 600, "qwen", model=True, cpu=True, gpu=True)
     return client.request(nearby[n - 1], terms, link=link, verify=verify)
 
 
 def trial(args):
+    terms = _terms(args.stage_layers)
     with Client(args.agent) as client:
         if not client.budget["maximumMiB"]:
             raise RamoError("No available memory headroom.")
         with LocalModel("mlx", args.model, cpu=True, gpu=True, stream=True,
-                        resident_layers=args.resident_layers, timeout=360) as model:
+                        resident_layers=args.resident_layers, timeout=600) as model:
             reference, cold = _measure(model, PROMPT, args.max_tokens)
             print("Local baseline complete. Select a trusted provider.", flush=True)
-            lease = _request(client, args.link)
+            lease = _request(client, args.link, terms)
             try:
-                with model.remote_experts(lease, layer=args.layer, share_weights=True,
-                                          share_activations=True, compare=True) as storage:
-                    print("Bank uploaded. Comparing placements.", flush=True)
+                options = dict(layer=args.layer, share_weights=True, share_activations=True, compare=True)
+                placement = (model.remote_stage(lease, layers=args.stage_layers, **options)
+                             if args.stage_layers else model.remote_experts(lease, **options))
+                with placement as storage:
+                    print("Weights uploaded. Comparing placements.", flush=True)
                     report = compare(model, storage, reference, limit=args.max_tokens,
                                      repetitions=args.repetitions)
                     report.update(cold_local=cold, local_start_ms=model.load_ms + cold["wall_ms"],
-                                  layer=args.layer, resident_layers=args.resident_layers)
+                                  layer=args.layer, resident_layers=args.resident_layers,
+                                  workload=terms.workload, stage_layers=args.stage_layers, grant_mib=terms.mib)
                     if lease.status()["route"] != args.link or lease.status()["used"] != storage.bytes_written:
                         raise RamoError("Unexpected route or provider allocation.")
                     report["route_metrics"] = [{k: v for k, v in rec.items() if k != "link"}
@@ -130,6 +141,8 @@ def main(argv=None):
     parser.add_argument("--model", required=True, help="Local MLX Qwen3 MoE directory")
     parser.add_argument("--link", required=True, help="One trusted interface ID")
     parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--stage-layers", type=int, choices=range(1, len(STAGE_GRANTS) + 1),
+                        help="Delegate this many complete decoder layers starting at --layer.")
     parser.add_argument("--resident-layers", type=int, default=10)
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--repetitions", type=int, choices=range(2, 21, 2), default=10)
@@ -137,12 +150,19 @@ def main(argv=None):
         parser.add_argument("--" + flag, action="store_true", required=True)
     parser.add_argument("--report", type=Path, help="New local JSON file without prompts or identities")
     args = parser.parse_args(argv)
-    if not 0 <= args.layer < args.resident_layers <= 255 or not 2 <= args.max_tokens <= 128:
+    if (not 0 <= args.layer < args.resident_layers <= 255 or not 2 <= args.max_tokens <= 128
+            or args.repetitions % 2):
         parser.error("Choose a resident expert layer and 2 to 128 tokens.")
+    if args.stage_layers and (args.layer + args.stage_layers > args.resident_layers or args.resident_layers > 48):
+        parser.error("The full stage must be resident within the 48-layer model.")
     try:
         if args.report and args.report.exists():
             raise ValueError("Choose a new report file.")
-        print("One bank and input activations will be shared. Use only a trusted provider and model.")
+        if args.stage_layers:
+            print(f"Sharing {args.stage_layers} full decoder layers and hidden states with a trusted provider. "
+                  f"Inputs can reveal tokens. The provider holds KV state. Requesting {_terms(args.stage_layers).mib} MiB.")
+        else:
+            print("One bank and input activations will be shared. Use only a trusted provider and model.")
         data = json.dumps(trial(args), allow_nan=False)
         if args.report:
             with args.report.open("x", encoding="utf-8") as out:

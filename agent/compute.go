@@ -21,6 +21,10 @@ import (
 var errUnavailable = errors.New("session unavailable or expired")
 var errWorkload = errors.New("workload not approved for this operation")
 
+// Shared transport and GPU requirements. Each workload still needs its own
+// explicit, matching approval and wire revision.
+func mlxWorkload(work string) bool { return work == "qwen" || work == "stage" }
+
 // A grant has exactly one purpose. A model lease can never become storage,
 // and a memory grant has no way to start a model.
 func validWork(work string, adaptive bool, mib int) bool {
@@ -31,17 +35,22 @@ func validWork(work string, adaptive bool, mib int) bool {
 		return mib >= inference.MinMiB
 	case "qwen":
 		return !adaptive && mib >= expertMinMiB
+	case "stage":
+		return !adaptive && mib >= stageMinMiB
 	}
 	return false
 }
 func (c command) permits(work string, adaptive bool, mib int) bool {
-	compute := work == "moe" || work == "qwen"
+	compute := work == "moe" || mlxWorkload(work)
 	return work == c.Workload && adaptive == c.Adaptive && validWork(work, adaptive, mib) &&
-		c.Cpu == compute && c.Model == compute && c.Gpu == (work == "qwen")
+		c.Cpu == compute && c.Model == compute && c.Gpu == mlxWorkload(work)
 }
 func revision(work string) string {
 	if work == "qwen" {
 		return "qwen3-mlx-q4-v1"
+	}
+	if work == "stage" {
+		return "qwen3-stage-q4-v1"
 	}
 	if work == "moe" {
 		return inference.Model + "/" + inference.Revision
@@ -49,14 +58,14 @@ func revision(work string) string {
 	return ""
 }
 func (p packet) validWorkload() bool {
-	qwen := p.Workload == "qwen"
+	mlx := mlxWorkload(p.Workload)
 	return validWork(p.Workload, p.Adaptive, p.Mib) && p.Revision == revision(p.Workload) &&
-		p.Model == qwen && p.Cpu == qwen && p.Gpu == qwen
+		p.Model == mlx && p.Cpu == mlx && p.Gpu == mlx
 }
 func (s *session) terms(op string) packet {
-	qwen := s.Workload == "qwen"
+	mlx := mlxWorkload(s.Workload)
 	return packet{Op: op, Mib: s.Mib, Seconds: s.Seconds, Workload: s.Workload, Adaptive: s.Adaptive,
-		Revision: revision(s.Workload), Model: qwen, Cpu: qwen, Gpu: qwen}
+		Revision: revision(s.Workload), Model: mlx, Cpu: mlx, Gpu: mlx}
 }
 
 func strictJSON(data []byte, v any) error {
@@ -208,7 +217,7 @@ func (e *engine) call(in inference.Input) (inference.Output, error) {
 func (a *agent) startCompute(s *session) bool {
 	var engine *engine
 	var err error
-	if s.Workload == "qwen" {
+	if mlxWorkload(s.Workload) {
 		engine, err = a.spawnExpert(s.ctx, s.deadline)
 	} else {
 		engine, err = spawnEngine(s.ctx, s.deadline, s.Adaptive)

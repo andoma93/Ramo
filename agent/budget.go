@@ -50,7 +50,7 @@ func (a *agent) canReserveLocked(mib int, workload string) bool {
 	// remembered requests are checked here and again at activation.
 	a.hardware.AvailableMiB = hardware.AvailableMiB()
 	b := budgetFor(a.hardware.TotalMiB, a.hardware.AvailableMiB, hardware.Pressure() || a.pressureSamples > 0)
-	if workload == "qwen" && b.AvailableMiB-mib < 512 {
+	if mlxWorkload(workload) && b.AvailableMiB-mib < 512 {
 		return false
 	}
 	return mib <= b.MaximumMiB

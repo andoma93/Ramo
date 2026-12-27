@@ -28,7 +28,7 @@ type accessRule struct {
 // Changing the execution backend requires new owner consent. The on-wire
 // revision stays unchanged because the tensor layouts have not changed.
 func policyRevision(workload string) string {
-	if workload == "qwen" {
+	if mlxWorkload(workload) {
 		return revision(workload) + "+bundled-v1"
 	}
 	return revision(workload)
@@ -86,7 +86,7 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 		a.notice = "Choose limits within the request and your local quota."
 		return
 	}
-	if s.Workload == "qwen" && !validExpertHelper(a.expert) {
+	if mlxWorkload(s.Workload) && !validExpertHelper(a.expert) {
 		a.notice = "The bundled expert worker is unavailable. Use the complete Ramo app on Apple silicon with macOS 15 or later."
 		return
 	}
@@ -111,6 +111,10 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 // Recheck permission and current memory at acceptance and after startup.
 // In particular, waiting for a worker must never extend a withdrawn offer.
 func (a *agent) admitLocked(s *session) bool {
+	return a.authorizedLocked(s) && a.canReserveLocked(s.Mib, s.Workload)
+}
+
+func (a *agent) authorizedLocked(s *session) bool {
 	if s != a.in || !a.live(s) || !a.offer || !a.enabled[s.controlLink] ||
 		a.deniedLocked(s.Fingerprint) || s.Mib > a.limit {
 		return false
@@ -120,7 +124,7 @@ func (a *agent) admitLocked(s *session) bool {
 			return false
 		}
 	}
-	return a.canReserveLocked(s.Mib, s.Workload)
+	return true
 }
 
 func (a *agent) disableAccessLocked(reason string) {

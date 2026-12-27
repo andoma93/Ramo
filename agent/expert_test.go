@@ -16,7 +16,7 @@ func TestExpertLayouts(t *testing.T) {
 	reject := func(b expertBank, bodies ...[]byte) {
 		t.Helper()
 		for _, body := range bodies {
-			if _, _, err := b.plan(body); err == nil {
+			if _, _, err := b.plan("qwen", body); err == nil {
 				t.Fatal("unexpected expert transition")
 			}
 		}
@@ -28,7 +28,7 @@ func TestExpertLayouts(t *testing.T) {
 		layout         byte
 		size, width, k int
 	}{{1, 221184, 128, 2}, {2, 339738624, 2048, 8}} {
-		bank, n, err := empty.plan([]byte{1, tc.layout})
+		bank, n, err := empty.plan("qwen", []byte{1, tc.layout})
 		if err != nil || n != 1 || bank.size != tc.size || bank.remaining != tc.size {
 			t.Fatal("bad reservation")
 		}
@@ -37,7 +37,7 @@ func TestExpertLayouts(t *testing.T) {
 		for bank.remaining > 0 {
 			data := fullChunk[:1+min(chunk, bank.remaining)]
 			left := bank.remaining - len(data) + 1
-			bank, n, err = bank.plan(data)
+			bank, n, err = bank.plan("qwen", data)
 			if err != nil || n != 1 || bank.remaining != left {
 				t.Fatal("incorrect append")
 			}
@@ -51,12 +51,12 @@ func TestExpertLayouts(t *testing.T) {
 				continue
 			}
 			reject(bank, request[:len(request)-1], append(request, 0))
-			after, size, err := bank.plan(request)
+			after, size, err := bank.plan("qwen", request)
 			if err != nil || size != 1+2*rows*tc.width || after != bank {
 				t.Fatal("incorrect output shape")
 			}
 		}
-		if result, n, err := bank.plan([]byte{4}); err != nil || n != 1 || result != empty {
+		if result, n, err := bank.plan("qwen", []byte{4}); err != nil || n != 1 || result != empty {
 			t.Fatal("release retained a bank")
 		}
 	}
@@ -165,6 +165,8 @@ func expertFixture() int {
 		result := []byte{1}
 		if data[0] == 3 {
 			result = append(result, data[2:2+256*int(data[1])]...)
+		} else if data[0] == 6 {
+			result = append(result, data[4:]...)
 		}
 		if string(mode) == "bad-reply" {
 			result[0] = 0
@@ -234,12 +236,22 @@ func TestExpertBundle(t *testing.T) {
 
 func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 	t.Helper()
+	return mlxGrant(t, mode, "qwen", 384)
+}
+
+func mlxGrant(t *testing.T, mode, work string, mib int) (*agent, *agent, string) {
+	t.Helper()
+	cmd := func(op, id string) command {
+		c := expertCommand(op, id)
+		c.Workload, c.Mib = work, mib
+		return c
+	}
 	a, b := testAgent(t), testAgent(t)
 	if expertSupported && mode != "missing" {
 		b.expert = expertFixturePath(t, mode)
 	}
 	r := provide(t, b)
-	request := expertCommand("request", "")
+	request := cmd("request", "")
 	a.action(request)
 	if a.snapshot().Connecting {
 		t.Fatal("desktop initiated an outbound expert request")
@@ -254,7 +266,7 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 	if out.Fingerprint != b.me.fingerprint {
 		t.Fatal("unexpected provider")
 	}
-	confirm := expertCommand("confirm", out.Id)
+	confirm := cmd("confirm", out.Id)
 	confirm.Gpu = false
 	if a.handle(t.Context(), query{command: confirm}, &reply{}) == nil {
 		t.Fatal("missing requester consent")
@@ -269,10 +281,10 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 		return a, b, out.Id
 	}
 	in := waitFor(t, b, func(s screen) bool { return s.Incoming != nil }).Incoming
-	if in.Fingerprint != a.me.fingerprint || in.Workload != "qwen" || in.State != "pending" {
+	if in.Fingerprint != a.me.fingerprint || in.Workload != work || in.State != "pending" {
 		t.Fatal("unexpected approval")
 	}
-	allow := expertCommand("allow", in.Id)
+	allow := cmd("allow", in.Id)
 	// Removal during review must prevent approval.
 	if os.Rename(b.expert, b.expert+".away") != nil {
 		t.Fatal("cannot simulate a missing helper")
@@ -285,7 +297,14 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 		t.Fatal("cannot restore fixture")
 	}
 	for _, change := range []func(*command){
-		func(c *command) { c.Gpu = false }, func(c *command) { c.Mib = 383 }, func(c *command) { c.Adaptive = true },
+		func(c *command) { c.Gpu = false }, func(c *command) { c.Mib = mib - 1 }, func(c *command) { c.Adaptive = true },
+		func(c *command) {
+			if c.Workload == "stage" {
+				c.Workload = "qwen"
+			} else {
+				c.Workload = "stage"
+			}
+		},
 		func(c *command) { c.Id = randomID() },
 	} {
 		bad := allow

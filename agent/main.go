@@ -76,6 +76,7 @@ type session struct {
 	remember    *accessRule // Commit only after the accepted worker is ready.
 	scoped      bool        // Keep all provider-side connections on the reviewed link.
 	bank        expertBank
+	uploadCheck time.Time
 }
 
 func newAgent(me *identity, path string) *agent {
@@ -269,8 +270,8 @@ func (a *agent) action(c command) {
 		a.retryAccessLocked()
 		return
 	case "request", "manual":
-		if c.Workload == "qwen" {
-			a.notice = "Use the local SDK to request a trained expert bank."
+		if mlxWorkload(c.Workload) {
+			a.notice = "Use the local SDK to request Qwen3 inference."
 			return
 		}
 		if len(a.out) >= 8 || a.connecting != nil {

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import TypedDict
 
 from ._pipe import Pipe, ProtocolError, RamoError, Unavailable
+from ._expert_wire import STAGE_GRANTS
 
 MIB = 1024 * 1024
 MAX_GRANT_MIB = 65536
@@ -216,15 +217,16 @@ class Terms:
     gpu: bool = False
 
     def __post_init__(self):
-        if self.workload not in ("blocks", "moe", "qwen"):
-            raise ValueError("Expected blocks, moe or qwen.")
-        compute, qwen = self.workload != "blocks", self.workload == "qwen"
-        if (self.model is not compute or self.cpu is not compute or self.gpu is not qwen
+        minimum = {"blocks": 1, "moe": 16, "qwen": 384, "stage": STAGE_GRANTS[0]}
+        if type(self.workload) is not str or self.workload not in minimum:
+            raise ValueError("Expected blocks, moe, qwen or stage.")
+        compute, metal = self.workload != "blocks", self.workload in ("qwen", "stage")
+        if (self.model is not compute or self.cpu is not compute or self.gpu is not metal
                 or type(self.adaptive) is not bool):
-            raise ValueError("Compute requires explicit model and CPU consent. Only qwen requires GPU consent.")
+            raise ValueError("Compute requires model and CPU consent. Both Qwen3 workloads require GPU consent.")
         if self.adaptive and self.workload != "moe":
             raise ValueError("Adaptive placement requires a moe grant.")
-        _integer(self.mib, 384 if qwen else (16 if compute else 1), MAX_GRANT_MIB)
+        _integer(self.mib, minimum[self.workload], MAX_GRANT_MIB)
         _integer(self.seconds, 1, 600)
 
     def _fields(self):

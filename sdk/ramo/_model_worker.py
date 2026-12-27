@@ -98,6 +98,10 @@ def run(channel, source):
             elif request["op"] == "remote":
                 model.remote(request["layer"], install, evaluate, compare=request.get("compare") is True)
                 send(done=True)
+            elif request["op"] == "stage":
+                model.stage(request["layer"], request["layers"], install, evaluate,
+                            compare=request.get("compare") is True)
+                send(done=True)
             elif request["op"] == "placement":
                 model.placement(request["mode"])
                 send(done=True)
@@ -115,6 +119,7 @@ def run(channel, source):
                      if request.get("gpu_layers") else
                      "Cannot load this checkpoint. Check its format, context, runtime and available memory."),
             "remote": "Select a resident Qwen3 MoE layer matching a supported MLX layout.",
+            "stage": "Select consecutive resident Qwen3-30B-A3B layers with affine 4-bit projections.",
             "attach": "Use a supported Qwen3 MoE layer with affine 4-bit experts.",
             "generate": "Generation failed. Check the vocabulary, context and available memory.",
         }.get(request.get("op"), "Model operation failed."))

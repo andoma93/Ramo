@@ -4,7 +4,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.10.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.11.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -21,13 +21,14 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
 - **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
 - **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. For peer computation the lending Mac needs only Ramo, macOS 15 or later and explicit model, CPU and Metal approval. The requester supplies the model and uses the SDK. Activations can disclose prompt information.
+- **Move consecutive layers together.** Try [one to four complete Qwen3 layers](MODELS.md#move-consecutive-layers-together) with a single peer. The peer keeps attention history and computes routing and experts. Two layers require a 768 MiB grant. Use only public test prompts.
 - **See the [two-Mac compute test](MODELS.md#qwen3-computation-over-wi-fi).** The M5 decoded at 17.14 tokens/s alone and 12.34 with one expert bank on an M2 Pro over Wi-Fi. A separate [storage test](MODELS.md#two-macs-over-wi-fi) measured how cache misses affect generation.
 
 [Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.10.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.10.0/Ramo-0.10.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.11.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.11.0/Ramo-0.11.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -458,6 +459,13 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Include a fixed, sandboxed MLX worker in the Mac app. The requester sends one bank and bounded numerical inputs over an approved direct session. The provider needs no separate environment, checkpoint or runtime download. Require fresh consent after migration from the Python worker.
 - [x] Check native worker replies against the Python reference, including release, reload and invalid inputs.
 - [x] Verify the packaged provider on a second Mac without a separate Python environment. Check a [small memory grant](VALIDATION.md#two-macs-over-wi-fi) and compare the full checkpoint against the requester alone.
+
+### Step 26 — Run consecutive decoder layers in one call
+
+- [x] Add a distinct permission for complete Qwen3 decoder layers on an Apple silicon provider. Reject incompatible checkpoints, quotas and sequence positions.
+- [x] Upload each layer once and exchange one activation batch per stage. Keep the attention cache on the provider and reset it between generations.
+- [x] Add an alternating full-model trial with a held-out prompt, token checks and a final run after releasing the local copies.
+- [ ] Compare the same two-layer placement on two Macs over Wi-Fi and an active Thunderbolt Bridge. Report upload cost, first token, decode speed, overall time and memory separately.
 
 ### Next placement decisions
 

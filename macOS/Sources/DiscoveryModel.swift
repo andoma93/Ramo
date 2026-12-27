@@ -83,7 +83,7 @@ final class DiscoveryModel: ObservableObject {
             return "Qwen3 sharing requires macOS \(Self.minimumExpertMacOS) or later. This Mac runs macOS \(macOSMajor)."
         }
         guard expertHelperAvailable() else {
-            return "The built-in Metal helper is unavailable. Reinstall the complete Ramo app to share Qwen3 experts."
+            return "The built-in Metal helper is unavailable. Reinstall the complete Ramo app to run Qwen3 requests."
         }
         return nil
     }
@@ -95,7 +95,7 @@ final class DiscoveryModel: ObservableObject {
 
     func canRemember(_ session: Session) -> Bool {
         accessError == nil && snapshot?.persistent == true && session.matches(pending) && session.automatic != true &&
-        enabled.contains(where: { $0.id == session.route }) && (session.workload != .qwen || expertIssue == nil)
+        enabled.contains(where: { $0.id == session.route }) && (!session.workload.usesMetalHelper || expertIssue == nil)
     }
 
     var borrowedMiB: Int { providers.filter(\.granted).reduce(0) { $0 + $1.mib } }
@@ -360,7 +360,7 @@ final class DiscoveryModel: ObservableObject {
               permissions.allows(session.workload, adaptive: session.adaptive),
               mib >= session.workload.minimumMiB, mib <= min(snapshot.limit, session.mib, MemoryBudget.protocolLimit),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
-        if session.workload == .qwen, let issue = expertIssue {
+        if session.workload.usesMetalHelper, let issue = expertIssue {
             message = issue
             return
         }
@@ -380,7 +380,7 @@ final class DiscoveryModel: ObservableObject {
         }
         send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
                           cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive,
-                          gpu: session.workload == .qwen ? permissions.gpu : nil,
+                          gpu: session.workload.usesMetalHelper ? permissions.gpu : nil,
                           remember: remember))
     }
 

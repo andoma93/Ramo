@@ -65,18 +65,21 @@ func TestTrainedExpertStorage(t *testing.T) {
 	var expert string
 	switch plan {
 	case "storage", "cache", "prefetch":
-	case "remote", "paired":
+	case "remote", "paired", "stage":
 		approval.Workload = "qwen"
+		if plan == "stage" {
+			approval.Workload, approval.Mib = "stage", 768
+		}
 		approval.Cpu, approval.Gpu, approval.Model = true, true, true
 		expert = os.Getenv("RAMO_TEST_EXPERT")
 		if expert == "" {
-			t.Skip("Set RAMO_TEST_EXPERT to the installed ramo-expert for remote and paired trials.")
+			t.Skip("Set RAMO_TEST_EXPERT to the installed ramo-expert for compute trials.")
 		}
 		if !validExpertHelper(expert) {
 			t.Fatal("expected an absolute, local, non-symlink RAMO_TEST_EXPERT on macOS 15 or later")
 		}
 	default:
-		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch, remote or paired")
+		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch, remote, paired or stage")
 	}
 	link := os.Getenv("RAMO_TEST_LINK")
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
@@ -110,7 +113,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 	pin := out.Text()
 	p := testAgent(t)
 	p.expert = expert
-	p.action(command{Op: "configure", Offer: true, Links: []string{link}, Limit: 384})
+	p.action(command{Op: "configure", Offer: true, Links: []string{link}, Limit: approval.Mib})
 	s := p.snapshot()
 	if !s.Offer || s.Persistent || s.Browse || s.Fingerprint == pin ||
 		!slices.ContainsFunc(s.Links, func(l linkView) bool { return l.Enabled && l.Id == link && l.Port > 0 }) ||
@@ -129,7 +132,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 	}
 	matches := func(v *sessionView) bool {
 		return v != nil && v.Fingerprint == pin && v.Route == link && v.Workload == approval.Workload &&
-			v.Mib == 384 && v.Seconds == 600 && !v.Adaptive && validID(v.Id, 32)
+			v.Mib == approval.Mib && v.Seconds == 600 && !v.Adaptive && validID(v.Id, 32)
 	}
 	in := p.snapshot().Incoming
 	if !matches(in) || in.State != "pending" || in.Used != 0 || in.Known {
@@ -161,7 +164,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 	if !out.Scan() || strictJSON(out.Bytes(), &report) != nil || len(report.Local) != 10 || len(report.Remote) != 10 ||
 		report.LoadMS <= 0 || report.UploadMS <= 0 || report.Written != int64(report.Used) ||
 		report.IDs < 2 || report.IDs > 8 || report.UnseenIDs < 1 || report.UnseenIDs > 8 ||
-		report.Used <= 0 || report.Used > 384*MiB {
+		report.Used <= 0 || report.Used > approval.Mib*MiB {
 		t.Fatal("trained expert transfer or token comparison failed")
 	}
 	for i := range report.Local {
@@ -170,7 +173,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 		}
 	}
 	cacheKeys := []string{"hits", "misses", "evictions", "prefetched", "useful", "unused", "resident_bytes", "peak_bytes", "steps"}
-	if plan == "paired" {
+	if plan == "paired" || plan == "stage" {
 		var details struct {
 			IDs   bool `json:"same_ids"`
 			Pairs int  `json:"pairs"`
@@ -180,7 +183,10 @@ func TestTrainedExpertStorage(t *testing.T) {
 			t.Fatal("unexpected paired trial")
 		}
 	}
-	if plan == "remote" || plan == "paired" {
+	if plan == "stage" && (report.Used != 2*350511616 || report.Sent != report.Received) {
+		t.Fatal("expected a complete two-layer stage with symmetric hidden states")
+	}
+	if plan == "remote" || plan == "paired" || plan == "stage" {
 		if report.Calls < 11 || report.Sent <= 0 || report.Received <= 0 || report.ComputeMS <= 0 ||
 			report.Read != 0 || report.ReadMS != 0 || report.Stats != nil {
 			t.Fatal("missing or inconsistent remote expert metrics")
@@ -222,14 +228,14 @@ func TestTrainedExpertStorage(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if plan == "paired" {
+	if plan == "paired" || plan == "stage" {
 		t.Logf("Same host, ten alternating pairs. Totals include warm-up, held-out input and final remote-only run. Paired report %s", report.Paired)
 	} else {
 		t.Logf("Same host, local first, then %s. Each mode has one warm-up and ten timed trials. Totals include warm-up and exclude the unseen prompt.", plan)
 	}
 	t.Logf("load_ms=%.3f upload_ms=%.3f ids=%d unseen_ids=%d bytes_written=%d used_bytes=%d released_used_bytes=0",
 		report.LoadMS, report.UploadMS, report.IDs, report.UnseenIDs, report.Written, report.Used)
-	if plan == "remote" || plan == "paired" {
+	if plan == "remote" || plan == "paired" || plan == "stage" {
 		t.Logf("sent_bytes=%d received_bytes=%d calls=%d compute_ms=%.3f",
 			report.Sent, report.Received, report.Calls, report.ComputeMS)
 	} else {

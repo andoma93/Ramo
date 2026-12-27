@@ -184,7 +184,7 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	// Only one command at a time reaches the caller's data channels. Lease
 	// cancellation and control heartbeats remain independent of these writes.
 	if c.Op == "expert" {
-		if s.Workload != "qwen" {
+		if !mlxWorkload(s.Workload) || (c.Workload != "" && c.Workload != s.Workload) {
 			return errWorkload
 		}
 		var err error

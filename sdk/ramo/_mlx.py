@@ -1,17 +1,18 @@
-"""Offline MLX-LM inference and optional paging of a single Qwen3 MoE layer."""
+"""Offline MLX-LM inference, expert paging and optional Qwen3 delegation."""
 
 import json
 import mmap
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 from mlx_lm.generate import generate_step, generation_stream, wired_limit
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
-from ._expert_wire import LAYOUTS, MAX_ROWS
+from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
 
 
 class MLXBackend:
@@ -33,6 +34,7 @@ class MLXBackend:
         self.model, config = load_model(path, lazy=stream, trust_remote_code=False)
         self.files = []
         self._control = None
+        self._stage_control = None
         if stream:
             # Drop the lazy tensors before evaluating the resident half.
             index = {}
@@ -102,10 +104,35 @@ class MLXBackend:
         block.mlp = delegate
         mx.clear_cache()
 
+    def stage(self, layer, count, upload, evaluate, *, compare=False):
+        if (self.model.model_type != "qwen3_moe" or type(layer) is not int or type(count) is not int
+                or not 1 <= count <= len(STAGE_GRANTS) or not 0 <= layer <= 48 - count):
+            raise ValueError("Invalid decoder interval.")
+        blocks = self.model.model.layers
+        original = blocks[layer:layer + count]
+        tensors = _stage_weights(self.model.args, original)
+        # Validate all descriptors before starting an upload. Expose one view at a time.
+        upload(count, (memoryview(np.asarray(t.view(mx.uint8))).cast("B") for t in tensors))
+        stage = _RemoteStage(evaluate)
+        blocks[layer:layer + count] = [stage]
+        if compare:
+            self._stage_control = (layer, original, stage)
+        mx.clear_cache()
+
     def placement(self, mode):
-        if self._control is None or mode not in ("local", "remote", "release_control"):
+        if (self._control is None and self._stage_control is None) or mode not in ("local", "remote", "release_control"):
             raise ValueError("No paired expert trial is active.")
         mx.synchronize(generation_stream)
+        if self._stage_control is not None:
+            layer, original, stage = self._stage_control
+            blocks = self.model.model.layers
+            n = 1 if blocks[layer] is stage else len(original)
+            blocks[layer:layer + n] = original if mode == "local" else [stage]
+            if mode == "release_control":
+                self._stage_control = None
+                del original
+                mx.clear_cache()
+            return
         block, original, delegate = self._control
         block.mlp = original if mode == "local" else delegate
         if mode == "release_control":
@@ -203,6 +230,55 @@ class _MappedExperts(_ExpertBank):
             raw = np.frombuffer(data, np.uint8, count=count * n, offset=offset).reshape(count, n)
             selected = raw if len(active) == count else raw[active]
             proj[key] = mx.array(selected).view(dtype).reshape(len(active), *shape)
+
+
+def _stage_weights(args, blocks):
+    """Only the fixed architecture implemented by the provider may cross the link."""
+    spec = dict(hidden_size=2048, num_hidden_layers=48, head_dim=128, num_attention_heads=32,
+                num_key_value_heads=4, num_experts=128, num_experts_per_tok=8,
+                moe_intermediate_size=768, norm_topk_prob=True, rms_norm_eps=1e-6,
+                rope_theta=1_000_000, rope_scaling=None, decoder_sparse_step=1, mlp_only_layers=[])
+    if any(getattr(args, key) != value for key, value in spec.items()):
+        raise ValueError("Unsupported Qwen3 stage configuration.")
+    tensors = []
+    for block in blocks:
+        _ExpertBank(block.mlp.switch_mlp, block.mlp.num_experts)
+        if block.mlp.sharding_group is not None or not block.mlp.norm_topk_prob:
+            raise ValueError("Unsupported stage routing.")
+        for path, key, shape, dtype in stage_tensors():
+            module = block
+            for name in path.split("."):
+                module = getattr(module, name)
+            if len(shape) == 2 and (not isinstance(module, nn.QuantizedLinear)
+                                    or module.bits != 4 or module.group_size != 64
+                                    or module.mode != "affine" or "bias" in module):
+                raise ValueError("Unsupported affine projection.")
+            tensor = module[key]
+            if tensor.shape != shape or tensor.dtype != getattr(mx, dtype):
+                raise ValueError("Unexpected decoder tensor.")
+            tensors.append(tensor)
+    return tensors
+
+
+class _RemoteStage:
+    """One local layer slot for an interval with provider-owned keys and values."""
+
+    def __init__(self, evaluate):
+        self.evaluate = evaluate
+
+    def __call__(self, x, mask, cache):
+        if (x.ndim != 3 or x.shape[0] != 1 or x.shape[2] != 2048 or x.dtype != mx.bfloat16
+                or cache is None or cache.offset + x.shape[1] > STAGE_CONTEXT):
+            raise ValueError("Expected one bounded BF16 sequence with a KV cache.")
+        inputs = np.asarray(x.view(mx.uint16))[0]
+        results = []
+        # Each batch is causal. A fresh MLX-LM cache starts at position zero,
+        # which also resets the provider's KV state for every delegated layer.
+        for start in range(0, len(inputs), MAX_ROWS):
+            batch = inputs[start:start + MAX_ROWS]
+            results.append(self.evaluate([len(batch), cache.offset], batch.tobytes(), batch.nbytes))
+            cache.offset += len(batch)
+        return mx.array(np.frombuffer(b"".join(results), dtype=np.uint16)).view(mx.bfloat16).reshape(x.shape)
 
 
 class _RemoteMLP:

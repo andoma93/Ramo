@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._cache import ExpertCache
-from ._remote import RemoteExperts
+from ._expert_wire import STAGE_CONTEXT
+from ._remote import RemoteExperts, RemoteStage
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
@@ -219,20 +220,20 @@ class LocalModel:
                 if "error" in reply:
                     raise RamoError(reply["error"])
                 if "done" in reply:
-                    if op in ("load", "attach", "remote", "placement") and reply["done"] is not True:
+                    if op in ("load", "attach", "remote", "stage", "placement") and reply["done"] is not True:
                         raise ProtocolError("Missing local model acknowledgement.")
                     if op == "load" and self._layers:
                         count = reply.get("offloaded")
                         if type(count) is not int or count < 1 or count > 65536:
                             raise ProtocolError("GPU offload was not confirmed.")
                         self.offloaded_layers = count
-                    if op in ("attach", "remote") and not self._storage.bytes_written:
+                    if op in ("attach", "remote", "stage") and not self._storage.bytes_written:
                         raise ProtocolError("The worker did not upload an expert bank.")
                     return reply["done"]
                 if self._storage is None:
                     raise ProtocolError("No expert storage is active.")
                 if isinstance(self._storage, RemoteExperts):
-                    if op == "remote" and "layout" in reply:
+                    if op in ("remote", "stage") and "layout" in reply:
                         self._storage._upload(child.stdout, reply["layout"])
                         child.stdin.write(b"ok\n")
                     elif op == "generate" and "evaluate" in reply:
@@ -311,16 +312,39 @@ class LocalModel:
         if not isinstance(lease, Lease) or lease.terms.workload != "qwen":
             raise RamoError("Select an approved Qwen compute grant.")
         _integer(layer, 0, 255)
-        storage = self._storage = RemoteExperts(lease)
+        with self._delegate(RemoteExperts(lease), "remote", layer=layer, compare=compare) as storage:
+            yield storage
+
+    @contextmanager
+    def remote_stage(self, lease: Lease, *, layer: int, layers: int, share_weights=False,
+                     share_activations=False, compare=False):
+        """Delegate consecutive full decoder layers. Hidden states can reveal tokens."""
+        self._check()
+        if (self._backend != "mlx" or self._storage is not None or type(compare) is not bool
+                or share_weights is not True or share_activations is not True):
+            raise RamoError("Explicitly allow sharing both MLX weights and hidden states.")
+        if not isinstance(lease, Lease) or lease.terms.workload != "stage":
+            raise RamoError("Select an approved decoder stage grant.")
+        _integer(layer, 0, 47)
+        stage = RemoteStage(lease, layers)
+        resident = self._resident or (24 if self._stream else 48)
+        if self._context > STAGE_CONTEXT or layer + layers > min(48, resident):
+            raise ValueError("Choose resident layers with context at most 4096.")
+        with self._delegate(stage, "stage", layer=layer, layers=layers, compare=compare) as storage:
+            yield storage
+
+    @contextmanager
+    def _delegate(self, storage, op, **args):
+        self._storage = storage
         try:
             start = time.perf_counter()
-            self._run("remote", layer=layer, compare=compare)
+            self._run(op, **args)
             storage.upload_ms = (time.perf_counter() - start) * 1000
             yield storage
         except BaseException:
             # Never retry a partial transfer or replay a failed model call.
             if storage._layout is not None:
-                lease.close()
+                storage._lease.close()
             raise
         else:
             storage._release()

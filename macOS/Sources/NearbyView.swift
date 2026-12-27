@@ -87,10 +87,20 @@ struct NearbyView: View {
                             .padding(.horizontal, 22)
                             .padding(.vertical, 8)
                         }
+                        .scrollIndicators(model.pending == nil ? .automatic : .visible)
                     }
                     Divider()
                     HStack {
-                        if model.savedPermissions.isEmpty && model.accessError == nil && model.snapshot?.retryAccess != true {
+                        if let pending = model.pending, pending.workload == .stage, model.accessError == nil {
+                            Text("Review the checks above, then scroll down.")
+                            Spacer()
+                            Button {
+                                proxy.scrollTo(pending.reviewKey, anchor: .bottom)
+                            } label: {
+                                Label("Show approval controls", systemImage: "arrow.down.circle")
+                            }
+                            .buttonStyle(.link)
+                        } else if model.savedPermissions.isEmpty && model.accessError == nil && model.snapshot?.retryAccess != true {
                             Label("Review saved access in Fingerprint & devices. Keep sensitive data off shared devices.", systemImage: "lock")
                         } else {
                             Label(model.accessError == nil ? "Saved permissions · \(model.savedPermissions.count)" :
@@ -111,6 +121,9 @@ struct NearbyView: View {
                 .onChange(of: model.review) { _, _ in
                     panel = nil
                     if let s = model.pending { proxy.scrollTo(s.reviewKey, anchor: .top) }
+                }
+                .onChange(of: model.pending?.reviewKey) { _, key in
+                    if let key, key.workload == .stage { proxy.scrollTo(key, anchor: .top) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

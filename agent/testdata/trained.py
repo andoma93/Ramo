@@ -36,6 +36,8 @@ def request_lease(client, link, channel, plan):
 
     terms = (Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)
              if plan in ("remote", "paired") else Terms(384, 600, workload="blocks"))
+    if plan == "stage":
+        terms = Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)
     lease = client.request(target, terms, verify=verify, link=link)
     assert verified and lease.fingerprint == expected_pin and lease.terms == terms
     assert client.refresh() == (lease,) and lease.status()["used"] == 0
@@ -64,6 +66,9 @@ def timing(result):
 
 
 def attach(model, lease, plan):
+    if plan == "stage":
+        return model.remote_stage(lease, layer=0, layers=2, share_weights=True,
+                                  share_activations=True, compare=True)
     if plan in ("remote", "paired"):
         return model.remote_experts(lease, layer=0, share_weights=True, share_activations=True,
                                     compare=plan == "paired")
@@ -73,7 +78,7 @@ def attach(model, lease, plan):
 
 
 def counters(storage, plan):
-    if plan in ("remote", "paired"):
+    if plan in ("remote", "paired", "stage"):
         return dict(sent_bytes=storage.sent_bytes, received_bytes=storage.received_bytes,
                     calls=storage.calls, compute_ms=storage.compute_ms)
     return dict(bytes_read=storage.bytes_read, read_ms=storage.read_ms, stats=storage.stats())
@@ -88,8 +93,8 @@ def main(channel):
     link = os.environ["RAMO_TEST_LINK"]
     model_path = os.environ["RAMO_TEST_QWEN"]
     plan = os.environ.get("RAMO_TEST_PLAN") or "storage"
-    if plan not in ("storage", "cache", "prefetch", "remote", "paired"):
-        raise ValueError("Select storage, cache, prefetch, remote or paired.")
+    if plan not in ("storage", "cache", "prefetch", "remote", "paired", "stage"):
+        raise ValueError("Select storage, cache, prefetch, remote, paired or stage.")
     if not link or not Path(model_path).is_absolute() or not Path(model_path).is_dir():
         raise ValueError("Select a trusted interface and an existing local model directory.")
     prompt = "The capital of Italy is"
@@ -97,7 +102,7 @@ def main(channel):
     resident = os.environ.get("RAMO_TEST_RESIDENT_LAYERS")
     with LocalModel("mlx", model_path, cpu=True, gpu=True, stream=True, timeout=360,
                     resident_layers=int(resident) if resident else None) as model:
-        if plan == "paired":
+        if plan in ("paired", "stage"):
             from ramo.expert_trial import compare, _measure
             ids, cold = _measure(model, prompt, 8)
         else:
@@ -108,7 +113,7 @@ def main(channel):
             lease = request_lease(client, link, channel, plan)
             try:
                 with attach(model, lease, plan) as storage:
-                    if plan == "paired":
+                    if plan in ("paired", "stage"):
                         paired = compare(model, storage, ids)
                         rows = paired.pop("samples")
                         keys = ("ttft_ms", "decode_tps", "elapsed_ms", "peak_bytes")
@@ -123,7 +128,7 @@ def main(channel):
                         assert model.generate(unseen, max_tokens=8).token_ids == expected
                         unseen_count = len(expected)
                     status = lease.status()
-                    assert status["route"] == link and 0 < status["used"] <= 384 * 1024**2
+                    assert status["route"] == link and 0 < status["used"] <= lease.terms.mib * 1024**2
                     assert storage.bytes_written == status["used"]
                     report = dict(local=local, remote=remote, load_ms=model.load_ms,
                                   upload_ms=storage.upload_ms, ids=len(ids), unseen_ids=unseen_count,

@@ -167,7 +167,7 @@ func (a *agent) measure(ctx context.Context, s *session, r route) *score {
 // bulk speed first. Link names break exact ties independently of completion.
 func (m score) betterThan(other score, workload string) bool {
 	left, right := 2*m.delay+m.jitter, 2*other.delay+other.jitter
-	if (workload == "moe" || workload == "qwen") && left != right {
+	if (workload == "moe" || mlxWorkload(workload)) && left != right {
 		return left < right
 	}
 	if m.speed != other.speed {
@@ -277,7 +277,7 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 	reason := "Only measured link"
 	if len(metrics) > 1 {
 		reason = fmt.Sprintf("Highest throughput of %d links", len(metrics))
-		if s.Workload == "moe" || s.Workload == "qwen" {
+		if s.Workload == "moe" || mlxWorkload(s.Workload) {
 			reason = fmt.Sprintf("Lowest median + p95 RTT of %d links", len(metrics))
 		}
 	}

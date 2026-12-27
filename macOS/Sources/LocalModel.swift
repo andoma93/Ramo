@@ -107,7 +107,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.10.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.11.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -332,7 +332,7 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Select a trusted Python environment with Ramo SDK 0.10.0 and the matching backend installed. Only open models you trust.")
+            Text("Select a trusted Python environment with Ramo SDK 0.11.0 and the matching backend installed. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)

@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.10.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.11.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -20,13 +20,15 @@ Opting into `Client(persistent=True)` launches `ramo-agent --sdk-device`. This [
 | `blocks` | SDK allocation, sequential write, read and release | Application data, memory and duration |
 | `moe` | Fixed CPU predictions, independent jobs or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
 | `qwen` | Evaluate one uploaded 4-bit MLX expert bank at a time | Model, CPU, Metal GPU, at least 384 MiB and duration. Adaptive placement disabled |
+| `stage` | Run one to four consecutive Qwen3 decoder layers with attention, routing and a KV cache | Separate model, CPU and Metal GPU approval, at least 448 MiB and duration. Adaptive placement disabled |
 
-Each grant has one workload. Only `qwen` allows GPU use. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
+Each grant has one workload. Only `qwen` and `stage` allow GPU use. A manual or saved approval for either workload cannot authorize the other. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
 
-The [trained model client](../MODELS.md) has two distinct ways to share an expert bank.
+The [trained model client](../MODELS.md) supports three ways to share Qwen3 weights.
 
 - `LocalModel.experts` uses `blocks`. The provider stores opaque bytes. The requester verifies the records, optionally caches or prefetches them and runs the layer locally. These policies use the existing read operation and require no provider-side Python process.
 - `LocalModel.remote_experts` uses `qwen`. The requester must explicitly enable sharing both weights and activations. It uploads the bank once, keeps routing local and sends the selected IDs, routing scores and activations for each evaluation. The provider returns the weighted layer output. The SDK keeps prompt text local, but the derived inputs can reveal private information.
+- `LocalModel.remote_stage` uses `stage`. The requester shares complete layers and their input activations. The provider can inspect these weights, activations and the resulting attention cache. It performs routing inside the uploaded layers and returns the final hidden states. Treat the derived data as sensitive.
 
 ## Identity and approval
 
@@ -35,7 +37,7 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 1. Opt in to browse or offer on selected interfaces. DNS-SD advertises `_ramo._tcp` with a temporary alias, run ID and `v=3`. Candidate IDs group untrusted hints. Announcements expire locally after 13 seconds with another 20 seconds of offline visibility. Only v3 announcements are eligible. Numeric manual entry stays on a selected private or link-local subnet.
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
-4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the expert layout revision for `qwen`.
+4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
 5. After the final grant the requester may use one fresh, pinned `profile` connection for a [limited profile](profile.go). The provider verifies the live grant, its wire ID and the requester's identity. An older peer can close this optional channel. The requester treats a missing profile as unknown. The local [hardware inventory](hardware/) never enters DNS-SD.
 6. Before attaching the data channel the [route selector](probes.go) tries `probe4` on each verified interface. A readiness byte precedes a 1 KiB warm-up, 21 small echoes and three 256 KiB echoes. Only an early close or reset before readiness allows a fresh legacy `probe` with its original warm-up, three one-byte echoes and one 256 KiB echo. The provider caps recognized probes at 16 per grant. See [scheduling](../SCHEDULING.md) for selection and timing details.
 
@@ -97,13 +99,19 @@ The model requires at least 16 MiB. The child uses a Go runtime memory target of
 
 The [benchmark](inference/benchmark.go) checks router outputs and scores against the unsplit local reference. See [measurements and limitations](../BENCHMARKS.md). The optional [backend checks](../backends/README.md) run separately from protocol v3.
 
-### Qwen3 expert frames
+### Qwen3 helper and shared transport
 
-Only the SDK or its CLI can request `qwen`. The provider requires the complete Ramo app on an Apple silicon Mac with Metal and macOS 15 or later. The `request`, `offer`, `accept` and `ready` packets require revision `qwen3-mlx-q4-v1`, `model=true`, `cpu=true`, `gpu=true`, `adaptive=false` and at least 384 MiB. The wire layout remains compatible with requests from SDK 0.9.0. A larger grant still permits only one fixed bank at a time. The revision identifies a binary layout. It cannot establish the provenance of the uploaded weights. Like `moe`, this workload favors the lowest sum of median and p95 round-trip times among verified links.
+Only the SDK or its CLI can request `qwen` or `stage`. The provider requires the complete Ramo app on an Apple silicon Mac with Metal and macOS 15 or later. All `request`, `offer`, `accept` and `ready` packets must carry the selected workload and its exact revision, with `model=true`, `cpu=true`, `gpu=true` and `adaptive=false`. A revision identifies a binary layout. It cannot establish the provenance of uploaded weights. Like `moe`, both workloads favor the lowest sum of median and p95 round-trip times among verified links.
 
-The requester uses the Python SDK, MLX and a local checkpoint. The provider needs only the desktop app. The owner approves the uploaded experts, CPU and Metal GPU in the request window. The [agent](expert.go) starts the nested helper at `Ramo.app/Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert` with no arguments, an empty environment and private pipes. Neither the requester nor a local approval command can supply a path. The [provider](expert_darwin_arm64.go) checks for a local executable and rejects symlinks. A missing helper prevents a Qwen grant. Storage remains available.
+The requester uses the Python SDK, MLX and a local checkpoint. The provider needs only the desktop app. The owner reviews the requested computation and authorizes the uploaded weights, CPU and Metal GPU. The [agent](expert.go) starts the nested helper at `Ramo.app/Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert` with no arguments, an empty environment and private pipes. Neither the requester nor a local approval command can supply a path. The [provider](expert_darwin_arm64.go) checks for a local executable and rejects symlinks. A missing helper prevents Qwen3 grants. Storage remains available.
 
 The [native MLX worker](../macOS/ExpertWorker/main.cpp) has 30 seconds to send a single unframed `0x01` on its private pipe before the agent acknowledges readiness. Startup counts against the lease. Subsequent requests and replies on both the worker pipe and TLS data channel have a one-byte marker `0xa7`, a four-byte big-endian unsigned body length and a body of 1–262,145 bytes. The local SDK operation `expert` carries only the body in `data`. Each request waits for its reply.
+
+The provider rechecks access and memory before initialization, at the first and last chunks and during uploads after 32 MiB or one second, whichever comes first. The check accounts for remaining weight bytes and the reserved margin. A malformed frame, unexpected transition, bad reply or worker failure ends the grant. Each worker exchange has a 25-second timeout. The provider allows idle time up to expiry and bounds each incoming frame to nine seconds after its first byte. Revocation, expiry or connection loss cancels the supervised process, including during startup.
+
+### Qwen3 expert frames
+
+The `qwen` grant requires revision `qwen3-mlx-q4-v1` and at least 384 MiB. Its wire layout remains compatible with requests from SDK 0.9.0. A larger grant still permits only one fixed bank at a time.
 
 | [Layout](../sdk/ramo/_expert_wire.py) | Experts | Width W | Inner width | Top K | Bank bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -121,11 +129,31 @@ The bank contains `gate_proj`, `up_proj` and `down_proj` in order. Each projecti
 
 Initialization reserves the full bank in `used`, including during upload. Evaluation and release require a complete bank. Release returns `used` to zero and allows another initialization. Runtime memory, Metal allocations and staging buffers can raise process memory above the payload quota. The [SDK counters](../sdk/ramo/_remote.py) measure tensor payload bytes and evaluation round trips. The latter include the agent and transport time.
 
-A malformed frame, unexpected transition, bad reply or worker failure ends the grant. Each worker exchange has a 25-second timeout. The provider allows idle time up to expiry and bounds each incoming frame to nine seconds after its first byte. Revocation, expiry or connection loss cancels the supervised process, including during startup.
+### Qwen3 decoder stage frames
+
+The `stage` grant requires revision `qwen3-stage-q4-v1`. Its approved limit determines how many complete layers the requester may initialize together. The count is chosen at initialization. Approval covers any smaller count within the same grant. Three or four layers require an explicit increase above the default desktop ceiling of 1,024 MiB.
+
+| Layers | Minimum grant (MiB) | Weight bytes charged to `used` |
+| ---: | ---: | ---: |
+| 1 | 448 | 350,511,616 |
+| 2 | 768 | 701,023,232 |
+| 3 | 1,120 | 1,051,534,848 |
+| 4 | 1,440 | 1,402,046,464 |
+
+| First body byte | Remaining request body | Successful reply body |
+| --- | --- | --- |
+| `0x05` Initialize | One byte with the layer count, only when empty | `0x01` |
+| `0x02` Append | Exactly the next `min(262144, remaining)` bytes | `0x01` |
+| `0x06` Evaluate | One row-count byte R from 1 to 32, a two-byte big-endian position, then R × 4,096 bytes | `0x01` followed by R × 4,096 bytes |
+| `0x04` Release | Empty | `0x01` |
+
+The [layer layout](../sdk/ramo/_expert_wire.py) starts with four BF16 normalization tensors, followed by the quantized query, key, value, output and router projections, then the 128-expert bank. Send all layers in decoder order as one byte stream. Chunks can cross tensor and layer boundaries. The full weight reservation appears at initialization. The minimum grant also allows room for the KV cache. Runtime and Metal overhead can raise process memory above the grant.
+
+Evaluation and release require a complete upload. Each row holds 2,048 little-endian BF16 values in both directions. Position zero starts a new sequence and resets the attention history. Any nonzero position must equal the end of the last successful evaluation. Position plus row count cannot exceed 4,096. A release discards all layers and KV state, resets `used` to zero and permits another stage initialization. Both agents reject expert-only initialization and evaluation on this grant, and reject stage operations on an expert-only grant.
 
 ## Scheduling
 
-The SDK operations `place` and `schedule` are local coordinator commands. They never add a remote command to send executable code or arbitrary files. Each carries an ordered list of distinct lease IDs belonging to the caller. The agent checks purpose, permissions, liveness and state before any work. The scheduler uses the existing block and fixed-model operations. The caller selects a single `qwen` provider separately. A caller can explicitly exclude the local worker from scheduled jobs. See [schedule.go](schedule.go) for dispatch and [scheduler/planner.go](scheduler/planner.go) for policy.
+The SDK operations `place` and `schedule` are local coordinator commands. They never add a remote command to send executable code or arbitrary files. Each carries an ordered list of distinct lease IDs belonging to the caller. The agent checks purpose, permissions, liveness and state before any work. The scheduler uses the existing block and fixed-model operations. The caller selects a single provider separately for each `qwen` or `stage` lease. A caller can explicitly exclude the local worker from scheduled jobs. See [schedule.go](schedule.go) for dispatch and [scheduler/planner.go](scheduler/planner.go) for policy.
 
 ## Session loss
 

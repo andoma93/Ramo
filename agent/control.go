@@ -89,7 +89,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		send(c, packet{Op: "identity", Run: a.run})
 	case "request":
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
-			a.in != nil || time.Since(a.lastPrompt) < 3*time.Second || (p.Workload == "qwen" && !validExpertHelper(a.expert)) {
+			a.in != nil || time.Since(a.lastPrompt) < 3*time.Second || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
@@ -152,7 +152,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		defer stop()
 		if send(c, packet{Op: "data"}) == nil {
 			switch s.Workload {
-			case "qwen":
+			case "qwen", "stage":
 				a.serveExperts(c, s)
 			case "moe":
 				a.serveCompute(c, s)
@@ -342,8 +342,8 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		}
 		s.accepted = true
 		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
-		if s.Workload == "qwen" {
-			// Keep reading the control channel during Python and Metal startup.
+		if mlxWorkload(s.Workload) {
+			// Keep reading the control channel during MLX and Metal startup.
 			// A lost connection or a local revocation cancels the child immediately.
 			go a.startExperts(s)
 			return true

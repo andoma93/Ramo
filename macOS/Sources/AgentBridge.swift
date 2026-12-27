@@ -25,6 +25,11 @@ struct DeviceAccess: Decodable, Equatable {
     let adaptive: Bool
     let mib, seconds: Int
     let link: String
+
+    func covers(_ session: Session) -> Bool {
+        workload == session.workload && adaptive == session.adaptive && link == session.route &&
+        mib >= session.mib && seconds >= session.seconds
+    }
 }
 
 struct MemoryBudget: Decodable, Equatable {
@@ -136,14 +141,32 @@ enum Workload: String, Codable {
     case blocks
     case moe
     case qwen
+    case stage
 
     var desktopRequestable: Bool { self == .memory || self == .moe }
+    var usesMetalHelper: Bool { self == .qwen || self == .stage }
+
+    // The grant bounds the number of layers. The requester chooses the actual range.
+    static let stageMinimums = [448, 768, 1120, 1440]
+
+    static func maxStageLayers(mib: Int) -> Int {
+        stageMinimums.prefix { $0 <= mib }.count
+    }
+
+    static func stageScope(mib: Int) -> String {
+        switch maxStageLayers(mib: mib) {
+        case 0: "Requires at least \(stageMinimums[0]) MiB"
+        case 1: "One decoder layer"
+        case let count: "Up to \(count) consecutive decoder layers"
+        }
+    }
 
     var minimumMiB: Int {
         switch self {
         case .memory, .blocks: 1
         case .moe: 16
         case .qwen: 384
+        case .stage: Self.stageMinimums[0]
         }
     }
 
@@ -153,6 +176,7 @@ enum Workload: String, Codable {
         case .blocks: "Application data · SDK"
         case .moe: "Ramo Mini MoE v1"
         case .qwen: "Qwen3 · 4-bit expert bank"
+        case .stage: "Qwen3 · Complete decoder layers"
         }
     }
 
@@ -162,6 +186,7 @@ enum Workload: String, Codable {
         case .blocks: "Application data storage request"
         case .moe: "CPU benchmark request"
         case .qwen: "CPU and Metal GPU request"
+        case .stage: "Qwen3 decoder request · CPU and Metal GPU"
         }
     }
 }
@@ -176,7 +201,7 @@ struct ComputeConsent: Equatable {
         switch workload {
         case .memory, .blocks: self == ComputeConsent() && !adaptive
         case .moe: cpu && model && !gpu && self.adaptive == adaptive
-        case .qwen: cpu && model && gpu && !self.adaptive && !adaptive
+        case .qwen, .stage: cpu && model && gpu && !self.adaptive && !adaptive
         }
     }
 }
@@ -228,6 +253,8 @@ struct Session: Decodable, Identifiable {
                               "A synthetic CPU benchmark requests \(terms)."
         case .qwen:
             return "A nearby app requests \(terms) to run Qwen3 experts with Ramo’s built-in Metal helper."
+        case .stage:
+            return "\(Workload.stageScope(mib: mib)) · \(terms). Early hidden states can reveal input tokens."
         }
     }
 }

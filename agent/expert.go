@@ -13,10 +13,14 @@ import (
 )
 
 const (
-	expertMinMiB = 384
-	expertMarker = 0xa7
-	expertStart  = 30 * time.Second
-	expertStep   = 25 * time.Second
+	expertMinMiB    = 384
+	stageMinMiB     = 448
+	stageLayerBytes = 350511616
+	stageRowBytes   = 4096 // 2048 BF16 values
+	stageContext    = 4096
+	expertMarker    = 0xa7
+	expertStart     = 30 * time.Second
+	expertStep      = 25 * time.Second
 )
 
 // The fixed bank size is charged in full as soon as initialization succeeds.
@@ -24,18 +28,29 @@ const (
 type expertBank struct {
 	size, remaining int
 	width, top      int
+	// A stage owns complete layers and an ordered KV cache. The existing
+	// expert-only bank has neither.
+	layers, nextOffset int
+}
+
+// Keep the runtime and KV margin in the required grant. Used records only
+// the uploaded weight reservation, including before upload completion.
+func (bank expertBank) minimumMiB() int {
+	return [...]int{expertMinMiB, stageMinMiB, 768, 1120, 1440}[bank.layers]
 }
 
 // Both agents validate the same transition before sending any bytes to
 // the next hop. The worker validates the numeric tensors and routing IDs.
 // Return the proposed next state and the exact expected reply length.
-func (bank expertBank) plan(body []byte) (expertBank, int, error) {
-	if len(body) == 0 || len(body) > chunk+1 {
+func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
+	stage := work == "stage"
+	if !mlxWorkload(work) || len(body) == 0 || len(body) > chunk+1 ||
+		(bank.size != 0 && (bank.layers != 0) != stage) {
 		return bank, 0, errProtocol
 	}
 	switch body[0] {
 	case 1: // Initialize one catalog layout.
-		if len(body) != 2 || bank.size != 0 {
+		if stage || len(body) != 2 || bank.size != 0 {
 			return bank, 0, errProtocol
 		}
 		switch body[1] {
@@ -47,6 +62,13 @@ func (bank expertBank) plan(body []byte) (expertBank, int, error) {
 			return bank, 0, errProtocol
 		}
 		bank.remaining = bank.size
+	case 5: // One to four consecutive full Qwen3 layers.
+		if !stage || len(body) != 2 || bank.size != 0 || body[1] < 1 || body[1] > 4 {
+			return bank, 0, errProtocol
+		}
+		layers := int(body[1])
+		size := layers * stageLayerBytes
+		bank = expertBank{layers: layers, size: size, remaining: size}
 	case 2: // Append exactly the next chunk.
 		n := min(chunk, bank.remaining)
 		if n == 0 || len(body) != 1+n {
@@ -54,7 +76,7 @@ func (bank expertBank) plan(body []byte) (expertBank, int, error) {
 		}
 		bank.remaining -= n
 	case 3: // BF16 activations, byte expert IDs and BF16 router weights.
-		if bank.size == 0 || bank.remaining != 0 || len(body) < 2 {
+		if stage || bank.size == 0 || bank.remaining != 0 || len(body) < 2 {
 			return bank, 0, errProtocol
 		}
 		rows := int(body[1])
@@ -62,6 +84,17 @@ func (bank expertBank) plan(body []byte) (expertBank, int, error) {
 			return bank, 0, errProtocol
 		}
 		return bank, 1 + rows*bank.width*2, nil
+	case 6: // Offset zero starts a new sequence, otherwise append exactly.
+		if !stage || bank.layers == 0 || bank.remaining != 0 || len(body) < 4 {
+			return bank, 0, errProtocol
+		}
+		rows, offset := int(body[1]), int(binary.BigEndian.Uint16(body[2:4]))
+		if rows < 1 || rows > 32 || (offset != 0 && offset != bank.nextOffset) ||
+			offset+rows > stageContext || len(body) != 4+rows*stageRowBytes {
+			return bank, 0, errProtocol
+		}
+		bank.nextOffset = offset + rows
+		return bank, 1 + rows*stageRowBytes, nil
 	case 4: // Release the complete bank before loading another.
 		if len(body) != 1 || bank.size == 0 || bank.remaining != 0 {
 			return bank, 0, errProtocol
@@ -143,7 +176,7 @@ func (a *agent) startExperts(s *session) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !ok || !a.live(s) || s != a.in {
-		a.endLocked(s, "MLX worker unavailable. No expert bank granted.")
+		a.endLocked(s, "MLX worker unavailable. No Qwen3 session granted.")
 		return
 	}
 	a.providerReadyLocked(s)
@@ -169,14 +202,30 @@ func (e *engine) expert(body []byte, expected int) ([]byte, error) {
 func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.live(s) || s.State != "active" || s.Workload != "qwen" || s.Mib < expertMinMiB || s.Adaptive {
+	if !a.live(s) || s.State != "active" || !mlxWorkload(s.Workload) || !validWork(s.Workload, s.Adaptive, s.Mib) {
 		return expertBank{}, 0, errWorkload
 	}
-	next, n, err := s.bank.plan(body)
-	if next.size > s.Mib*MiB {
+	next, n, err := s.bank.plan(s.Workload, body)
+	if err != nil {
+		return expertBank{}, 0, err
+	}
+	if next.minimumMiB() > s.Mib || next.size > s.Mib*MiB {
 		return expertBank{}, 0, errWorkload
 	}
-	return next, n, err
+	if s == a.in && (body[0] == 1 || body[0] == 5 || body[0] == 2) {
+		// Check before initialization, at least every 32 MiB or second of
+		// uploads, and on the last chunk. Only subtract already-acknowledged
+		// whole MiB, so the remaining weights and full KV margin still fit.
+		written := s.bank.size - s.bank.remaining
+		if written%(32*MiB) == 0 || next.remaining == 0 || !time.Now().Before(s.uploadCheck) {
+			if !a.authorizedLocked(s) || !a.canReserveLocked(next.minimumMiB()-written/MiB, s.Workload) {
+				a.endLocked(s, "Access or available memory changed. Qwen3 upload stopped.")
+				return expertBank{}, 0, errUnavailable
+			}
+			s.uploadCheck = time.Now().Add(time.Second)
+		}
+	}
+	return next, n, nil
 }
 
 // Operations are serial per lease. Publish the new accounting only after

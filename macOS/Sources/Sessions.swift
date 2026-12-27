@@ -180,6 +180,9 @@ private struct AccessSummary: View {
                 Text(access.adaptive ? "CPU · Adaptive placement" : "CPU · Fixed placement")
             } else if access.workload == .qwen {
                 Text("CPU and Metal GPU · Built-in helper · In-memory expert bank")
+            } else if access.workload == .stage {
+                Text("\(Workload.stageScope(mib: access.mib)) · CPU and Metal GPU")
+                Text("Includes attention, KV cache, routing and experts. Early hidden states can reveal input tokens.")
             }
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -217,13 +220,26 @@ private struct ComputeChecks: View {
 
 private struct QwenChecks: View {
     @Binding var permissions: ComputeConsent
+    let workload: Workload
+    let amount: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("Ramo’s built-in Metal helper processes the bank in memory. The requester sends no executable code. No local files or setup are needed.",
-                  systemImage: "checkmark.shield")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Toggle("Run the uploaded Qwen3 4-bit experts", isOn: $permissions.model)
+            if workload == .stage {
+                Toggle(isOn: $permissions.model) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Run complete Qwen3 layers")
+                        Text(amount.map { Workload.stageScope(mib: $0) } ?? "Check the memory limit below.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(amount == nil)
+            } else {
+                Label("Ramo’s built-in Metal helper processes the bank in memory. The requester sends no executable code. No local files or setup are needed.",
+                      systemImage: "checkmark.shield")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Toggle("Run the uploaded Qwen3 4-bit experts", isOn: $permissions.model)
+            }
             HStack(spacing: 20) {
                 Toggle("Allow CPU", isOn: $permissions.cpu)
                 Toggle("Allow Metal GPU", isOn: $permissions.gpu)
@@ -241,6 +257,7 @@ struct SessionCard: View {
     @State private var compared = false
     @State private var permissions = ComputeConsent()
     @State private var remember = false
+    @State private var editingStageLimit = false
     @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
     @State private var draft: String
@@ -258,7 +275,10 @@ struct SessionCard: View {
     private var pending: Bool { incoming && session.state == "pending" }
     private var verify: Bool { !incoming && session.state == "verify" }
     private var granted: Bool { session.granted }
-    private var hasAccess: Bool { model.savedPermissions.contains { $0.fingerprint == session.fingerprint } }
+    private var savedAccess: DeviceAccess? {
+        model.savedPermissions.first { $0.fingerprint == session.fingerprint }?.access
+    }
+    private var hasAccess: Bool { savedAccess?.covers(session) == true }
     private var amount: Int? {
         guard let value = unit.parse(draft), value >= session.workload.minimumMiB,
               value <= model.grantLimit(session) else { return nil }
@@ -269,7 +289,7 @@ struct SessionCard: View {
         switch session.state {
         case "pending": "Pending · Incoming request"
         case "verify": "Review this computer"
-        case "waiting": incoming ? (session.workload == .qwen ? "Preparing session" : "Waiting for acceptance") :
+        case "waiting": incoming ? (session.workload.usesMetalHelper ? "Preparing session" : "Waiting for acceptance") :
                                    "Waiting for approval"
         case "offer": incoming ? "Waiting for acceptance" : "Review reduced offer"
         case "active", "testing": incoming ? "Sharing now" : "Borrowing now"
@@ -278,7 +298,7 @@ struct SessionCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: pending && session.workload == .stage ? 8 : 11) {
             HStack {
                 Label(title, systemImage: incoming ? "arrow.up.right" : "arrow.down.left")
                     .font(.headline).foregroundStyle(.teal)
@@ -308,13 +328,23 @@ struct SessionCard: View {
                 Text(verbatim: session.reason).textSelection(.enabled).font(.callout).foregroundStyle(.secondary)
             }
             if !session.known && (pending || verify || session.state == "waiting") {
-                Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
-                Fingerprint(title: "Other computer", value: session.fingerprint)
+                if pending && session.workload == .stage {
+                    DisclosureGroup("This Mac’s fingerprint") {
+                        Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Fingerprint(title: "Compare with the requester’s screen", value: session.fingerprint)
+                } else {
+                    Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
+                    Fingerprint(title: "Other computer", value: session.fingerprint)
+                }
                 if verify || pending {
-                    Text(session.workload.desktopRequestable ?
-                         "Open Fingerprint & devices on the other computer. Match every group in Other computer above to its own fingerprint." :
-                         "Match every group in Other computer above to the requester’s full fingerprint on their screen.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    if session.workload != .stage {
+                        Text(session.workload.desktopRequestable ?
+                             "Open Fingerprint & devices on the other computer. Match every group in Other computer above to its own fingerprint." :
+                             "Match every group in Other computer above to the requester’s full fingerprint on their screen.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     Toggle("I compared the full fingerprint on both screens.", isOn: $compared)
                         .toggleStyle(.checkbox)
                 } else {
@@ -339,7 +369,7 @@ struct SessionCard: View {
                 if let metrics = session.metrics, !metrics.isEmpty {
                     MeasuredLinks(model: model, metrics: metrics)
                 }
-                if session.workload == .qwen {
+                if session.workload.usesMetalHelper {
                     Text("\(session.used.formatted()) bytes of weights reserved · \(session.mib) MiB grant plus helper and Metal overhead")
                         .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                 } else if session.workload == .moe {
@@ -354,7 +384,7 @@ struct SessionCard: View {
                         .help("Current resident memory of the local worker, including runtime overhead. Sampled locally and never sent to the requester.")
                 }
                 if session.state == "testing" {
-                    let task = session.workload == .qwen ? "Metal computation" :
+                    let task = session.workload.usesMetalHelper ? "Metal computation" :
                         (session.workload == .moe ? "CPU workload" : "Testing memory")
                     if session.progress == 0 {
                         ProgressView("\(task) in progress…").controlSize(.small)
@@ -371,23 +401,39 @@ struct SessionCard: View {
                 }
             }
             if pending {
-                if session.workload == .qwen {
+                if session.workload.usesMetalHelper {
                     if let issue = model.expertIssue {
                         Label(issue, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     } else if session.adaptive {
                         Text("Adaptive placement is unavailable. Decline this request.").foregroundStyle(.orange)
                     } else {
-                        QwenChecks(permissions: $permissions).disabled(!session.matches(model.pending))
+                        QwenChecks(permissions: $permissions, workload: session.workload, amount: amount)
+                            .disabled(!session.matches(model.pending))
                     }
                 }
-                Label("Approval shares this Mac’s operating system, architecture, memory tier and logical CPU count with the requester.",
+                Label("Approval shares this Mac’s OS, architecture, memory tier and logical CPU count.",
                       systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary)
-                Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: session.workload.minimumMiB,
-                       maxMiB: model.grantLimit(session), maxSeconds: session.seconds)
-                AmountSlider(draft: $draft, unit: unit, minimum: session.workload.minimumMiB,
-                             maximum: model.grantLimit(session))
+                if session.workload == .stage {
+                    DisclosureGroup(isExpanded: $editingStageLimit) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            grantControls
+                            let minimums = Workload.stageMinimums.map(String.init).joined(separator: " / ")
+                            Text("Minimum for 1 / 2 / 3 / 4 layers · \(minimums) MiB")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        if let amount, let duration {
+                            Text("Adjust grant · \(amount) MiB for \(duration) seconds").monospacedDigit()
+                        } else {
+                            Text("Check amount and duration").foregroundStyle(.orange)
+                        }
+                    }
+                } else {
+                    grantControls
+                }
                 HStack {
                     RiskLabel(budget: model.budget, amount: unit.parse(draft))
                     Spacer()
@@ -403,7 +449,7 @@ struct SessionCard: View {
                 if model.budget.ceiling == 0 {
                     Text(model.budget.pauseAdvice).font(.callout).foregroundStyle(.orange)
                 }
-                if session.workload == .qwen {
+                if session.workload.usesMetalHelper {
                     Text("The helper and Metal buffers can use additional memory.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
@@ -421,10 +467,23 @@ struct SessionCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: draft) { _, _ in remember = false }
         .onChange(of: seconds) { _, _ in remember = false }
+        .onChange(of: amount, initial: true) { previous, current in
+            if pending && session.workload == .stage {
+                if previous != current { permissions.model = false }
+                if current == nil { editingStageLimit = true }
+            }
+        }
         .onChange(of: model.canRemember(session)) { _, allowed in if !allowed { remember = false } }
-        .onChange(of: pending && session.workload == .qwen ? model.expertIssue : nil) { _, issue in
+        .onChange(of: pending && session.workload.usesMetalHelper ? model.expertIssue : nil) { _, issue in
             if issue != nil { permissions = ComputeConsent() }
         }
+    }
+
+    @ViewBuilder private var grantControls: some View {
+        Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: session.workload.minimumMiB,
+               maxMiB: model.grantLimit(session), maxSeconds: session.seconds)
+        AmountSlider(draft: $draft, unit: unit, minimum: session.workload.minimumMiB,
+                     maximum: model.grantLimit(session))
     }
 
     @ViewBuilder private var accessOptions: some View {
@@ -446,7 +505,7 @@ struct SessionCard: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .padding(10).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            } else if hasAccess {
+            } else if savedAccess != nil {
                 Text("One-time approval leaves this computer’s saved permission unchanged.")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -485,6 +544,18 @@ struct SessionCard: View {
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 Text("Built-in Metal helper · CPU and GPU · In-memory weights and derived inputs")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        case .stage:
+            Label(Workload.stage.title, systemImage: "square.stack.3d.up").fontWeight(.medium)
+            if pending {
+                Text("Ramo’s built-in Metal helper uses uploaded weights for attention, routing and experts. It keeps a KV cache in memory. Full layers need their own permission.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Label("Early BF16 hidden states can reveal input tokens. Only approve trusted weights and public prompts.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("\(Workload.stageScope(mib: session.mib)) · CPU and Metal GPU · BF16 hidden states and KV cache")
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .moe:
@@ -530,7 +601,7 @@ struct SessionCard: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(amount == nil || duration == nil || mustCompare || !session.matches(model.pending) ||
                               model.localRunActive || (remember && !model.canRemember(session)) ||
-                              (session.workload == .qwen && model.expertIssue != nil) ||
+                              (session.workload.usesMetalHelper && model.expertIssue != nil) ||
                               !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
                     Button("Confirm & request") { model.confirm(session, compared: compared) }

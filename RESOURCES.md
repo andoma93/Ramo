@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.10.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.11.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Choose a limit
 
@@ -40,7 +40,7 @@ The desktop uses its own device identity. A Python caller has a fresh identity b
 
 Use the [backend setup](MODELS.md#set-up-one-backend) and select a trusted local environment. The Mac app can check for a Metal device. Whether a given model can use it depends on the selected runtime, the model and available memory. On Apple silicon both CPU and GPU share host memory. On a discrete GPU the host budget does not measure free VRAM.
 
-- **MLX** requires Apple silicon and Metal for the supported model path. The Qwen3 peer experiment requires a separate model, CPU and Metal grant on the lender. It delegates one expert bank. Only the requester needs a separate MLX environment. The provider uses the sandboxed helper included in Ramo on Apple silicon with macOS 15 or later.
+- **MLX** requires Apple silicon and Metal for the supported model path. Qwen3 can delegate one expert bank or [one to four complete decoder layers](MODELS.md#move-consecutive-layers-together). Each mode needs its own model, CPU and Metal approval. Only the requester needs a separate MLX environment. The provider uses the sandboxed helper included in Ramo on Apple silicon with macOS 15 or later.
 - **GGUF** uses the CPU by default. For GPU execution install a compatible llama.cpp build. On macOS, use `-DGGML_METAL=ON` instead of `-DGGML_METAL=OFF` when building the optional dependency. In the Mac model screen enable Metal for the selected GGUF. The SDK can also request partial offload. A missing offload confirmation fails the operation.
 - **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. The Radeon RX 580 has not been tested.
 

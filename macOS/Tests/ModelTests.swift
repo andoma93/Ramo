@@ -458,6 +458,76 @@ struct ModelTests {
         precondition(agent.take("reset").gpu == nil)
     }
 
+    @MainActor static func stageTests() throws {
+        precondition(Workload.stage.minimumMiB == 448 && !Workload.stage.desktopRequestable)
+        for (mib, count) in [(447, 0), (448, 1), (767, 1), (768, 2), (1119, 2),
+                             (1120, 3), (1439, 3), (1440, 4), (65_536, 4)] {
+            precondition(Workload.maxStageLayers(mib: mib) == count)
+        }
+        let agent = FakeAgent()
+        var installed = true
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { 3072 },
+                                   metalName: "Test", macOSMajor: 15, expertHelperAvailable: { installed })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let request = session("layers", "pending", mib: 768, workload: .stage)
+        let bank = session("layers", "pending", mib: 768, workload: .qwen)
+        let approved = ComputeConsent(cpu: true, model: true, gpu: true)
+        precondition(request.notificationBody.contains("2 consecutive") && request.notificationBody.contains("tokens"))
+        precondition(!bank.matches(request) && !approved.allows(.stage, adaptive: true))
+        update(screen(request, limit: 768, persistent: true))
+        model.request("a", link: "", mib: 768, seconds: 600, workload: .stage, permissions: approved)
+        model.manual("10.2.3.4", port: 12, on: "wifi", mib: 768, seconds: 600, workload: .stage, permissions: approved)
+        model.allow(bank, mib: 768, seconds: 600, compared: true, permissions: approved)
+        model.allow(request, mib: 447, seconds: 600, compared: true, permissions: approved)
+        model.allow(request, mib: 768, seconds: 600, compared: false, permissions: approved)
+        for invalid in [ComputeConsent(cpu: true, model: true), ComputeConsent(cpu: true, gpu: true),
+                        ComputeConsent(model: true, gpu: true),
+                        ComputeConsent(cpu: true, model: true, adaptive: true, gpu: true)] {
+            model.allow(request, mib: 768, seconds: 600, compared: true, permissions: invalid)
+        }
+        installed = false
+        precondition(!model.canRemember(request))
+        model.allow(request, mib: 768, seconds: 600, compared: true, permissions: approved)
+        precondition(agent.commands.isEmpty && model.notice.contains("built-in Metal helper"))
+        installed = true
+        update(screen(request, limit: 767, persistent: true))
+        model.allow(request, mib: 768, seconds: 600, compared: true, permissions: approved)
+        model.allow(request, mib: 448, seconds: 90, compared: true, permissions: approved)
+        let once = agent.take("allow")
+        precondition(once.workload == .stage && once.remember == false && once.mib == 448 && once.seconds == 90)
+
+        // A known fingerprint skips only the comparison. A saved bank approval cannot cover layers.
+        let savedBank = DeviceAccess(workload: .qwen, adaptive: false, mib: 768, seconds: 600, link: "wifi")
+        let device = DeviceInfo(fingerprint: peerKey, blocked: false, access: savedBank)
+        let known = session("layers", "pending", known: true, mib: 768, workload: .stage)
+        precondition(savedBank.covers(bank) && !savedBank.covers(known))
+        update(screen(known, known: [device], limit: 768, persistent: true))
+        precondition(model.canRemember(known) && agent.commands.isEmpty)
+        model.allow(known, mib: 768, seconds: 600, compared: false, remember: true)
+        model.allow(known, mib: 768, seconds: 600, compared: false, permissions: approved, remember: true)
+        let command = agent.take("allow")
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as! [String: Any]
+        precondition(json["id"] as? String == "layers" && json["workload"] as? String == "stage" &&
+                     json["mib"] as? Int == 768 && json["seconds"] as? Int == 600 &&
+                     json["cpu"] as? Bool == true && json["gpu"] as? Bool == true &&
+                     json["model"] as? Bool == true && json["adaptive"] as? Bool == false &&
+                     json["environment"] == nil && json["remember"] as? Bool == true)
+        let data = Data(#"{"workload":"stage","adaptive":false,"mib":768,"seconds":600,"link":"wifi"}"#.utf8)
+        let saved = try JSONDecoder().decode(DeviceAccess.self, from: data)
+        precondition(saved.covers(known) && !saved.covers(bank))
+        precondition(!saved.covers(session("other", "active", mib: 1120, workload: .stage)))
+        var active = session("layers", "active", known: true, mib: 768, workload: .stage)
+        active.automatic = true
+        update(screen(active, limit: 768, persistent: true))
+        model.allow(known, mib: 768, seconds: 600, compared: true, permissions: approved)
+        model.test(active)
+        model.schedule(active, goal: .speed)
+        model.close(active)
+        precondition(agent.take("close").id == active.id)
+    }
+
     @MainActor static func budgetTests() {
         var sample = session("storage", "active")
         precondition(sample.workerMemory == nil)
@@ -751,6 +821,7 @@ struct ModelTests {
         configurationTests()
         try workloadTests()
         try expertTests()
+        try stageTests()
         budgetTests()
         try accessTests()
         try hardwareTests()
@@ -771,6 +842,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, memory budget, access rules, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, memory budget, access rules, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }
