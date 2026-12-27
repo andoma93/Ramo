@@ -1,5 +1,65 @@
 import SwiftUI
 
+struct HardwareRows: View {
+    let hardware: Hardware
+    let local: Bool
+
+    private func row(_ label: String, _ value: String?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(verbatim: value.flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown")
+                .multilineTextAlignment(.trailing).textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            row("System", hardware.system)
+            row("Architecture", hardware.arch)
+            if local { row("CPU", hardware.cpu) }
+            row("Logical CPUs", hardware.threads.flatMap { $0 > 0 ? String($0) : nil })
+            row(local ? "System memory" : "Memory tier", Hardware.memory(hardware.totalMiB))
+            if local || hardware.availableMiB != nil {
+                row("Available memory", Hardware.memory(hardware.availableMiB))
+            }
+            if local { row("GPU", hardware.gpu) }
+        }
+        .font(.callout).monospacedDigit()
+    }
+}
+
+@MainActor
+private struct MeasuredLinks: View {
+    let model: DiscoveryModel
+    let metrics: [LinkMetric]
+
+    var body: some View {
+        DisclosureGroup("Measured links") {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(metrics.indices, id: \.self) { index in
+                    let metric = metrics[index]
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(verbatim: model.label(metric.link)).fontWeight(.medium)
+                            if metric.selected {
+                                Label("Selected", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                            }
+                            Spacer()
+                            Text("\(metric.samples) samples").foregroundStyle(.secondary)
+                        }
+                        Text("RTT · \(metric.rttMs, specifier: "%.2f") ms median · \(metric.p95Ms, specifier: "%.2f") ms p95")
+                        Text("\(metric.mibPerSec, specifier: "%.1f") MiB/s combined in both directions")
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .font(.callout).monospacedDigit().textSelection(.enabled).padding(.top, 6)
+        }
+    }
+}
+
 private struct Fingerprint: View {
     let title: String
     let value: String
@@ -64,7 +124,7 @@ private struct ComputeChecks: View {
             }
             Text(requester ? "Adaptive placement can move work between the two CPUs. GPU access is disabled." :
                     (adaptive ? "This request requires moving work between CPUs. Decline to keep it off. GPU access is disabled." :
-                                "Only the built-in benchmark runs. GPU access is disabled."))
+                                "Only the built-in model runs. GPU access is disabled."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .toggleStyle(.checkbox)
@@ -79,6 +139,7 @@ struct SessionCard: View {
     @State private var compared = false
     @State private var permissions = ComputeConsent()
     @State private var repetitions = 3
+    @State private var goal = ScheduleGoal.speed
     @State private var mib: String
     @State private var seconds: String
 
@@ -143,6 +204,14 @@ struct SessionCard: View {
                 }
             }
             if granted {
+                if let hardware = session.hardware {
+                    DisclosureGroup(incoming ? "Requester resources" : "Provider resources") {
+                        HardwareRows(hardware: hardware, local: false).padding(.top, 6)
+                    }
+                }
+                if let metrics = session.metrics, !metrics.isEmpty {
+                    MeasuredLinks(model: model, metrics: metrics)
+                }
                 if session.workload == .moe {
                     Text("\(session.mib) MiB compute budget. Process overhead can use additional memory.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -151,13 +220,14 @@ struct SessionCard: View {
                         .monospacedDigit().font(.callout)
                 }
                 if session.state == "testing" {
-                    let task = session.workload == .moe ? "Benchmark" : "Testing memory"
+                    let task = session.workload == .moe ? "CPU workload" : "Testing memory"
                     if session.progress == 0 {
                         ProgressView("\(task) in progress…").controlSize(.small)
                     } else {
                         ProgressView("\(task) · \(session.progress)%", value: Double(session.progress), total: 100)
                     }
                 } else if !incoming && session.workload == .moe {
+                    scheduler
                     Stepper("Benchmark repetitions · \(repetitions)", value: $repetitions, in: 1...20)
                         .monospacedDigit()
                 }
@@ -166,6 +236,9 @@ struct SessionCard: View {
                 }
             }
             if pending {
+                Label("Approval shares this Mac’s operating system, architecture, memory tier and logical CPU count with the requester.",
+                      systemImage: "info.circle")
+                    .font(.callout).foregroundStyle(.secondary)
                 Limits(mib: $mib, seconds: $seconds, minMiB: session.workload.minimumMiB,
                        maxMiB: min(session.mib, model.snapshot?.limit ?? 0), maxSeconds: session.seconds)
             }
@@ -179,6 +252,23 @@ struct SessionCard: View {
         .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(pending ? Color.teal : Color.secondary.opacity(0.2)))
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var scheduler: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Picker("Goal", selection: $goal) {
+                    ForEach(ScheduleGoal.allCases, id: \.self) { choice in
+                        Text(choice.rawValue.capitalized).tag(choice)
+                    }
+                }
+                .pickerStyle(.menu)
+                Button("Run scheduler") { model.schedule(session, goal: goal) }
+            }
+            Text("Schedule eight generated prefix jobs using this Mac and this provider.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder private var workloadDetails: some View {

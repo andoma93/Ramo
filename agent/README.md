@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.4.0.** Upgrade both peers and use a matching local agent. Protocol v2 peers from 0.3.x cannot join a v3 session. Use generated test data on trusted networks.
+**Developer preview 0.5.0.** Upgrade both peers and use a matching local agent. Protocol v2 peers from 0.3.x cannot join a v3 session. Use generated test data on trusted networks.
 
 ## Local callers
 
@@ -14,7 +14,7 @@ The [Python SDK and CLI](../sdk/) start a fresh outbound-only `ramo-agent --sdk`
 | --- | --- | --- |
 | Empty string | Desktop synthetic memory test | Memory and duration |
 | `blocks` | SDK allocation, sequential write, read and release | Application data, memory and duration |
-| `moe` | Fixed CPU model predictions or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
+| `moe` | Fixed CPU predictions, independent jobs or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
 
 Each direct grant has a single workload. Memory requests cannot run the CPU model. Model requests cannot store application blocks. GPU requests are rejected. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
 
@@ -26,11 +26,12 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
 4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds. The provider's monotonic clock is authoritative. A new lease always requires a new decision. The workload and adaptive flag must match the request. Compute peers must also agree on the exact built-in model revision.
-5. Before attaching the data channel, the requester measures each verified interface with a warm-up, three one-byte round trips and a 256 KiB echo. The requester displays mean round trip, range and two-way payload rate. The [route selector](probes.go) favors the highest measured payload rate for memory. For compute it minimizes mean round-trip time plus the observed spread, using throughput to break ties. A single-link override limits the candidate routes. The initial control connection stays open. The data connection stays on the selected link for the lease.
+5. After the final grant the requester may use one fresh, pinned `profile` connection for a [limited profile](profile.go). The provider verifies the live grant, its wire ID and the requester's identity. An older peer can close this optional channel. The requester treats a missing profile as unknown. The local [hardware inventory](hardware/) never enters DNS-SD.
+6. Before attaching the data channel the [route selector](probes.go) tries `probe4` on each verified interface. A readiness byte precedes a 1 KiB warm-up, 21 small echoes and three 256 KiB echoes. Only an early close or reset before readiness allows a fresh legacy `probe` with its original warm-up, three one-byte echoes and one 256 KiB echo. The provider caps recognized probes at 16 per grant. See [scheduling](../SCHEDULING.md) for selection and timing details.
 
 ## Frames and lifecycle
 
-A two-byte big-endian size precedes each control JSON object, capped at 1,024 bytes. Operations are `identify`, `identity`, `request`, `offer`, `accept`, `ready`, `busy`, `ping` and `closed`. After approval, `probe` and `data` start separate TLS connections. The provider checks the approved peer certificate, current request ID, deadline and allowed link. Only one data connection may attach. A lost control connection ends access even if a different link carries the data. Two-second heartbeats have a nine-second read timeout. The affected lease closes on detected loss, with no silent failover or renewal.
+A two-byte big-endian size precedes each control JSON object, capped at 1,024 bytes. Operations are `identify`, `identity`, `request`, `offer`, `accept`, `ready`, `busy`, `ping` and `closed`. After approval, `profile`, `probe4`, `probe` and `data` start separate TLS connections. The provider checks the approved peer certificate, current request ID, deadline and allowed link. Only one data connection may attach. A lost control connection ends access even if a different link carries the data. Two-second heartbeats have a nine-second read timeout. The affected lease closes on detected loss, with no silent failover or renewal.
 
 ### Memory frames
 
@@ -60,6 +61,10 @@ The model requires at least 16 MiB. The child uses a Go runtime memory target of
 - **Adaptive placement** permits one reassignment of a four-plus-four expert split per trial. After eight prompt prefixes, the planner uses prior expert selections and measured waiting time to estimate savings. Both workers regenerate assigned experts locally from deterministic seeds. No trained weight transfer is measured.
 
 The [benchmark](inference/benchmark.go) checks router outputs and scores against the unsplit local reference. See [measurements and limitations](../BENCHMARKS.md). The optional [backend checks](../backends/README.md) run separately from protocol v3.
+
+## Scheduling
+
+The SDK operations `place` and `schedule` are local coordinator commands. They never add a remote command to send executable code or arbitrary files. Each carries an ordered list of distinct lease IDs belonging to the caller. The agent checks purpose, permissions, liveness and state before any work. The scheduler uses the existing block and fixed-model operations. A caller can explicitly exclude the local worker. See [schedule.go](schedule.go) for dispatch and [scheduler/planner.go](scheduler/planner.go) for policy.
 
 ## Session loss
 

@@ -11,6 +11,10 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.5.0 results
+
+The [package exercise](SCHEDULING.md#same-host-results) used the installed SDK wheel, the Mac update archive and four test providers on one M5. It verified three blocks and 480 independent jobs. After revocation, the two surviving blocks and both compute leases still worked. Separate tests cover consent, hardware field filtering, legacy echoes, expired routes, permissions, quotas, timing expiry, queue selection, job order and local-only operation. Route comparisons between distinct computers remain open.
+
 ## Version 0.4.0 results
 
 The [0.4.0 release](https://github.com/andoma93/Ramo/releases/tag/v0.4.0) includes the Mac DMG and Sparkle update, Linux and Windows packages and a Python wheel. On the [release commit](https://github.com/andoma93/Ramo/actions/runs/52093353560), Linux and Windows passed the Rust, Go and SDK suites, a CPU prediction with the built agent, packaging and desktop smoke checks. The Mac results below come from a local Apple silicon build.

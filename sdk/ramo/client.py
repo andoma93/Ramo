@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ipaddress
+import math
 import os
 import re
 import threading
@@ -16,6 +17,50 @@ MIB = 1024 * 1024
 CHUNK = 262144
 MODEL = "Ramo Mini MoE v1"
 Tokens = list[int] | tuple[int, ...]
+
+
+GOALS = ("speed", "capacity", "throughput")
+
+
+class Hardware(TypedDict, total=False):
+    os: str
+    arch: str
+    threads: int
+    totalMiB: int
+    availableMiB: int
+    cpu: str
+    gpu: str
+
+
+class LinkMetric(TypedDict):
+    link: str
+    rttMs: float
+    p95Ms: float
+    mibPerSec: float
+    samples: int
+    selected: bool
+
+
+class ScheduleWorker(TypedDict):
+    provider: int
+    budgetMiB: int
+    unitNs: int
+    jobs: int
+    route: str
+
+
+class ScheduleJob(TypedDict):
+    worker: int
+    tokens: list[int]
+    elapsedNs: int
+
+
+class ScheduleReport(TypedDict):
+    goal: str
+    setupNs: int
+    runNs: int
+    workers: list[ScheduleWorker]
+    jobs: list[ScheduleJob]
 
 
 class PlanResult(TypedDict):
@@ -73,6 +118,90 @@ def _predictions(response, n):
     if len(result) != n:
         raise ProtocolError("Expected one prediction for every prefix.")
     return result
+
+
+def _goal(value):
+    if not isinstance(value, str) or value not in GOALS:
+        raise ValueError("Choose speed, capacity or throughput.")
+    return value
+
+
+def _count(value):
+    if type(value) is not int or value < 0:
+        raise ProtocolError("Expected a nonnegative integer in the agent response.")
+    return value
+
+
+def _hardware(value, *, local=False):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProtocolError("Invalid hardware information.")
+    result = {}
+    for key in (("os", "arch", "cpu", "gpu") if local else ("os", "arch")):
+        if key in value:
+            if not isinstance(value[key], str):
+                raise ProtocolError("Invalid hardware label.")
+            result[key] = value[key]
+    for key in ("threads", "totalMiB", "availableMiB"):
+        if key in value:
+            result[key] = _count(value[key])
+    return result
+
+
+def _metrics(value):
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ProtocolError("Invalid list of route measurements.")
+    result = []
+    for row in value:
+        if (not isinstance(row, dict) or not isinstance(row.get("link"), str)
+                or type(row.get("selected")) is not bool):
+            raise ProtocolError("Invalid route measurement.")
+        item = dict(link=row["link"], selected=row["selected"], samples=_count(row.get("samples")))
+        for key in ("rttMs", "p95Ms", "mibPerSec"):
+            number = row.get(key)
+            if type(number) not in (int, float) or not 0 <= number < math.inf:
+                raise ProtocolError("Invalid route timing or throughput.")
+            item[key] = number
+        result.append(item)
+    return tuple(result)
+
+
+def _schedule_report(value, jobs, providers, local, goal):
+    if (not isinstance(value, dict) or value.get("goal") != goal
+            or not isinstance(value.get("workers"), list) or not value["workers"]
+            or not isinstance(value.get("jobs"), list) or len(value["jobs"]) != len(jobs)):
+        raise ProtocolError("Missing or incomplete schedule report.")
+    workers, results, seen = [], [], set()
+    for item in value["workers"]:
+        if not isinstance(item, dict) or not isinstance(item.get("route"), str):
+            raise ProtocolError("Missing worker details.")
+        key = item.get("provider")
+        if type(key) is not int or not (-int(local) <= key < len(providers)) or key in seen:
+            raise ProtocolError("Worker refers to a duplicate or unselected provider.")
+        seen.add(key)
+        budget = _count(item.get("budgetMiB"))
+        limit = 16 if key == -1 else providers[key].terms.mib
+        if not 16 <= budget <= limit:
+            raise ProtocolError("Reported worker budget is outside the approved limits.")
+        workers.append(ScheduleWorker(provider=key, budgetMiB=budget, route=item["route"],
+                                      unitNs=_count(item.get("unitNs")), jobs=_count(item.get("jobs"))))
+    counts = [0] * len(workers)
+    for job, item in zip(jobs, value["jobs"]):
+        if not isinstance(item, dict):
+            raise ProtocolError("Invalid job result.")
+        index = _count(item.get("worker"))
+        if index >= len(workers):
+            raise ProtocolError("Unrecognized worker index.")
+        counts[index] += 1
+        results.append(ScheduleJob(worker=index, tokens=_predictions(item, len(job)),
+                                   elapsedNs=_count(item.get("elapsedNs"))))
+    if counts != [w["jobs"] for w in workers]:
+        raise ProtocolError("Worker totals do not match the returned jobs.")
+    return ScheduleReport(goal=goal, setupNs=_count(value.get("setupNs")), runNs=_count(value.get("runNs")),
+                          workers=workers, jobs=results)
 
 
 @dataclass(frozen=True)
@@ -227,6 +356,12 @@ class Client:
         self._selected = ()
 
     @property
+    def hardware(self) -> Hardware:
+        """Local CPU, memory and display hints. No discovery or compute is started."""
+        self.refresh()
+        return _hardware(self._screen.get("hardware"), local=True)
+
+    @property
     def links(self):
         self.refresh()
         return tuple(Link(l["id"], l["title"], l["address"]) for l in self._screen["links"] or [])
@@ -272,6 +407,54 @@ class Client:
         terms = Terms(16, 60, workload="moe", model=model, cpu=cpu)
         ids = _tokens(tokens)
         return _predictions(self._send("local", tokens=ids, **terms._fields()), len(ids))
+
+    def _providers(self, providers, workload, allow_empty=False):
+        if not isinstance(providers, (tuple, list)) or len(providers) > 8 or not (providers or allow_empty):
+            raise ValueError("Select up to eight distinct providers. Only local runs allow an empty list.")
+        chosen = tuple(providers)
+        keys = set()
+        for lease in chosen:
+            if not isinstance(lease, Lease) or lease._client is not self:
+                raise ValueError("Use leases from this client only.")
+            lease._check()
+            if lease._key in keys:
+                raise ValueError("Each provider may appear only once.")
+            if lease.terms.workload != workload:
+                raise RamoError(f"Every provider needs an active {workload} grant.")
+            keys.add(lease._key)
+        if chosen:
+            self.refresh()
+            for lease in chosen:
+                lease._check()
+        return chosen
+
+    def allocate(self, size, providers, *, goal="capacity") -> "Block":
+        """Place one complete block on a selected storage lease."""
+        goal = _goal(goal)
+        leases = self._providers(providers, "blocks")
+        size = _integer(size, 1, max(lease.terms.mib for lease in leases) * MIB)
+        reply = self._send("place", workload="blocks", providers=[lease._key for lease in leases],
+                           size=size, goal=goal)
+        index, key = reply.get("provider"), reply.get("block")
+        if (type(index) is not int or not 0 <= index < len(leases)
+                or type(key) is not int or key <= 0 or size > leases[index].terms.mib * MIB):
+            raise ProtocolError("Invalid provider or block placement.")
+        leases[index]._check()
+        return Block(leases[index], key, size)
+
+    def schedule(self, jobs, providers, *, model: bool, cpu: bool, local: bool = True,
+                 goal="speed") -> ScheduleReport:
+        """Schedule independent prefixes on the approved CPUs and return results in input order."""
+        if model is not True or cpu is not True or type(local) is not bool:
+            raise ValueError("Explicit model and CPU consent and a Boolean local option are required.")
+        goal = _goal(goal)
+        if not isinstance(jobs, (list, tuple)) or not 1 <= len(jobs) <= 64:
+            raise ValueError("Provide 1 to 64 independent token sequences.")
+        inputs = [_tokens(job) for job in jobs]
+        leases = self._providers(providers, "moe", allow_empty=local)
+        reply = self._send("schedule", workload="moe", model=True, cpu=True, local=local,
+                           providers=[lease._key for lease in leases], jobs=inputs, goal=goal)
+        return _schedule_report(reply.get("schedule"), inputs, leases, local, goal)
 
     def _wait(self, predicate):
         deadline = time.monotonic() + 70
@@ -403,11 +586,24 @@ class Lease:
         self._check()
         return result
 
-    def status(self):
+    def _snapshot(self):
         self._check()
         self._client.refresh()
         self._check()
-        row = self._client._rows[self._key]
+        return self._client._rows[self._key]
+
+    @property
+    def hardware(self) -> Hardware:
+        """Provider information disclosed after approval, if supported."""
+        return _hardware(self._snapshot().get("hardware"))
+
+    @property
+    def metrics(self) -> tuple[LinkMetric, ...]:
+        """Route measurements collected when this lease first uses a data connection."""
+        return _metrics(self._snapshot().get("metrics"))
+
+    def status(self):
+        row = self._snapshot()
         return {key: row[key] for key in ("remaining", "used", "route")}
 
     def close(self):

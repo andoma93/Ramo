@@ -19,6 +19,38 @@ struct DeviceInfo: Decodable, Identifiable {
     var id: String { fingerprint }
 }
 
+struct Hardware: Decodable {
+    let os, arch, cpu, gpu: String?
+    let threads, totalMiB, availableMiB: Int?
+
+    static func memory(_ mib: Int?) -> String {
+        guard let mib, mib > 0 else { return "Unknown" }
+        if mib.isMultiple(of: 1024) { return "\(mib / 1024) GiB" }
+        return "\(mib.formatted()) MiB"
+    }
+
+    var system: String {
+        switch os {
+        case "darwin": "macOS"
+        case "linux": "Linux"
+        case "windows": "Windows"
+        case nil, "": "Unknown"
+        default: os ?? "Unknown"
+        }
+    }
+}
+
+struct LinkMetric: Decodable {
+    let link: String
+    let rttMs, p95Ms, mibPerSec: Double
+    let samples: Int
+    let selected: Bool
+}
+
+enum ScheduleGoal: String, CaseIterable, Encodable {
+    case speed, capacity, throughput
+}
+
 enum Workload: String, Codable {
     case memory = ""
     case blocks
@@ -62,6 +94,8 @@ struct Session: Decodable, Identifiable {
     let workload: Workload
     let adaptive: Bool
     let peer: String
+    var hardware: Hardware?
+    var metrics: [LinkMetric]?
 
     var granted: Bool { state == "active" || state == "testing" }
 
@@ -104,6 +138,7 @@ struct Snapshot: Decodable {
     let notice: String
     let incoming: Session?
     let outgoings: [Session]
+    var hardware: Hardware?
 
     var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty }
 }
@@ -127,6 +162,7 @@ struct AgentCommand: Encodable {
     var model: Bool?
     var adaptive: Bool?
     var repetitions: Int?
+    var goal: ScheduleGoal?
 }
 
 @MainActor

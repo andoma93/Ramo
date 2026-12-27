@@ -98,7 +98,7 @@ class Pipe:
         self.commands.put(data)
         try:
             # The worker may legally run until the grant expires.
-            timeout = {"benchmark": 610, "predict": 610, "local": 70}.get(command["op"], 40)
+            timeout = {"schedule": 610, "benchmark": 610, "predict": 610, "local": 70}.get(command["op"], 40)
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
             raise Unavailable("The agent did not respond in time.") from None

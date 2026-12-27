@@ -17,12 +17,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/andoma93/Ramo/agent/hardware"
+	"github.com/andoma93/Ramo/agent/scheduler"
 )
 
 const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	hardware       hardware.Profile
 	mu             sync.Mutex
 	run            string
 	me             *identity
@@ -43,6 +47,8 @@ type agent struct {
 	lastPrompt     time.Time
 }
 type session struct {
+	profileSent bool
+	timing      cpuTiming
 	sessionView
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -61,7 +67,7 @@ type session struct {
 }
 
 func newAgent(me *identity, path string) *agent {
-	a := &agent{me: me, run: randomID(), known: me.peers(), links: inventory(), limit: 1024,
+	a := &agent{hardware: hardware.Detect(), me: me, run: randomID(), known: me.peers(), links: inventory(), limit: 1024,
 		worker: path, ended: make(map[string]string), updates: make(chan struct{}, 1), slots: make(chan struct{}, 16)}
 	a.resetLocked("")
 	if a.known == nil {
@@ -123,7 +129,7 @@ func (a *agent) rememberLocked(s *session) {
 func (a *agent) snapshot() screen {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := screen{Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
+	v := screen{Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
 	for id, n := range a.links {
 		v.Links = append(v.Links, linkView{id, n.title(), a.enabled[id], n.displayAddress(), n.port})
@@ -174,7 +180,9 @@ func (a *agent) snapshot() screen {
 	return v
 }
 func (a *agent) tick() {
+	available := hardware.AvailableMiB()
 	a.mu.Lock()
+	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.refreshLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
@@ -281,6 +289,16 @@ func (a *agent) action(c command) {
 		s.accepted = true
 		s.State = "waiting"
 		s.send <- s.terms("accept")
+	case c.Op == "schedule" && s != a.in && s.State == "active":
+		goal := scheduler.Goal(c.Goal)
+		if s.Workload != "moe" || !goal.Valid() || !c.permits(s.Workload, s.Adaptive, s.Mib) {
+			a.notice = "Check the CPU and model permissions and scheduling goal."
+			return
+		}
+		s.State = "testing"
+		s.Result = ""
+		s.Progress = 0
+		go a.demoSchedule(s, goal)
 	case c.Op == "test" && s != a.in && s.State == "active":
 		if s.Workload == "blocks" || c.Repetitions < 0 || c.Repetitions > 20 {
 			return

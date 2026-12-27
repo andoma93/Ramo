@@ -1,6 +1,9 @@
 package main
 
+import "github.com/andoma93/Ramo/agent/hardware"
+
 type command struct {
+	Goal        string   `json:"goal,omitempty"`
 	Workload    string   `json:"workload"`
 	Adaptive    bool     `json:"adaptive"`
 	Model       bool     `json:"model"`
@@ -22,6 +25,7 @@ type command struct {
 	Fingerprint string   `json:"fingerprint"`
 }
 type screen struct {
+	Hardware    hardware.Profile  `json:"hardware"`
 	Outgoings   []sessionView     `json:"outgoings"`
 	Ended       map[string]string `json:"ended"`
 	Connecting  bool              `json:"connecting"`
@@ -57,29 +61,32 @@ type person struct {
 	Blocked     bool   `json:"blocked"`
 }
 type sessionView struct {
-	Workload    string `json:"workload"`
-	Adaptive    bool   `json:"adaptive"`
-	Peer        string `json:"peer"`
-	Id          string `json:"id"`
-	State       string `json:"state"`
-	Fingerprint string `json:"fingerprint"`
-	Known       bool   `json:"known"`
-	Mib         int    `json:"mib"`
-	Seconds     int    `json:"seconds"`
-	Remaining   int    `json:"remaining"`
-	Used        int    `json:"used"`
-	Progress    int    `json:"progress"`
-	Route       string `json:"route"`
-	Reason      string `json:"reason"`
-	Result      string `json:"result"`
+	Hardware    *peerHardware `json:"hardware,omitempty"`
+	Metrics     []linkMetric  `json:"metrics,omitempty"`
+	Workload    string        `json:"workload"`
+	Adaptive    bool          `json:"adaptive"`
+	Peer        string        `json:"peer"`
+	Id          string        `json:"id"`
+	State       string        `json:"state"`
+	Fingerprint string        `json:"fingerprint"`
+	Known       bool          `json:"known"`
+	Mib         int           `json:"mib"`
+	Seconds     int           `json:"seconds"`
+	Remaining   int           `json:"remaining"`
+	Used        int           `json:"used"`
+	Progress    int           `json:"progress"`
+	Route       string        `json:"route"`
+	Reason      string        `json:"reason"`
+	Result      string        `json:"result"`
 }
 type packet struct {
-	Workload string `json:"workload"`
-	Adaptive bool   `json:"adaptive"`
-	Revision string `json:"revision"`
-	Op       string `json:"op"`
-	Id       string `json:"id"`
-	Mib      int    `json:"mib"`
-	Seconds  int    `json:"seconds"`
-	Run      string `json:"run"`
+	Hardware *peerHardware `json:"hardware,omitempty"`
+	Workload string        `json:"workload"`
+	Adaptive bool          `json:"adaptive"`
+	Revision string        `json:"revision"`
+	Op       string        `json:"op"`
+	Id       string        `json:"id"`
+	Mib      int           `json:"mib"`
+	Seconds  int           `json:"seconds"`
+	Run      string        `json:"run"`
 }

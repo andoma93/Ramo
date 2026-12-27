@@ -317,6 +317,16 @@ final class DiscoveryModel: ObservableObject {
         send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? repetitions : nil))
     }
 
+    func schedule(_ session: Session, goal: ScheduleGoal) {
+        guard session.state == "active", session.workload == .moe, currentProvider(session),
+              let review = reviews[session.id], review.confirmed, review.covers(session),
+              review.permissions.allows(.moe, adaptive: session.adaptive),
+              consent(session, compared: true) else { return }
+        send(AgentCommand(op: "schedule", id: session.id, workload: .moe,
+                          cpu: review.permissions.cpu, model: review.permissions.model,
+                          adaptive: session.adaptive, goal: goal))
+    }
+
     func close(_ session: Session) {
         guard session.matches(snapshot?.incoming) || providers.contains(where: { session.matches($0) }) else { return }
         send(AgentCommand(op: "close", id: session.id))

@@ -4,13 +4,15 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.4.0 · protocol v3.** Upgrade both ends of every connection. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and physical multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.5.0 · protocol v3.** Use 0.5.0 on both ends for hardware summaries and detailed link measurements. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and physical multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
 ## What you can try
 
 - **Borrow memory from several computers.** Request up to eight direct grants. Each provider sets its own quota and deadline. Check the combined capacity, then revoke one grant and read a block on another provider.
+- **Compare resources and connections.** See local CPU, display and memory hints. An approved peer can share its OS, architecture, logical CPU count and RAM tier. The agent compares verified links before the first transfer.
+- **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
 - **Check optional backends locally.** The [MLX and llama.cpp experiments](backends/README.md) use a separate small test model. The network worker cannot run those adapters, load a user model or access a GPU. The preview makes no speedup claim for production language models.
 
@@ -18,7 +20,7 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.4.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.4.0/Ramo-0.4.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.5.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.5.0/Ramo-0.5.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -125,6 +127,14 @@ python3 -m ramo demo --moe --adaptive --mib 16 --tokens 1 2 3 --repetitions 10
 
 The first command asks for local CPU and model permission. The second runs a prediction on the provider and a benchmark on a separate, fixed sequence. The benchmark compares one pair at a time. Read [how measurements are collected](BENCHMARKS.md) before interpreting a result.
 
+### Try the scheduler
+
+1. Open **CPU & memory** on macOS or **Diagnostics** on Linux and Windows. Information unavailable to the OS is labeled unknown. No GPU execution is enabled.
+2. After an approved CPU request, select a goal and choose **Run scheduler**. The desktop assigns eight generated jobs between the local worker and that provider. Setup and batch timings are shown separately. Use the [Python client](sdk/README.md) to nominate several providers.
+3. Review the measured links after the first operation. Storage favors payload rate. CPU calls favor a low median and p95 round-trip time. A manual link selection still limits the possible routes.
+
+See [how placement works](SCHEDULING.md) for what each goal optimizes and how to reproduce a same-host test.
+
 ## Architecture
 
 Ramo is local-first and peer-to-peer. Each app keeps its settings, paired identities, quotas, and approvals on its own device. Jobs use direct links between participating peers. Discovery, consent, and execution work without internet access, an account, a cloud service, a central directory, a relay, or a permanent leader.
@@ -176,7 +186,7 @@ Use [DNS-based Service Discovery](https://www.rfc-editor.org/rfc/rfc6763.html) o
 2. **Advertise little.** Use `_ramo._tcp` as a provisional development service type. Publish a temporary display alias, protocol version, and service port through DNS-SD. Keep personal names, permanent identifiers, hardware inventory, model names, memory totals, and credentials out of announcements. Explain that OS network records may still expose a host name.
 3. **Keep every route.** Track service instance, local interface index, address family, scoped address, port, and expiry. Preserve the zone for link-local IPv6. Remove stale routes on withdrawal, expiry, sleep, and interface changes.
 4. **Verify identity.** Treat announcements as hints. Group tentative matches visually, then merge confirmed routes only when the remote device proves the same identity. Two computers with the same display name must stay distinct. Never copy trust from an address or alias.
-5. **Choose a path.** After approval, measure round-trip time, variation, and useful throughput with bounded probes. Bind each trial to its intended interface and check the actual route. For compute, prefer low mean delay plus the observed spread. For storage, prefer high throughput. Allow a manual override.
+5. **Choose a path.** After approval, measure round-trip time, variation, and useful throughput with bounded probes. Bind each trial to its intended interface and check the actual route. For compute, prefer the lowest sum of median and p95 round-trip time. For storage, prefer high throughput. Allow a manual override.
 6. **Handle changes.** Keep the selected route for the life of the grant. A lost control or data route ends the affected grant. Request fresh approval to reconnect. Other sessions on unaffected links continue.
 
 Wi-Fi, Ethernet, and an active [Thunderbolt IP bridge](https://support.apple.com/guide/mac-help/mchld53dd2f5/mac) can all carry the same protocol. Discover usable IP paths through the OS. If the OS cannot identify the physical link, show **Wired** or **Unknown**. Test Thunderbolt between Macs first. Other combinations require explicit compatibility tests.
@@ -263,7 +273,7 @@ The context manager releases the block. The agent publishes a block only after t
 
 ## Build plan
 
-Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 adds the SDK and the experiments in steps 7–9. Run physical tests with internet access disabled and all required software already installed.
+Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Run physical tests with internet access disabled and all required software already installed.
 
 ### Step 1 — Prove the permission model locally
 
@@ -341,9 +351,27 @@ Checked items describe implementation work. Physical validation and performance 
 
 The [selection rule](agent/inference/benchmark.go) requires at least ten timed trials, a move in at least 80% of trials, a win in at least 80% and at least a 5% median time reduction against the best tested fixed split. Otherwise it selects that fixed split. This decision covers expert placement only. Local execution or another baseline may still be faster.
 
+### Step 10 — Detect hardware capabilities
+
+- [x] Read OS, architecture, logical CPU count, CPU and display labels, total memory and estimated available memory, with explicit unknowns.
+- [x] Keep hardware out of discovery. Limit post-approval summaries to OS, architecture, logical CPU count and a coarse RAM tier.
+- [ ] Validate GPU execution separately for each runtime and device. An OS display label does not establish backend support.
+
+### Step 11 — Measure and choose verified links
+
+- [x] Measure median and p95 latency, jitter and combined payload rate with bounded parallel probes. Support legacy v3 echoes.
+- [x] Choose a single verified route by workload, show the measured alternatives and respect manual link overrides. End an affected grant on route loss.
+- [ ] Compare Wi-Fi, Ethernet and Thunderbolt IP on physical pairs with simultaneous links and controlled disconnections.
+
+### Step 12 — Schedule independent operations
+
+- [x] Rank explicit grants by estimated latency, usable capacity or throughput. Allocate a whole block on one provider. Check grant budgets and time before dispatch.
+- [x] Run independent Mini MoE jobs in parallel across selected CPUs and return results in input order. Keep setup timing separate and avoid replay after failure.
+- [ ] Evaluate on trained models and real hardware with unseen inputs. Measure both end-to-end response latency and simultaneous request throughput.
+
 ## Benchmarks
 
-See [benchmark methods and results](BENCHMARKS.md) for the current experiment. The table below is a broader evaluation plan. Measure three outcomes separately. **Capacity** asks whether the job fits. **Latency** asks how long one user waits. **Throughput** asks how many requests finish together. More available memory can improve capacity even when one response becomes slower.
+See the [0.5.0 scheduler comparison](SCHEDULING.md#same-host-results) and the [0.4.0 expert experiment](BENCHMARKS.md). The table below is a broader evaluation plan. Measure three outcomes separately. **Capacity** asks whether the job fits. **Latency** asks how long one user waits. **Throughput** asks how many requests finish together. More available memory can improve capacity even when one response becomes slower.
 
 For example, the theoretical minimum for sending 2 MiB over a 1 Gbit/s link is about 16.8 ms in one direction before protocol overhead. At 50 tokens per second, the entire time budget is 20 ms per token. This is why running an operation where its data lives is worth testing.
 

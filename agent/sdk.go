@@ -15,21 +15,26 @@ import (
 // There is no local endpoint, shared token or operation to attach to a grant.
 type query struct {
 	command
-	Seq    uint64 `json:"seq"`
-	Block  uint64 `json:"block"`
-	Offset int    `json:"offset"`
-	Size   int    `json:"size"`
-	Data   []byte `json:"data,omitempty"`
-	Tokens []int  `json:"tokens,omitempty"`
+	Providers []string `json:"providers,omitempty"`
+	Jobs      [][]int  `json:"jobs,omitempty"`
+	Local     bool     `json:"local,omitempty"`
+	Seq       uint64   `json:"seq"`
+	Block     uint64   `json:"block"`
+	Offset    int      `json:"offset"`
+	Size      int      `json:"size"`
+	Data      []byte   `json:"data,omitempty"`
+	Tokens    []int    `json:"tokens,omitempty"`
 }
 type reply struct {
-	Seq    uint64            `json:"seq"`
-	Error  string            `json:"error"`
-	Screen screen            `json:"screen"`
-	Block  uint64            `json:"block,omitempty"`
-	Data   []byte            `json:"data,omitempty"`
-	Tokens []int             `json:"tokens,omitempty"`
-	Report *inference.Report `json:"report,omitempty"`
+	Schedule *scheduleReport   `json:"schedule,omitempty"`
+	Provider *int              `json:"provider,omitempty"`
+	Seq      uint64            `json:"seq"`
+	Error    string            `json:"error"`
+	Screen   screen            `json:"screen"`
+	Block    uint64            `json:"block,omitempty"`
+	Data     []byte            `json:"data,omitempty"`
+	Tokens   []int             `json:"tokens,omitempty"`
+	Report   *inference.Report `json:"report,omitempty"`
 }
 
 func (a *agent) runSDK(input io.Reader, output io.Writer) {
@@ -128,6 +133,8 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 		}
 		a.startReviewLocked(routes, c)
 		return nil
+	case "schedule", "place":
+		return a.plan(ctx, q, r)
 	case "local":
 		if !validTokens(q.Tokens) || !c.permits("moe", false, c.Mib) || !validTerms(c.Mib, c.Seconds) {
 			return errWorkload

@@ -173,7 +173,8 @@ struct ModelTests {
 
     @MainActor static func workloadTests() throws {
         let agent = FakeAgent()
-        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { 1024 })
+        var unlocked = true
+        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { 1024 })
         model.start(monitorSystem: false)
         let update = agent.receive!
         update(screen())
@@ -238,11 +239,32 @@ struct ModelTests {
         precondition(agent.take("test").repetitions == 3)
         model.test(job, repetitions: 20)
         precondition(agent.take("test").repetitions == 20)
+        unlocked = false
+        model.schedule(job, goal: .speed)
+        unlocked = true
+        model.schedule(offer, goal: .throughput)
+        model.schedule(session("run", "active", mib: 16, workload: .moe), goal: .capacity)
+        model.schedule(session("run", "active", key: newKey, mib: 16, workload: .moe, adaptive: true), goal: .speed)
+        precondition(agent.commands.isEmpty)
+        for goal in ScheduleGoal.allCases {
+            model.schedule(job, goal: goal)
+            let command = agent.take("schedule")
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as! [String: Any]
+            precondition(json.count == 7 && json["id"] as? String == job.id && json["goal"] as? String == goal.rawValue)
+            precondition(json["workload"] as? String == "moe" && json["cpu"] as? Bool == true &&
+                         json["model"] as? Bool == true && json["adaptive"] as? Bool == true)
+        }
+        let busy = session("run", "testing", mib: 16, workload: .moe, adaptive: true)
+        update(screen(nil, busy))
+        model.schedule(job, goal: .speed)
+        model.schedule(busy, goal: .speed)
+        precondition(agent.commands.isEmpty)
         let check = try JSONSerialization.jsonObject(with: JSONEncoder().encode(accepted)) as! [String: Any]
         precondition(check["workload"] as? String == "moe" && check["gpu"] == nil)
         let changed = session("run", "active", mib: 16, workload: .memory)
         update(screen(nil, changed))
         model.test(changed)
+        model.schedule(changed, goal: .capacity)
         precondition(agent.commands.isEmpty)
         model.stop()
     }
@@ -288,6 +310,32 @@ struct ModelTests {
         model.stop()
     }
 
+    static func hardwareTests() throws {
+        let raw = """
+        {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":false,"browse":false,"offer":false,
+         "links":[],"peers":[],"known":[],"limit":1024,"incoming":null,"notice":"",
+         "hardware":{"os":"darwin","arch":"arm64","cpu":"","threads":8,"totalMiB":16384,"availableMiB":2048,"gpu":""},
+         "outgoings":[{"id":"job","state":"active","fingerprint":"\(peerKey)","known":true,
+         "mib":16,"seconds":100,"remaining":70,"used":0,"progress":100,"route":"first","reason":"",
+         "result":"Completed","workload":"moe","adaptive":false,"peer":"provider",
+         "hardware":{"os":"linux","arch":"amd64","threads":4,"totalMiB":8192},
+         "metrics":[{"link":"first","rttMs":2.25,"p95Ms":3.5,"mibPerSec":94.5,"samples":9,"selected":true},
+                    {"link":"second","rttMs":7,"p95Ms":10,"mibPerSec":7,"samples":9,"selected":false}]}]}
+        """
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(raw.utf8))
+        precondition(snapshot.hardware?.system == "macOS" && snapshot.hardware?.threads == 8)
+        precondition(Hardware.memory(snapshot.hardware?.totalMiB) == "16 GiB")
+        let provider = snapshot.outgoings[0]
+        precondition(provider.hardware?.system == "Linux" && provider.hardware?.cpu == nil && provider.hardware?.gpu == nil)
+        precondition(Hardware.memory(provider.hardware?.availableMiB) == "Unknown" && Hardware.memory(0) == "Unknown")
+        precondition(provider.metrics?.count == 2 && provider.metrics?.first?.p95Ms == 3.5)
+        precondition(provider.metrics?.first?.selected == true && provider.metrics?.last?.selected == false)
+        var updated = provider
+        updated.hardware = nil
+        updated.metrics = nil
+        precondition(updated.matches(provider))
+    }
+
     // The test executable doubles as the local child without touching the network,
     // a credential store, user notifications or the production helper.
     static func fakeProcess() {
@@ -307,6 +355,7 @@ struct ModelTests {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         try modelTests()
         try workloadTests()
+        try hardwareTests()
         providersTest()
         let bridge = AgentBridge()
         var received = 0
@@ -323,6 +372,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, eight providers, consent, SDK storage, CPU benchmark, safety reset and local agent bridge")
+        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, safety reset and local agent bridge")
     }
 }

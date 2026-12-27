@@ -73,10 +73,92 @@ def providers(state):
     return [state["outgoing"]] if state.get("outgoing") else []
 
 
+GOALS = ("Speed", "Capacity", "Throughput")
+
+
+def schedule_command(session, goal):
+    if (not session or session.get("state") != "active" or session.get("workload") != "moe"
+            or type(session.get("adaptive")) is not bool or goal not in GOALS):
+        raise ValueError("Select an active CPU grant and a scheduling goal.")
+    return dict(op="schedule", id=session["id"], goal=goal.lower(), workload="moe",
+                cpu=True, model=True, adaptive=session["adaptive"])
+
+
+def memory_size(mib):
+    if not mib:
+        return "unknown"
+    if mib < 1024:
+        return f"{mib} MiB"
+    return f"{mib / 1024:.1f}".removesuffix(".0") + " GiB"
+
+
+def hardware_summary(profile):
+    if not profile:
+        return "Hardware details unavailable"
+    name = {"darwin": "macOS", "linux": "Linux", "windows": "Windows"}.get(profile.get("os"), "Unknown OS")
+    threads = profile.get("threads") or "unknown"
+    arch = profile.get("arch") or "unknown"
+    return f"{name} {arch}  ·  {threads} threads  ·  {memory_size(profile.get('totalMiB'))} RAM"
+
+
+def metric_rows(metrics):
+    rows = []
+    for metric in metrics:
+        median, p95 = metric["rttMs"], metric["p95Ms"]
+        rows.append((metric["link"], (metric["link"], "Yes" if metric["selected"] else "—",
+                                      metric["samples"], f"{median:.2f}", f"{p95:.2f}",
+                                      f"{p95 - median:.2f}", f"{metric['mibPerSec']:.1f}")))
+    return rows
+
+
+class Diagnostics(tk.Toplevel):
+    """Read only the latest local snapshot and current approved provider."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.transient(root)
+        self.title("Ramo diagnostics")
+        self.bind("<Escape>", lambda _: self.destroy())
+        body = ttk.Frame(self, padding=18)
+        body.pack(fill="both", expand=True)
+        line(body, "This computer", "Heading.TLabel")
+        self.local = line(body, wraplength=680)
+        self.labels = line(body, style="Quiet.TLabel", wraplength=680)
+        ttk.Separator(body).pack(fill="x", pady=8)
+        self.heading = line(body, style="Heading.TLabel")
+        self.remote = line(body, wraplength=680)
+        self.hint = line(body, style="Quiet.TLabel", wraplength=680)
+        self.routes = table(body, [("Link", 165), ("Selected", 85), ("Samples", 85), ("Median ms", 105),
+                                   ("p95 ms", 85), ("Jitter ms", 90), ("MiB/s", 80)], 5)
+        self.rows = []
+        line(body, "Samples count timed round trips. Jitter is p95 minus median. "
+             "MiB/s measures two-way payload throughput on the tested link.",
+             "Quiet.TLabel", wraplength=680)
+        button(row(body), "Close", self.destroy)
+
+    def render(self, hardware, provider, index):
+        self.local.configure(text=f"{hardware_summary(hardware)}  ·  Available RAM estimate "
+                                  f"{memory_size(hardware.get('availableMiB'))}")
+        self.labels.configure(text=f"CPU   {hardware.get('cpu') or 'Unknown'}\n"
+                              f"GPU   {hardware.get('gpu') or 'Unknown'}\n"
+                              "Device names stay local. GPU execution is disabled.")
+        active = provider and provider["state"] in ("active", "testing")
+        self.heading.configure(text=f"Borrowing · Provider {index + 1}" if active else "Provider diagnostics")
+        self.remote.configure(text=hardware_summary(provider.get("hardware")) if active
+                              else "Select an approved provider in Borrowing to see its details.")
+        rows = metric_rows(provider.get("metrics") or []) if active else []
+        if self.rows != rows:
+            self.rows = rows
+            replace_rows(self.routes, rows)
+        self.hint.configure(text="Measured before the first transfer on this grant." if rows
+                           else "No link measurements yet. Run a test on an approved grant.")
+
+
 class SessionPane:
     def __init__(self, app, page, incoming):
         self.app, self.page, self.incoming = app, page, incoming
         self.signature = None
+        self.goal = tk.StringVar(value=GOALS[0])
 
     def render(self, session, limit):
         fields = ("id", "state", "fingerprint", "known", "mib", "seconds")
@@ -92,6 +174,8 @@ class SessionPane:
                 line(self.page, "Turn on Offer memory to receive requests." if self.incoming
                      else "Choose a computer in Nearby to request memory.")
         if session:
+            if not self.incoming and session["state"] in ("active", "testing"):
+                self.provider.configure(text=hardware_summary(session.get("hardware")))
             self.status.configure(text=(
                 f"{session['mib']} MiB  •  {session['seconds']} s duration"
                 f"  •  {session['remaining']} s left\n"
@@ -113,6 +197,11 @@ class SessionPane:
             detail += " · adaptive"
         line(self.page, detail, "Quiet.TLabel")
         self.status = line(self.page)
+        if state == "pending":
+            line(self.page, "Approval shares your OS, architecture, thread count and total RAM rounded down "
+                 "to whole GiB. CPU and GPU names stay local.", "Quiet.TLabel", wraplength=455)
+        if not self.incoming and state in ("active", "testing"):
+            self.provider = line(self.page, style="Quiet.TLabel", wraplength=455)
         verified = "Remembered" if session["known"] else "Compare on both screens"
         line(self.page, "Other computer's fingerprint   •   " + verified, "Quiet.TLabel")
         line(self.page, fingerprint(session["fingerprint"]), "Code.TLabel")
@@ -158,6 +247,14 @@ class SessionPane:
             close = "Cancel"
         button(actions, close, lambda: self.app.send({"op": "close", "id": key}))
         button(actions, "Block", lambda: self.app.send({"op": "block", "fingerprint": session["fingerprint"]}))
+        if compute and not self.incoming and state == "active":
+            line(self.page, "8 generated jobs for the local CPU and this provider", "Quiet.TLabel")
+            schedule = row(self.page)
+            ttk.Label(schedule, text="Goal").pack(side="left")
+            ttk.Combobox(schedule, state="readonly", width=13, values=GOALS,
+                         textvariable=self.goal).pack(side="left", padx=8)
+            button(schedule, "Run scheduler", lambda: self.app.try_action(
+                lambda: self.app.schedule(key, self.goal.get())))
         self.progress = ttk.Progressbar(self.page, maximum=100)
         if state == "testing":
             self.progress.pack(fill="x", pady=5)
@@ -175,6 +272,7 @@ class Desktop:
         self.checked = set()
         self.blocked = ""
         self.alert_id = None
+        self.diagnostics = None
         self.clear_alert = lambda: None
         self.ended = False
 
@@ -205,6 +303,7 @@ class Desktop:
         self.summary = ttk.Label(head, text="Starting local agent…", style="Quiet.TLabel")
         self.summary.pack(side="left", padx=14)
         ttk.Button(head, text="Stop all", command=self.reset).pack(side="right")
+        ttk.Button(head, text="Diagnostics", command=self.show_diagnostics).pack(side="right", padx=8)
         self.notice = ttk.Label(outer, text="", wraplength=820, padding=(0, 6), style="Quiet.TLabel")
         self.notice.pack(side="bottom", anchor="w", fill="x")
         ttk.Separator(outer).pack(side="bottom", fill="x", pady=(8, 0))
@@ -214,6 +313,7 @@ class Desktop:
         line(left, "This computer's fingerprint", "Quiet.TLabel")
         self.identity = line(left, style="Code.TLabel", width=40)
         self.storage = line(left, style="Quiet.TLabel")
+        self.hardware = line(left, style="Quiet.TLabel", wraplength=310)
         ttk.Separator(left).pack(fill="x", pady=8)
         line(left, "Trusted links", "Heading.TLabel")
         self.links = table(left, [("Use", 50), ("Link", 162), ("Port", 66)], 3)
@@ -337,10 +437,30 @@ class Desktop:
         if self.send(cmd):
             self.tabs.select(2)
 
-    def show_provider(self, _event=None):
+    def selected_provider(self):
         sessions = providers(self.state)
         index = self.selection.current()
-        self.outgoing.render(sessions[index] if 0 <= index < len(sessions) else None, self.state["limit"])
+        return sessions[index] if 0 <= index < len(sessions) else None
+
+    def show_diagnostics(self):
+        if self.diagnostics is None or not self.diagnostics.winfo_exists():
+            self.diagnostics = Diagnostics(self.root)
+        self.show_provider()
+        if self.root.state() != "withdrawn":
+            self.diagnostics.deiconify()
+            self.diagnostics.lift()
+
+    def show_provider(self, _event=None):
+        selected = self.selected_provider()
+        self.outgoing.render(selected, self.state.get("limit", 0))
+        if self.diagnostics is not None and self.diagnostics.winfo_exists():
+            self.diagnostics.render(self.state.get("hardware") or {}, selected, self.selection.current())
+
+    def schedule(self, key, goal):
+        selected = self.selected_provider()
+        if not selected or selected["id"] != key:
+            raise ValueError("This provider is no longer selected.")
+        self.send(schedule_command(selected, goal))
 
     def render_providers(self):
         sessions = providers(self.state)
@@ -402,6 +522,7 @@ class Desktop:
         self.alias.configure(text=state["alias"])
         self.identity.configure(text=fingerprint(state["fingerprint"]))
         self.storage.configure(text="Saved device identity" if state["persistent"] else "Temporary identity for this launch")
+        self.hardware.configure(text=hardware_summary(state.get("hardware")))
         self.summary.configure(text="  •  ".join((
             "Browsing" if state["browse"] else "Browsing off",
             "Offering" if state["offer"] else "Offering off", f"{state['limit']} MiB limit")))
@@ -474,7 +595,7 @@ class Desktop:
         self.state = {"limit": 0}
         self.selection.configure(values=[], state="disabled")
         self.incoming.render(None, 0)
-        self.outgoing.render(None, 0)
+        self.show_provider()
 
     def exit(self):
         self.ended = True

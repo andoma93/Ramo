@@ -16,6 +16,7 @@ private enum Panel: Identifiable {
 struct NearbyView: View {
     @ObservedObject var model: DiscoveryModel
     @State private var panel: Panel?
+    @State private var showingHardware = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -127,6 +128,20 @@ struct NearbyView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("This Mac").font(.callout).foregroundStyle(.secondary)
                     Text(verbatim: model.alias).font(.headline).textSelection(.enabled)
+                    if let hardware = model.snapshot?.hardware {
+                        Button("CPU & memory…") { showingHardware = true }
+                            .buttonStyle(.link).font(.callout)
+                            .popover(isPresented: $showingHardware, arrowEdge: .trailing) {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    Label("This Mac", systemImage: "desktopcomputer").font(.headline)
+                                    HardwareRows(hardware: hardware, local: true)
+                                    Text("GPU execution is disabled. CPU and GPU names stay on this Mac.")
+                                        .font(.callout).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(18).frame(width: 350)
+                            }
+                    }
                 }
             }
             Button { panel = .devices } label: {

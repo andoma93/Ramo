@@ -103,13 +103,27 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		a.changed()
 		a.mu.Unlock()
 		a.control(c, s, true)
-	case "probe", "data":
+	case "profile":
+		s := a.in
+		if !a.live(s) || s.State != "active" || s.profileSent || p.Id != s.wire || s.Fingerprint != pin {
+			a.mu.Unlock()
+			return
+		}
+		s.profileSent = true
+		profile := sharedProfile(a.hardware)
+		a.mu.Unlock()
+		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
+		defer stop()
+		if s.ctx.Err() == nil {
+			send(c, packet{Op: "profile", Hardware: &profile})
+		}
+	case "probe", "probe4", "data":
 		s := a.in
 		if !a.live(s) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
 			a.mu.Unlock()
 			return
 		}
-		if p.Op == "probe" {
+		if p.Op == "probe" || p.Op == "probe4" {
 			if s.attempts >= 16 {
 				a.mu.Unlock()
 				return
@@ -118,7 +132,11 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 			a.mu.Unlock()
 			stop := context.AfterFunc(s.ctx, func() { raw.Close() })
 			defer stop()
-			serveProbe(c)
+			if p.Op == "probe4" {
+				serveProbe4(c)
+			} else {
+				serveProbe(c)
+			}
 			return
 		}
 		s.attached = true
@@ -340,6 +358,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		s.State = "active"
 		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
 		a.rememberLocked(s)
+		go a.fetchProfile(s)
 	default:
 		return false
 	}

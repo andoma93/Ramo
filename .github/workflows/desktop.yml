@@ -83,6 +83,18 @@ jobs:
         run: |
           printf 'yes\nyes\n' | python -B -m ramo --agent ../dist/ramo-agent${{ matrix.exe }} local 1 2 3 | grep -F 'Predictions [26, 30, 15]'
 
+      - name: Exercise local scheduling without network access
+        working-directory: sdk
+        run: |
+          python -B - <<'PYTHON'
+          from ramo import Client
+          with Client(agent="../dist/ramo-agent${{ matrix.exe }}") as client:
+              assert client.hardware["threads"] > 0
+              result = client.schedule([[1, 2, 3], [1]], [], model=True, cpu=True, goal="throughput")
+              assert [job["tokens"] for job in result["jobs"]] == [[26, 30, 15], [26]]
+              assert result["workers"][0]["provider"] == -1
+          PYTHON
+
       - name: Install Linux display and Tk dependencies
         if: runner.os == 'Linux'
         run: |

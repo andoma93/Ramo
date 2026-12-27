@@ -83,8 +83,13 @@ class Fake:
         elif op == "read" and key == self.fail_read:
             self.revoke(key)
             r["error"] = "Provider unavailable."
-        elif op == "allocate":
+        elif op in ("allocate", "place"):
+            if op == "place":
+                assert q["workload"] == "blocks"
+                r["provider"] = len(q["providers"]) - 1
+                key = q["providers"][r["provider"]]
             row = self.rows[key]
+            row["metrics"] = [dict(link="test", rttMs=1.5, p95Ms=2.0, mibPerSec=50, samples=9, selected=True)]
             if row["used"] + q["size"] > row["mib"] * MIB:
                 r["error"] = "Provider capacity exceeded."
             else:
@@ -103,12 +108,27 @@ class Fake:
                     r["data"] = base64.b64encode(area).decode("ascii")
         elif op in ("local", "predict"):
             r["tokens"] = [(t + 1) % 64 for t in q["tokens"]]
+        elif op == "schedule":
+            assert q["workload"] == "moe" and q["cpu"] is True and q["model"] is True
+            workers, jobs = [], []
+            for index in range(-int(q["local"]), len(q["providers"])):
+                workers.append(dict(provider=index, jobs=0, budgetMiB=16, route="local" if index == -1 else "test",
+                                    unitNs=100))
+            for i, ids in enumerate(q["jobs"]):
+                index = i % len(workers)
+                workers[index]["jobs"] += 1
+                jobs.append(dict(worker=index, tokens=[(t + 1) % 64 for t in ids], elapsedNs=123))
+            r["schedule"] = dict(goal=q["goal"], setupNs=1000, runNs=2000, jobs=jobs, workers=workers)
         elif op == "benchmark":
             r["report"] = dict(verified=True, model="ramo-mini-moe-v1",
                                results=[{"name": "local"}])
         else:
             raise AssertionError(op)
+        for row in self.rows.values():
+            if row["state"] == "active":
+                row["hardware"] = dict(os="linux", arch="amd64", threads=8, totalMiB=16384)
         r["screen"] = dict(
+            hardware=dict(os="darwin", arch="arm64", cpu="Example", threads=8, totalMiB=16384, availableMiB=1024, gpu=""),
             fingerprint=LOCAL, connecting=self.pending is not None, ended=self.ended,
             outgoings=list(self.rows.values()), browse=self.browse,
             links=[dict(id="test", address="192.0.2.10", title="Example", enabled=self.enabled)],
@@ -274,6 +294,116 @@ class SDK(unittest.TestCase):
             memory.predict([0])
         with self.assertRaises(RamoError):
             memory.benchmark()
+
+    def test_hardware_metrics_and_ordered_placement(self):
+        self.assertEqual(self.client.hardware["availableMiB"], 1024)
+        a, b = self.client.request_many([self.a, self.b], Terms(1), verify=compare).leases
+        self.assertEqual(a.hardware["os"], "linux")
+        self.assertNotIn("cpu", a.hardware)
+        self.assertEqual(a.metrics, ())
+        with self.client.allocate(4, [b, a]) as block:
+            self.assertIs(block.lease, a)
+            self.assertEqual(self.fake.log[-1]["providers"], ["2", "1"])
+            self.assertEqual(self.fake.log[-1]["goal"], "capacity")
+            block.write(b"data")
+            self.assertEqual(block.read(), b"data")
+            self.assertEqual(a.metrics[0]["p95Ms"], 2.0)
+            self.assertEqual(b.metrics, ())
+        self.assertEqual(a.status()["used"], 0)
+        self.fake.revoke("1")
+        with self.assertRaises(LeaseEnded):
+            self.client.allocate(1, [a, b])
+        with self.assertRaises(LeaseEnded):
+            _ = a.hardware
+        with self.client.allocate(1, [b], goal="speed") as block:
+            self.assertIs(block.lease, b)
+
+    def test_schedule_order_consent_and_scope(self):
+        terms = Terms(16, 120, "moe", model=True, cpu=True)
+        a, b = self.client.request_many([self.a, self.b], terms, verify=compare).leases
+        jobs = [[1, 2], [63], [3, 5, 7]]
+        report = self.client.schedule(jobs, [b, a], model=True, cpu=True, local=False, goal="throughput")
+        self.assertEqual(self.fake.log[-1]["providers"], ["2", "1"])
+        self.assertEqual([w["provider"] for w in report["workers"]], [0, 1])
+        self.assertEqual([j["tokens"] for j in report["jobs"]], [[2, 3], [0], [4, 6, 8]])
+        report = self.client.schedule(jobs, [a], model=True, cpu=True)
+        self.assertEqual(self.fake.log[-1]["providers"], ["1"])
+        self.assertEqual([w["provider"] for w in report["workers"]], [-1, 0])
+        local = self.client.schedule([[0] * 64] * 64, [], model=True, cpu=True)
+        self.assertEqual(local["workers"][0]["jobs"], 64)
+        self.assertEqual(local["goal"], "speed")
+        self.assertEqual(self.fake.log[-1]["providers"], [])
+        with self.assertRaises(RamoError):
+            self.client.allocate(4, [a])
+        a.close()
+        with self.assertRaises(LeaseEnded):
+            self.client.schedule(jobs, [a], model=True, cpu=True)
+
+    def test_invalid_plans_are_not_submitted(self):
+        memory = self.client.request(self.a, Terms(1), verify=compare)
+        cpu = self.client.request(self.b, Terms(16, 60, "moe", model=True, cpu=True), verify=compare)
+        for providers in ([], [memory, memory], [memory] * 9, [self.a], "a"):
+            with self.assertRaises(ValueError):
+                self.client.allocate(4, providers)
+        for size in (0, True, MIB + 1):
+            with self.assertRaises(ValueError):
+                self.client.allocate(size, [memory])
+        with self.assertRaises(ValueError):
+            self.client.allocate(1, [memory], goal="unsupported")
+        with self.assertRaises(RamoError):
+            self.client.schedule([[1]], [memory], model=True, cpu=True)
+        for providers in ([], [cpu, cpu], [cpu] * 9):
+            with self.assertRaises(ValueError):
+                self.client.schedule([[1]], providers, model=True, cpu=True, local=False)
+        for jobs in ([], [1], [[]], [[True]], [[64]], [[0] * 65], [[0]] * 65):
+            with self.assertRaises(ValueError):
+                self.client.schedule(jobs, [], model=True, cpu=True)
+        for options in (dict(model=False), dict(cpu=1), dict(local=1), dict(goal="invalid")):
+            with self.assertRaises(ValueError):
+                self.client.schedule([[1]], [], **(dict(model=True, cpu=True) | options))
+        with patch("ramo.client.Pipe", return_value=Fake()), Client() as other:
+            with self.assertRaises(ValueError):
+                other.allocate(1, [memory])
+            with self.assertRaises(ValueError):
+                other.schedule([[1]], [cpu], model=True, cpu=True)
+        self.assertFalse(any(q["op"] in ("schedule", "place") for q in self.fake.log))
+
+    def test_malformed_scheduler_and_placement_results(self):
+        memory = self.client.request(self.a, Terms(1), verify=compare)
+        original = self.fake.exchange
+        for fields in (dict(provider=False), dict(provider=1), dict(block=-1), dict(block=True)):
+            self.fake.exchange = lambda q: dict(original(q), **fields)
+            with self.assertRaises(ProtocolError):
+                self.client.allocate(1, [memory])
+        for bad in (dict(setupNs=True), dict(workers=[]), dict(jobs=[]), dict(goal="other"),
+                    dict(jobs=[dict(worker=1, elapsedNs=1, tokens=[0])]),
+                    dict(jobs=[dict(worker=0, elapsedNs=1, tokens=[2, 3])]),
+                    dict(workers=[dict(provider=0, route="local", jobs=1, budgetMiB=16, unitNs=1)])):
+            def changed(q):
+                response = original(q)
+                response["schedule"].update(bad)
+                return response
+            self.fake.exchange = changed
+            with self.assertRaises(ProtocolError):
+                self.client.schedule([[1]], [], model=True, cpu=True)
+
+    def test_cli_info_placement_and_schedule(self):
+        def run(arguments, answers):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["ramo", *arguments]), patch("builtins.input", side_effect=answers), \
+                    patch("sys.stdout", output), patch("ramo.client.Pipe", return_value=Fake()):
+                self.assertEqual(main(), 0)
+            return output.getvalue()
+
+        self.assertIn("Local hardware", run(["info"], []))
+        manual = ["demo", "--manual", "test", "192.0.2.1", "1234"]
+        result = run(manual + ["--goal", "capacity"], ["yes"])
+        self.assertIn("Verified 1 MiB on provider index 0", result)
+        self.assertIn("median RTT", result)
+        result = run(manual + ["--moe", "--goal", "throughput", "--jobs", "8"], ["yes"] * 3)
+        self.assertIn('"goal": "throughput"', result)
+        self.assertIn("Peer hardware", result)
+        self.assertIn('"provider": -1', run(["local", "--goal", "speed", "1", "2"], ["yes"] * 2))
 
     def test_local_permissions_and_ranges(self):
         self.assertEqual(self.client.local([1, 2, 3], model=True, cpu=True), [2, 3, 4])
