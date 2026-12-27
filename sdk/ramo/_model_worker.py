@@ -28,7 +28,11 @@ class ContextLimit(ValueError):
 def complete(model, context, prompt, limit, emit=None):
     started = time.perf_counter()
     if isinstance(prompt, str):
-        prompt = model.encode(prompt)
+        try:
+            prompt = model.encode(prompt)
+        except ValueError:
+            # GGUF checks token counts inside encode, before prefill begins.
+            raise ContextLimit("The prompt cannot be encoded within the context.") from None
     if not prompt or len(prompt) + limit > context:
         raise ContextLimit("Input and output exceed the selected context.")
     ids = []

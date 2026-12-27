@@ -13,9 +13,9 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.13.0 results
 
-The local release build passed Swift controls and bridge checks, 86 Go tests with the race detector, 36 Rust tests, 191 Python SDK tests with Metal enabled, 31 portable desktop tests and the Tk smoke test. The [light](brand/Cluster-Light.png) and [dark](brand/Cluster-Dark.png) dashboard previews are synthetic snapshots. No real computer was granted trust for these tests.
+The local release build passed Swift controls and bridge checks, 86 Go tests with the race detector, 36 Rust tests, 192 Python SDK tests with Metal enabled, 31 portable desktop tests and the Tk smoke test. The [light](brand/Cluster-Light.png) and [dark](brand/Cluster-Dark.png) dashboard previews are synthetic snapshots. No real computer was granted trust for these tests.
 
-The Python OpenAI client 3.76.1 connected directly to the installed SDK on loopback. With Qwen3-30B-A3B-4bit, MLX, 10 resident expert banks and a context of 512, the client listed the model and received an error for an oversized prompt. The next four requests succeeded. Chat and text each returned identical text and token counts with streaming on and off. The runtime counted 30 output tokens. These tests cover the [documented subset](sdk/API.md).
+The Python OpenAI client 3.76.1 connected directly to the installed SDK on loopback. With Qwen3-30B-A3B-4bit, MLX, 10 resident expert banks and a context of 512, the client listed the model and received an error for an oversized prompt. The next four requests succeeded. Chat and text each returned identical text and token counts with streaming on and off. The runtime counted 30 output tokens. A synthetic CPU GGUF checkpoint with llama.cpp also rejected a prompt longer than the entire context and completed the four subsequent requests within the same process. These tests cover the [documented subset](sdk/API.md).
 
 ### Automatic stage and local API on one M5
 

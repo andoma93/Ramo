@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ramo import Generation, RamoError
 from ramo.__main__ import main
-from ramo._model_worker import complete
+from ramo._model_worker import ContextLimit, complete
 from ramo.server import Runtime
 
 
@@ -136,6 +136,13 @@ class ServerTests(unittest.TestCase):
         self.request("/v1/completions", dict(model="ramo", prompt="x"), 503)
         self.assertTrue(self.server.failed)
         self.model.generate.assert_not_called()
+
+    def test_backend_rejects_long_text_before_prefill(self):
+        backend = Mock()
+        backend.encode.side_effect = ValueError("GGUF token limit")
+        with self.assertRaises(ContextLimit):
+            complete(backend, 32, "word " * 64, 4)
+        backend.tokens.assert_not_called()
 
     def test_stream_holds_incomplete_unicode(self):
         backend = Mock()
