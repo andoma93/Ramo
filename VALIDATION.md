@@ -11,6 +11,20 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.15.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.15.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac build has an ad hoc signature and no Apple notarization.
+
+The Windows x64 and Linux x64 [release jobs](https://github.com/andoma93/Ramo/actions/runs/52144455078) passed and both portable archives matched their workflow digests. The hosted macOS job was still waiting for a runner at publication. The local Apple silicon build passed the Swift model and bridge tests, 86 Go race tests, 36 Rust tests, 233 SDK tests with Metal and the native helper, three benchmark tests, 31 portable desktop tests and a Tk smoke test. The [separate native experiment](backends/inferrax/README.md) passed seven Rust tests and matched the top-eight sets in eight independent layer checks.
+
+The installed wheel generated the same 32 tokens through the desktop worker, four CLI completions and four authenticated loopback API requests. The CLI and API both reported 51,243 cumulative hits and 2,341 misses at 6,000 MiB. The desktop worker reported 4,777,152,512 bytes read during one generation and a 106.56 ms p95 gap. The API reported zero remote layers. The test stopped the server. These checks cover the worker and automated Swift tests. The new sheet was not tested interactively in the running desktop session.
+
+See the [local M5 study](STABILITY.md) for all 285 responses. The following checks extended the initial 232-response study with the installed release wheel.
+
+- A second asynchronous 128-token run returned identical tokens and the same cache hits and misses per request. Aggregate decode fell from 28.23 to 23.71 tokens/s.
+- At an equal 5,184 MiB payload, the first synchronous shared pool run reached a median 36.04 tokens/s on 12 repeats. Sixteen fixed banks reached 16.80. On seven other short requests with matching outputs, the medians were 22.28 and 6.45. Both fixed-bank configurations diverged from the pool on the same narrative prompt. We excluded that input from these paired figures.
+- The third 6,000 MiB synchronous trial fell to 24.79 decode tokens/s with identical IDs and cache counters. The three-run aggregate was 27.24 tokens/s. Four fully cached replies with zero measured reads also slowed down in the last trial.
+
 ## Version 0.14.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.14.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac build has an ad hoc signature and no Apple notarization.

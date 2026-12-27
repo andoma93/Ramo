@@ -528,7 +528,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 ### Step 35 — Expand the local comparison
 
-On the 24 GiB M5, two mixed runs with a 6,000 MiB expert pool delivered **28.61 and 28.69 decode tokens/s** in aggregate. Individual replies ranged from 18.09 to 40.39. The 24 immediate repeats all cleared 28. Only two of 16 other short prompts did. [See the workload, latency and limits](STABILITY.md) before choosing a budget.
+On the 24 GiB M5, three mixed runs with a 6,000 MiB expert pool delivered **27.24 decode tokens/s** in aggregate. Individual replies ranged from 16.71 to 40.39. Of 36 immediate repeats, 35 cleared 28. Only two of 24 other short prompts did. [See the workload, latency and limits](STABILITY.md) before choosing a budget.
 
 - [x] Measure first use, repeats, prompt changes, code, prose and a longer prefill. Record process reads, token gaps and pressure. Compare fixed banks with a shared pool at equal weight capacity and sweep the pool budget separately.
 - [x] Avoid unused cached forward passes. Submit selected file ranges together on supported Macs. Verify output IDs before comparing speeds.
