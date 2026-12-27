@@ -105,6 +105,8 @@ Delegation took 2.4% longer by median wall time and won one pair out of ten. The
 
 Loading took 1.70 s. The single 324 MiB upload took 2.32 s. The first delegated completion took 0.89 s. The report's `remote_start_ms` sums those costs (4.91 s), excluding discovery, consent, control runs and provider startup. The initial local completion took 10.39 s after load. The local run was first and could warm the OS file cache for the peer. These startup observations do not constitute a paired cold-start comparison.
 
+We repeated all ten pairs with the installed 0.9.0 wheel and the agent from the release ZIP. Median local decode reached 17.83 tokens/s and delegated decode reached 17.11. Median wall times were 760.4 ms and 774.1 ms respectively. The delegated mode won zero of ten pairs. The bank uploaded in 2.16 s. Dropping the control copy again saved 324 MiB on the requester. Across the two runs local execution finished first in 19 of 20 pairs.
+
 ### Two Macs over Wi-Fi
 
 A 24 GB M5 ran all 48 layers of `mlx-community/Qwen3-30B-A3B-4bit` with MLX 0.33.0 and MLX-LM 0.32.2. The M2 Pro with 16 GB supplied a 384 MiB storage grant. The requester used the development SDK with the 0.6.0 storage agent. An earlier run with 24 resident expert layers stopped under memory pressure. All comparisons use the same initial 10-layer resident configuration and 38 locally mapped banks. The storage modes replace bank zero with peer storage. Its one-time 324 MiB upload took 62.52 s and is excluded from generation times.

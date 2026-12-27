@@ -13,6 +13,8 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.9.0 results
 
+The Linux x64 and Windows x64 jobs in the [source workflow](https://github.com/andoma93/Ramo/actions/runs/52114928778) passed. Both portable archives matched their workflow digests. All seven [release files](https://github.com/andoma93/Ramo/releases/tag/v0.9.0) were downloaded again and compared byte for byte. All five package checksums and both Sparkle signatures passed. All 17 SDK modules matched the source files. The packaged Rust worker passed the two-provider test and both model trials were repeated with the installed wheel and the agent from the Mac update archive.
+
 Local Apple silicon checks passed the Swift suite, 71 Go tests with the race detector, 35 Rust tests, 148 SDK tests with MLX and 23 Tk desktop tests. A second SDK run without MLX ran 142 tests with the optional Metal class skipped.
 
 The [two-provider integration test](agent/trial_test.go) uses temporary identities, a temporary decision file, TLS over loopback and separate Rust processes. It verifies one-time access, saves a rule, starts a new provider from the same identity and reloads that rule. A 64 MiB block was fully verified with an independent 8 MiB block on a second provider. In one run the first worker reported 66.38 MiB resident. After release the empty worker was replaced. The test then revoked a transfer with 1 MiB acknowledged and a further 128 KiB of a frame written. It observed shutdown in 4.54 ms in that run. The next request needed manual approval, the other provider's 8 MiB still matched, and all grants ended. This timing is a single software observation on one computer.
