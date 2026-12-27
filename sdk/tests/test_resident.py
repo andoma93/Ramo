@@ -36,6 +36,25 @@ class GlobalCacheTests(unittest.TestCase):
         self.assertEqual(cache.stats(), dict(capacity_bytes=35, resident_bytes=32, peak_bytes=32,
                                              hits=4, misses=6, evictions=2, bypassed=0, overlap_batches=0))
 
+    def test_short_pool_remembers_reuse_after_eviction_without_claiming_false_hits(self):
+        cache = GlobalExpertCache(32, 8, 24, round_size=6)
+        self.addCleanup(cache.close)
+        memory = {}
+        for step in range(4):
+            for layer in range(3):
+                def read(fresh):
+                    for i, slot in fresh.items():
+                        memory[slot] = (layer, i)
+
+                slots = cache.resolve(layer, [0, step + 1], read)
+                self.assertEqual([memory[slots[i]] for i in [0, step + 1]], [(layer, 0), (layer, step + 1)])
+            if step == 0:
+                self.assertEqual(cache.stats()["hits"], 0)
+        stats = cache.stats()
+        self.assertGreater(stats["hits"], 0)
+        self.assertEqual(stats["hits"] + stats["misses"], 24)
+        self.assertEqual(stats["peak_bytes"], 32)
+
     def test_protect_hits_and_recycle_cold_then_least_recent_hot(self):
         cache = self.cache()
         records = cache.resolve(0, [0, 1, 2, 3], lambda slots: None)

@@ -16,12 +16,15 @@ def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_exp
 class GlobalExpertCache:
     """Assign fixed-size slots in a single pool. Only the owner changes metadata."""
 
-    def __init__(self, capacity, size, count, asynchronous=False):
+    def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0):
         self.capacity, self.size = capacity, size
         self.slots = min(capacity // size, count)
         self._free = list(reversed(range(self.slots)))
         self._reader = ThreadPoolExecutor(1, thread_name_prefix="ramo-read") if asynchronous else None
         self._cold, self._hot = OrderedDict(), OrderedDict()
+        # A scan longer than the entire pool can evict every row before
+        # its next use. Keep just the last selection per layer in that case.
+        self._previous = {} if self.slots < round_size else None
         self._hits = self._misses = self._evictions = self._bypassed = self._overlap = self._peak = 0
         self._closed = False
 
@@ -36,11 +39,14 @@ class GlobalExpertCache:
             return self._hot[key]
         slot = self._cold.pop(key, None)
         if slot is not None:
-            self._hot[key] = slot
-            if len(self._hot) > self.slots * 3 // 4:
-                old, index = self._hot.popitem(last=False)
-                self._cold[old] = index
+            self._protect(key, slot)
         return slot
+
+    def _protect(self, key, slot):
+        self._hot[key] = slot
+        if len(self._hot) > self.slots * 3 // 4:
+            old, index = self._hot.popitem(last=False)
+            self._cold[old] = index
 
     def _reserve(self, needed, pinned):
         for queue in (self._cold, self._hot):
@@ -73,6 +79,8 @@ class GlobalExpertCache:
         self._hits += len(records)
         self._misses += len(missing)
         if not missing:
+            if self._previous is not None:
+                self._previous[layer] = set(ids)
             return records
         self._reserve(len(missing), {(layer, i) for i in records})
         fresh = {i: self._free.pop() for i in missing}
@@ -89,8 +97,16 @@ class GlobalExpertCache:
         except BaseException:
             self._free.extend(fresh.values())
             raise
+        previous = self._previous.get(layer, ()) if self._previous is not None else ()
         for i, slot in fresh.items():
-            self._cold[layer, i] = records[i] = slot
+            records[i] = slot
+            if i in previous:
+                # This still counts as a miss and requires a complete read.
+                self._protect((layer, i), slot)
+            else:
+                self._cold[layer, i] = slot
+        if self._previous is not None:
+            self._previous[layer] = set(ids)
         return records
 
     def close(self):
@@ -99,3 +115,4 @@ class GlobalExpertCache:
             self._reader.shutdown(wait=True)
         self._cold.clear()
         self._hot.clear()
+        self._previous = None

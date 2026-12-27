@@ -58,6 +58,7 @@ class MLXBackend:
             resident = (len(layers) + 1) // 2 if resident_layers is None else resident_layers
             if expert_cache_mib:
                 total = sum(block.mlp.num_experts for block in layers)
+                round_size = sum(block.mlp.top_k for block in layers)
                 resident = 0
             elif not 1 <= resident <= len(layers):
                 raise ValueError("Invalid resident layer count.")
@@ -66,7 +67,7 @@ class MLXBackend:
                 args = (mlp.switch_mlp, mlp.num_experts, index, i)
                 if expert_cache_mib:
                     mlp.switch_mlp = _CachedExperts(*args, self._pool, expert_cache_mib * 1024**2,
-                                                    total, async_experts)
+                                                    total, async_experts, round_size)
                     self._pool = mlp.switch_mlp.pool
                 else:
                     mlp.switch_mlp = _MappedExperts(*args)
@@ -254,8 +255,8 @@ class _MappedExperts(_ExpertBank):
 class _ExpertPool:
     """Nine unified-memory tables shared by every compatible switch layer."""
 
-    def __init__(self, bank, capacity, count, asynchronous):
-        self.cache = GlobalExpertCache(capacity, bank.size, count, asynchronous)
+    def __init__(self, bank, capacity, count, asynchronous, round_size):
+        self.cache = GlobalExpertCache(capacity, bank.size, count, asynchronous, round_size=round_size)
         self.layout = [f[3:6] for f in bank.fields]
         self.buffers, self.tensors = [], []
         self.pending = None
@@ -285,10 +286,10 @@ class _ExpertPool:
 class _CachedExperts(_MappedExperts):
     """Route directly into the pool, without repacking already resident weights."""
 
-    def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous):
+    def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous, round_size=0):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
-        self.pool = pool or _ExpertPool(self, capacity, total, asynchronous)
+        self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size)
         if self.pool.layout != [f[3:6] for f in self.fields]:
             raise ValueError("All cached layers must use the same expert layout.")
 
