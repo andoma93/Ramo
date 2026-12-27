@@ -140,6 +140,37 @@ def measure(model, prompt, limit, timer):
                 footprint_after=end["footprint_bytes"], mlx_peak=model.peak_bytes(), **stats)
 
 
+class StreamCounters:
+    """Track first reuse of unique prefill rows before any intervening reload."""
+
+    def __init__(self):
+        self.pending = {}
+        self.prefill_rows = self.prefill_loads = self.decode_loads = 0
+        self.prefill_reused = self.prefill_preferred = 0
+
+    def __call__(self, layer, hits, missing, prefill, promote):
+        if prefill:
+            self.prefill_rows += len(hits) + len(missing)
+            self.prefill_loads += len(missing)
+            self.prefill_preferred += len(promote) if promote is not None else 0
+            self.pending[layer] = set(hits).union(missing)
+        else:
+            self.decode_loads += len(missing)
+            rows = self.pending.get(layer)
+            if rows:
+                # Count a prefill row only once. A miss means the prefill
+                # copy has already been lost, even if a later call hits.
+                rows.difference_update(missing)
+                before = len(rows)
+                rows.difference_update(hits)
+                self.prefill_reused += before - len(rows)
+
+    def stats(self, row_bytes):
+        return dict(prefill_rows=self.prefill_rows, prefill_reused=self.prefill_reused,
+                    prefill_preferred=self.prefill_preferred, prefill_loads=self.prefill_loads,
+                    decode_loads=self.decode_loads, copied_bytes=(self.prefill_loads + self.decode_loads) * row_bytes)
+
+
 def timed(original, timer):
     def wrapper(*args, **kwargs):
         start = time.monotonic_ns()
@@ -170,6 +201,10 @@ def main():
     parser.add_argument("--mapped-layers", type=int, default=0)
     parser.add_argument("--native-metal", action="store_true")
     parser.add_argument("--mixed-experts", type=Path)
+    parser.add_argument("--packed-experts", type=Path)
+    parser.add_argument("--reserve-round", action="store_true")
+    parser.add_argument("--prefill-guard", action="store_true")
+    parser.add_argument("--stream-counters", action="store_true", help="Track streamed 4-bit row reuse")
     parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
     parser.add_argument("--cpu", action="store_true", required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
@@ -191,9 +226,15 @@ def main():
         if any(config.values()):
             parser.error("Choose either fixed or adaptive Metal options.")
         config["fused"] = True
-    storage = bool(args.mapped_layers or args.native_metal or args.mixed_experts)
-    if storage and (any(config.values()) or (args.mixed_experts and (args.native_metal or args.mapped_layers))):
-        parser.error("Choose either mixed precision, mapped/native experts or a previous Metal option.")
+    lossless = bool(args.mapped_layers or args.native_metal or args.reserve_round or args.prefill_guard
+                    or args.packed_experts)
+    storage = lossless or bool(args.mixed_experts)
+    if storage and (any(config.values()) or (args.mixed_experts and lossless)):
+        parser.error("Choose mixed precision, lossless streaming or a previous Metal option.")
+    if args.stream_counters:
+        if args.mixed_experts or any(config.values()) or not kwargs.get("expert_cache_mib"):
+            parser.error("Stream counters require ordinary or lossless streamed 4-bit caching.")
+        args.decode_counters = True
     if (storage or any(config.values())) and not kwargs.get("expert_cache_mib"):
         parser.error("Decode experiments require a global cache.")
     if storage or any(config.values()):
@@ -201,6 +242,8 @@ def main():
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       TOKENIZERS_PARALLELISM="false", HF_HUB_DISABLE_TELEMETRY="1")
     from ramo._mlx import MLXBackend, _CachedExperts, _MappedExperts
+    if args.stream_counters:
+        from ramo._resident import GlobalExpertCache
     from importlib.metadata import version
     if snapshot()["pressure_level"] != 1:
         raise SystemExit("Expected normal macOS memory pressure.")
@@ -215,7 +258,9 @@ def main():
         if args.mixed_experts:
             model.mixed_decode(args.mixed_experts.resolve(strict=True))
         elif storage:
-            model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal)
+            model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal,
+                             reserve_round=args.reserve_round, prefill_guard=args.prefill_guard,
+                             packed_experts=args.packed_experts)
         elif any(adaptive.values()):
             model.adaptive_decode(**adaptive)
         elif any(config.values()):
@@ -237,7 +282,14 @@ def main():
             if snapshot()["pressure_level"] != 1:
                 raise SystemExit("Stopped under memory pressure.")
             before = decode_stats(model, True) if args.decode_counters else None
+            if args.stream_counters:
+                counters = StreamCounters()
+                GlobalExpertCache.observer = counters
             result = measure(model, inputs[index], args.tokens, timer)
+            if args.stream_counters:
+                result.update(counters.stats(model._pool.cache.size))
+                if result["prefill_loads"] + result["decode_loads"] != result["misses"] or result["bypassed"]:
+                    raise ValueError("Incomplete streamed row measurement.")
             if result["token_sha256"] != reference.setdefault(index, result["token_sha256"]):
                 raise SystemExit("Repeated prompt changed output. Discard these results.")
             row = dict(sdk=release, policy=args.policy, step=step, case=case, prompt=index,
@@ -251,10 +303,14 @@ def main():
                 row.update({name: int(value) for name, value in adaptive.items()})
                 mixed = getattr(model, "_mixed", None)
                 row.update(mapped_layers=args.mapped_layers, native=int(args.native_metal),
+                           reserve_round=int(args.reserve_round), prefill_guard=int(args.prefill_guard),
+                           packed=int(args.packed_experts is not None),
                            cold_bits=mixed.bits if mixed else 0, hot_count=mixed.hot if mixed else 0)
                 row.update({key: value - before[key] for key, value in decode_stats(model, True).items()})
             rows.append(row)
     finally:
+        if args.stream_counters:
+            GlobalExpertCache.observer = None
         model.close()
     # A stopped worker must not leave a partial schedule that looks complete.
     output = csv.DictWriter(sys.stdout, list(rows[0]), lineterminator="\n")

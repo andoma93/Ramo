@@ -76,9 +76,71 @@ class NativeMLXTests(unittest.TestCase):
                 self.assertEqual(actual.shape, (1, 1, k, 2048))
                 self.assertEqual(actual.dtype, mx.bfloat16)
                 self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
-        # Releasing the registration must release all nine buffer exports.
+        # The class cleanup closes this mapping once all nine exports are gone.
+        with self.assertRaises(BufferError):
+            self.data.close()
+
+    def packed_span(self):
+        size = sum(n for _, _, n in self.bank.spans)
+        with tempfile.TemporaryFile() as f:
+            # Use a nonzero layer offset and end the last row at EOF.
+            f.seek(16_384)
+            for expert in range(self.bank.count):
+                for data, start, n in self.bank.spans:
+                    pos = start + expert * n
+                    f.write(data[pos:pos + n])
+            f.flush()
+            packed = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.addCleanup(packed.close)
+        return packed, 16_384, size
+
+    def test_packed_rows_match_all_nine_planes_and_metal_results(self):
+        mx, np = self.mx, self.np
+        ordinary = self.module.bind(self.bank)
+        span = self.packed_span()
+        # No fallback source. Only the single packed layer is available.
+        layer = SimpleNamespace(bank=self.bank.bank, pool=self.bank.pool, count=3, packed_span=span)
+        native = self.module.bind(layer)
+        for pair in ((2, 0), (1, 2)):
+            fresh = {pair[0]: 0, pair[1]: 1}
+            ordinary.read(fresh)
+            expected = [table.copy() for table in layer.pool.buffers]
+            for table in layer.pool.buffers:
+                table.fill(0)
+            native.read(fresh)
+            for table, rows in zip(layer.pool.buffers, expected):
+                self.assertTrue(np.array_equal(table, rows))
+            mapping = np.array([[[1, 0]]], np.uint32)
+            route = mx.array([[[pair[1], pair[0]]]], mx.uint32)
+            wanted = self.reference(self.x, route)
+            actual = native.run(self.x, mapping)
+            self.assertTrue(mx.array_equal(actual.view(mx.uint16), wanted.view(mx.uint16)).item())
+        with self.assertRaises(BufferError):
+            span[0].close()
         del native
-        self.assertEqual(self.bank.pool.buffers[0].shape[0], 2)
+        span[0].close()
+
+    def test_packed_rejects_bad_offsets_strides_and_assignments(self):
+        data, start, size = self.packed_span()
+        layer = SimpleNamespace(**vars(self.bank))
+        for bad in ((data, start), (data, start, size, 1), [data, start, size],
+                    (data, -1, size), (data, 2**64, size), (data, start + 1, size),
+                    (data, start, False), (data, start, 0), (data, start, size - 1),
+                    (data, start, size + 1), (bytearray(8), 0, 1)):
+            layer.packed_span = bad
+            with self.assertRaises((ValueError, OverflowError)):
+                self.module.bind(layer)
+        layer.packed_span = data, start, size
+        native = self.module.bind(layer)
+        native.read({0: 0, 1: 1})
+        before = [t.copy() for t in layer.pool.buffers]
+        for bad in ({2: 0, 1: 0}, {2: 0, 3: 1}, {2: 0, 1: 2}):
+            with self.assertRaises(ValueError):
+                native.read(bad)
+        for a, b in zip(layer.pool.buffers, before):
+            self.assertTrue(self.np.array_equal(a, b))
+        del native
+        data.close()  # Partial registrations must have released their exports too.
 
     def test_invalid_assignments_write_nothing(self):
         native = self.module.bind(self.bank)

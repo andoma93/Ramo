@@ -122,12 +122,16 @@ class MixedBank:
 class ExpertLayout:
     """One local worker. Mapped bytes and both precisions share the caller's ceiling."""
 
-    def __init__(self, backend, *, mapped=0, native=False, mixed=None):
+    def __init__(self, backend, *, mapped=0, native=False, mixed=None, packed=None,
+                 reserve_round=False, prefill_guard=False):
         self.layers = backend.model.model.layers
         self.banks = [block.mlp.switch_mlp for block in self.layers]
         self.mapped = mapped
         self.native = native
         self.mixed = mixed
+        self.packed = packed
+        self.reserve_round = reserve_round
+        self.prefill_guard = prefill_guard
         self.direct_bytes = mapped * self.banks[0].size * 128
         self.low = self.high = None
         self.bound = []
@@ -150,6 +154,8 @@ class ExpertLayout:
             self.low = _ExpertPool(layout, low, count * self.mixed.cold, round_size=count * 8, **options)
         experts = self.mixed.hot if self.mixed else 128
         self.high = _ExpertPool(primary, full, count * experts, round_size=count * 8, **options)
+        self.high.cache.configure_streaming(count, reserve_round=self.reserve_round,
+                                            prefill_guard=self.prefill_guard)
         for i, (block, bank) in enumerate(zip(self.layers, self.banks)):
             if i < self.mapped:
                 check_pressure(snapshot()["pressure_level"])
@@ -157,6 +163,11 @@ class ExpertLayout:
             else:
                 bank.pool = self.high
                 bank.native_enabled = self.native
+                if self.packed:
+                    if self.packed.size != bank.size or bank.count != 128:
+                        raise ValueError("Packed expert and model layouts differ.")
+                    base = self.packed.offset + i * bank.count * bank.size
+                    bank.packed_span = (self.packed.data, base, bank.size)
                 bank._bind()
                 current = MixedBank(bank, self.mixed, self.low) if self.mixed else bank
             self.bound.append(current)
@@ -199,6 +210,7 @@ class ExpertLayout:
         for block, bank in zip(self.layers, self.banks):
             block.mlp.switch_mlp = bank
             bank._drop()
+            bank.packed_span = None
         for pool in (self.high, self.low):
             if pool:
                 pool.close()

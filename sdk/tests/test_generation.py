@@ -44,6 +44,8 @@ class ExperimentalWorkerTest(unittest.TestCase):
         for options, setup in ((dict(experimental_metal=True), self.model.experimental_decode),
                                (dict(adaptive_metal=True), self.model.adaptive_decode),
                                (dict(native_metal=True, mapped_layers=1), self.model.accelerate),
+                               (dict(packed_experts=__file__, reserve_round=True, prefill_guard=True),
+                                self.model.accelerate),
                                (dict(mixed_experts=__file__), self.model.mixed_decode)):
             self.backend.reset_mock(side_effect=True)
             setup.side_effect = ValueError("unavailable")
@@ -66,6 +68,28 @@ class ExperimentalWorkerTest(unittest.TestCase):
         self.model.adaptive_decode.assert_not_called()
         self.model.experimental_decode.assert_not_called()
 
+    def test_worker_accelerates_with_each_option_and_the_combined_configuration(self):
+        path = Path(__file__).resolve()
+        for extra in (dict(reserve_round=True), dict(prefill_guard=True), dict(packed_experts=path),
+                      dict(reserve_round=True, prefill_guard=True, packed_experts=path)):
+            self.backend.reset_mock()
+            together = len(extra) == 3
+            layers = 1 if together else 0
+            request = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,
+                           expert_cache_mib=356 if together else 32, **extra)
+            if together:
+                request.update(mapped_layers=1, native_metal=True)
+            if "packed_experts" in request:
+                request["packed_experts"] = str(path)
+            channel = io.BytesIO()
+            run(channel, io.BytesIO(json.dumps(request).encode() + b"\n"))
+            self.assertTrue(json.loads(channel.getvalue())["done"])
+            self.model.accelerate.assert_called_once_with(mapped_layers=layers, native=together, **extra)
+            self.model.experimental_decode.assert_not_called()
+            self.model.adaptive_decode.assert_not_called()
+            self.model.mixed_decode.assert_not_called()
+            self.model.close.assert_called_once()
+
     def test_worker_rejects_noncanonical_local_options_and_runtime_edits(self):
         start = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,
                      expert_cache_mib=512)
@@ -78,13 +102,18 @@ class ExperimentalWorkerTest(unittest.TestCase):
         for invalid in (dict(native_metal=1), dict(native_metal=False), dict(mapped_layers=0),
                         dict(mapped_layers=True), dict(mapped_layers=2), dict(mixed_experts=None),
                         dict(mixed_experts="relative.bin"), dict(mixed_experts=str(self.path)),
-                        dict(mixed_experts=__file__, native_metal=True)):
+                        dict(mixed_experts=__file__, native_metal=True),
+                        dict(reserve_round=False), dict(reserve_round=1), dict(prefill_guard=None),
+                        dict(prefill_guard=0), dict(packed_experts=None), dict(packed_experts="relative.ramopack"),
+                        dict(packed_experts=str(self.path)), dict(packed_experts=__file__, adaptive_metal=True)):
             self.assertIn("error", commands(start | invalid)[0])
         self.backend.assert_not_called()
-        for mode in (dict(mapped_layers=1), dict(native_metal=True), dict(mixed_experts=__file__)):
+        for mode in (dict(mapped_layers=1), dict(native_metal=True), dict(mixed_experts=__file__),
+                     dict(reserve_round=True), dict(prefill_guard=True), dict(packed_experts=__file__)):
             for change in (dict(op="stage"), dict(op="attach"), dict(op="remote"), dict(op="placement"),
                            dict(op="generate", mapped_layers=0), dict(op="generate", native_metal=False),
-                           dict(op="generate", mixed_experts=__file__)):
+                           dict(op="generate", mixed_experts=__file__), dict(op="generate", reserve_round=True),
+                           dict(op="generate", prefill_guard=False), dict(op="generate", packed_experts=__file__)):
                 self.backend.reset_mock()
                 payload = dict(layer=0, layers=1, mode="remote", prompt=[1], limit=2)
                 opened, denied = commands(start | mode, payload | change)

@@ -9,12 +9,13 @@ from pathlib import Path
 
 def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None,
          expert_cache_mib=0, async_experts=False, adaptive_cache=False, experimental_metal=False,
-         adaptive_metal=False, mapped_layers=0, native_metal=False, mixed_experts=None):
+         adaptive_metal=False, mapped_layers=0, native_metal=False, mixed_experts=None,
+         reserve_round=False, prefill_guard=False, packed_experts=None):
     from ramo._resident import validate_cache
     from ramo.model import _metal_options
     validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
     metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal,
-                           mapped_layers, native_metal, mixed_experts)
+                           mapped_layers, native_metal, mixed_experts, reserve_round, prefill_guard, packed_experts)
     if backend == "mlx":
         from ramo._mlx import MLXBackend
         model = MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts,
@@ -23,12 +24,15 @@ def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, thr
             try:
                 if mixed_experts is not None:
                     model.mixed_decode(Path(metal["mixed_experts"]))
-                elif native_metal or mapped_layers:
-                    model.accelerate(mapped_layers=mapped_layers, native=native_metal)
                 elif adaptive_metal:
                     model.adaptive_decode()
-                else:
+                elif experimental_metal:
                     model.experimental_decode(device=True, prefetch=True, fused=True)
+                else:
+                    options = {k: metal[k] for k in ("reserve_round", "prefill_guard") if k in metal}
+                    if "packed_experts" in metal:
+                        options["packed_experts"] = Path(metal["packed_experts"])
+                    model.accelerate(mapped_layers=mapped_layers, native=native_metal, **options)
             except BaseException:
                 model.close()
                 raise

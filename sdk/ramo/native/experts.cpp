@@ -69,6 +69,8 @@ Inputs swiglu(const Inputs& a) {
 
 class Bank {
     std::array<Row, 9> rows;
+    Bytes packed;
+    size_t packed_base = 0, stride = 0;
     Inputs weights;
     size_t count, slots;
     static constexpr int hidden = 2048;
@@ -80,26 +82,50 @@ class Bank {
     }
 
 public:
-    Bank(nb::list spans, nb::list tables, nb::list tensors, size_t experts) : count(experts) {
-        require(count > 0 && count <= 128 && spans.size() == 9 && tables.size() == 9 &&
-                tensors.size() == 9, "Invalid expert layout.");
+    Bank(nb::object source, nb::list tables, nb::list tensors, size_t experts) : count(experts) {
+        require(count > 0 && count <= 128 && tables.size() == 9 && tensors.size() == 9,
+                "Invalid expert layout.");
+        // A tuple is one contiguous packed layer. A list is the original
+        // field-major checkpoint with nine independently mapped planes.
+        const bool interleaved = PyTuple_CheckExact(source.ptr());
+        nb::list spans;
+        if (interleaved) {
+            auto span = nb::borrow<nb::tuple>(source);
+            require(span.size() == 3, "Invalid packed expert mapping.");
+            packed.bind(span[0], false);
+            packed_base = index_of(span[1]);
+            stride = index_of(span[2]);
+            require(stride && packed_base <= packed.size() &&
+                    count <= (packed.size() - packed_base) / stride,
+                    "Packed expert rows exceed the mapped weights.");
+        } else {
+            require(PyList_Check(source.ptr()), "Expected expert tensor spans.");
+            spans = nb::borrow<nb::list>(source);
+            require(spans.size() == 9, "Invalid expert layout.");
+        }
+        size_t field_offset = 0;
         weights.reserve(9);
         for (size_t j = 0; j < 9; ++j) {
             Row& row = rows[j];
-            auto span = nb::cast<nb::tuple>(spans[j]);
-            require(span.size() == 3, "Invalid expert mapping.");
-            row.file.bind(span[0], false);
             row.table.bind(tables[j], true);
-            row.offset = index_of(span[1]);
-            row.width = index_of(span[2]);
             int output = j < 6 ? inner : hidden;
             int input = j < 6 ? hidden : inner;
             int columns = input / (j % 3 ? 64 : 8);
             auto dtype = j % 3 ? mx::bfloat16 : mx::uint32;
             size_t bytes = size_t(output) * columns * (j % 3 ? 2 : 4);
-            require(row.width == bytes && row.offset <= row.file.size() &&
-                    count <= (row.file.size() - row.offset) / bytes,
-                    "Expert rows exceed the mapped weights.");
+            row.width = bytes;
+            if (interleaved) {
+                row.offset = field_offset;
+                field_offset += bytes;
+            } else {
+                auto span = nb::cast<nb::tuple>(spans[j]);
+                require(span.size() == 3, "Invalid expert mapping.");
+                row.file.bind(span[0], false);
+                row.offset = index_of(span[1]);
+                require(index_of(span[2]) == bytes && row.offset <= row.file.size() &&
+                        count <= (row.file.size() - row.offset) / bytes,
+                        "Expert rows exceed the mapped weights.");
+            }
             if (!j)
                 slots = row.table.size() / bytes;
             require(slots > 0 && slots <= 48 * 128 && row.table.size() == slots * bytes,
@@ -111,6 +137,7 @@ public:
             require(w.flags().row_contiguous && w.data<uint8_t>() == row.table.data(),
                     "MLX and the destination must share the same row storage.");
         }
+        require(field_offset == stride, "Invalid packed expert row size.");
     }
 
     void read(nb::dict fresh) const {
@@ -128,6 +155,15 @@ public:
         }
         // The asynchronous reader can overlap demand copies with hit dispatch.
         nb::gil_scoped_release release;
+        if (stride) {
+            for (size_t i = 0; i < used; ++i) {
+                auto [id, slot] = batch[i];
+                const uint8_t* expert = packed.data() + packed_base + id * stride;
+                for (const Row& row : rows)
+                    std::memcpy(row.table.data() + slot * row.width, expert + row.offset, row.width);
+            }
+            return;
+        }
         for (const Row& row : rows) {
             const uint8_t* base = row.file.data() + row.offset;
             for (size_t i = 0; i < used; ++i) {
@@ -161,11 +197,11 @@ public:
 
 NB_MODULE(_ramo_native, module) {
     static_assert(MLX_VERSION_NUMERIC == 33000);
-    module.attr("api") = 1;
+    module.attr("api") = 2;
     module.attr("source_hash") = RAMO_SOURCE_HASH;
     module.attr("mlx_version") = mx::version();
     nb::class_<Bank>(module, "Bank")
-        .def(nb::init<nb::list, nb::list, nb::list, size_t>())
+        .def(nb::init<nb::object, nb::list, nb::list, size_t>())
         .def("read", &Bank::read)
         .def("run", &Bank::run, nb::arg("x"), nb::arg("mapping").noconvert());
 }

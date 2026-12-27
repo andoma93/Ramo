@@ -19,15 +19,38 @@ enum LocalMetalDecode: String, CaseIterable {
     case mapped = "Mapped Metal"
     case native = "Native Metal"
     case mixed = "Mixed precision"
+    case streamlined = "Streamlined Metal"
 
     static let layerRange = 1...47
 
     func minimumMiB(layers: Int) -> Int {
         switch self {
-        case .mapped: return Self.layerRange.contains(layers) ? 324 * layers + 32 : Int.max
+        case .streamlined where layers == 0: return 32
+        case .mapped, .streamlined: return Self.layerRange.contains(layers) ? 324 * layers + 32 : Int.max
         case .mixed: return 324
         default: return 32
         }
+    }
+}
+
+enum LocalExpertFile: String {
+    case mixed = "ramo"
+    case packed = "ramopack"
+}
+
+struct LocalStreamlined: Equatable {
+    var reserveRound = true
+    var prefillGuard = true
+    var mappedLayers = 0
+    var nativeMetal = false
+    var packedExperts: URL?
+
+    var enabled: Bool { reserveRound || prefillGuard || packedExperts != nil }
+
+    var roundMiB: Int {
+        guard (0...47).contains(mappedLayers) else { return Int.max }
+        // Eight experts per streamed layer. One 128-expert bank occupies 324 MiB.
+        return 324 * mappedLayers + ((48 - mappedLayers) * 8 * 324 + 127) / 128
     }
 }
 
@@ -39,11 +62,12 @@ struct LocalExpertCache: Equatable {
     let decode: LocalMetalDecode
     let mappedLayers: Int?
     let mixedExperts: URL?
+    let streamlined: LocalStreamlined?
 
-    static func validSidecarPath(_ file: URL) -> Bool {
+    static func validSidecarPath(_ file: URL, kind: LocalExpertFile) -> Bool {
         file.isFileURL && file.baseURL == nil && (file.host ?? "").isEmpty &&
             file.path.hasPrefix("/") && !file.path.hasPrefix("//") && !file.path.utf8.contains(0) &&
-            file.pathExtension.lowercased() == "ramo"
+            file.pathExtension.lowercased() == kind.rawValue
     }
 
     static func budget(_ text: String) -> Int? {
@@ -53,17 +77,23 @@ struct LocalExpertCache: Equatable {
     }
 
     init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false,
-          decode: LocalMetalDecode = .standard, mappedLayers: Int? = nil, mixedExperts: URL? = nil) {
-        guard let value = Self.budget(text), value >= decode.minimumMiB(layers: mappedLayers ?? 0),
+          decode: LocalMetalDecode = .standard, mappedLayers: Int? = nil, mixedExperts: URL? = nil,
+          streamlined: LocalStreamlined? = nil) {
+        let options = decode == .streamlined ? (streamlined ?? LocalStreamlined()) : nil
+        let layers = options?.mappedLayers ?? mappedLayers ?? 0
+        guard let value = Self.budget(text), value >= decode.minimumMiB(layers: layers),
               (decode == .mapped) == (mappedLayers != nil), (decode == .mixed) == (mixedExperts != nil),
-              mixedExperts.map(Self.validSidecarPath) ?? true else { return nil }
+              (decode == .streamlined || streamlined == nil), options?.enabled != false,
+              mixedExperts.map({ Self.validSidecarPath($0, kind: .mixed) }) ?? true,
+              options?.packedExperts.map({ Self.validSidecarPath($0, kind: .packed) }) ?? true else { return nil }
         mib = value
         self.asynchronous = asynchronous
         self.adaptive = adaptive
         self.keepLoaded = keepLoaded
         self.decode = decode
-        self.mappedLayers = mappedLayers
+        self.mappedLayers = layers == 0 ? nil : layers
         self.mixedExperts = mixedExperts
+        self.streamlined = options
     }
 }
 
@@ -141,6 +171,8 @@ final class LocalModelRunner: ObservableObject {
         let mappedLayers: Int?
         let nativeMetal: Bool?
         let mixedExperts: String?
+        let reserveRound, prefillGuard: Bool?
+        let packedExperts: String?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
@@ -152,6 +184,9 @@ final class LocalModelRunner: ObservableObject {
             case mappedLayers = "mapped_layers"
             case nativeMetal = "native_metal"
             case mixedExperts = "mixed_experts"
+            case reserveRound = "reserve_round"
+            case prefillGuard = "prefill_guard"
+            case packedExperts = "packed_experts"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -172,8 +207,12 @@ final class LocalModelRunner: ObservableObject {
             self.experimentalMetal = cache?.decode == .experimental ? true : nil
             self.adaptiveMetal = cache?.decode == .adaptive ? true : nil
             self.mappedLayers = cache?.mappedLayers
-            self.nativeMetal = cache?.decode == .native ? true : nil
+            let options = cache?.streamlined
+            self.nativeMetal = cache?.decode == .native || options?.nativeMetal == true ? true : nil
             self.mixedExperts = cache?.mixedExperts?.path
+            self.reserveRound = options?.reserveRound == true ? true : nil
+            self.prefillGuard = options?.prefillGuard == true ? true : nil
+            self.packedExperts = options?.packedExperts?.path
         }
 
         var frame: Data? {
@@ -231,8 +270,8 @@ final class LocalModelRunner: ObservableObject {
         return executable
     }
 
-    static func validSidecar(_ file: URL) -> Bool {
-        guard LocalExpertCache.validSidecarPath(file) else { return false }
+    static func validSidecar(_ file: URL, kind: LocalExpertFile = .mixed) -> Bool {
+        guard LocalExpertCache.validSidecarPath(file, kind: kind) else { return false }
         // Refresh resource values in case the selected file changed before approval.
         let current = URL(fileURLWithPath: file.path, isDirectory: false)
         guard local(current, directory: false),
@@ -241,7 +280,7 @@ final class LocalModelRunner: ObservableObject {
         return true
     }
 
-    static func selectionPanel(environment: Bool, folder: Bool, sidecar: Bool = false) -> NSOpenPanel {
+    static func selectionPanel(environment: Bool, folder: Bool, sidecar: LocalExpertFile? = nil) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = folder
         panel.canChooseFiles = !folder
@@ -250,14 +289,14 @@ final class LocalModelRunner: ObservableObject {
         panel.canDownloadUbiquitousContents = false
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
-        if !folder, let type = UTType(filenameExtension: sidecar ? "ramo" : "gguf") {
+        if !folder, let type = UTType(filenameExtension: sidecar?.rawValue ?? "gguf") {
             panel.allowedContentTypes = [type]
         }
-        if sidecar {
-            panel.message = "Select a trusted local .ramo file prepared for this checkpoint."
+        if let sidecar {
+            panel.message = "Select a trusted local .\(sidecar.rawValue) file prepared for this checkpoint."
             return panel
         }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.19.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.20.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -274,6 +313,8 @@ final class LocalModelRunner: ObservableObject {
 
     private static func cacheFailure(_ mode: LocalMetalDecode) -> String {
         switch mode {
+        case .streamlined:
+            return "Streamlined Metal stopped. Check the cache budget, SDK and any selected expert file or native extension."
         case .native:
             return "Native Metal stopped. Check the offline extension build in this environment and available memory."
         case .mixed:
@@ -281,7 +322,7 @@ final class LocalModelRunner: ObservableObject {
         case .mapped:
             return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
         default:
-            return "Expert cache run failed. Check Ramo SDK 0.19.0, the streamed Qwen3 MoE model and available memory."
+            return "Expert cache run failed. Check Ramo SDK 0.20.0, the streamed Qwen3 MoE model and available memory."
         }
     }
 
@@ -295,6 +336,10 @@ final class LocalModelRunner: ObservableObject {
                cache: LocalExpertCache? = nil) {
         guard child == nil, !model.localRunActive, Self.available(model), isActive() else { return }
         clear()
+        if let file = cache?.streamlined?.packedExperts, !Self.validSidecar(file, kind: .packed) {
+            error = "Choose a readable .ramopack file stored on this Mac."
+            return
+        }
         if let file = cache?.mixedExperts, !Self.validSidecar(file) {
             error = "Choose a readable .ramo file stored on this Mac."
             return
@@ -500,6 +545,7 @@ struct LocalModelSheet: View {
     @State private var decode = LocalMetalDecode.standard
     @State private var mappedLayers = 3
     @State private var mixedExperts: URL?
+    @State private var streamlined = LocalStreamlined()
     @State private var keepLoaded = false
     @State private var selectionError: String?
 
@@ -508,7 +554,8 @@ struct LocalModelSheet: View {
         return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache,
                                 keepLoaded: keepLoaded, decode: decode,
                                 mappedLayers: decode == .mapped ? mappedLayers : nil,
-                                mixedExperts: decode == .mixed ? mixedExperts : nil)
+                                mixedExperts: decode == .mixed ? mixedExperts : nil,
+                                streamlined: decode == .streamlined ? streamlined : nil)
     }
 
     private var available: Bool {
@@ -516,7 +563,7 @@ struct LocalModelSheet: View {
     }
 
     private var canStart: Bool {
-        guard available, chooser == nil, !runner.running, prompt.utf8.count <= 32768,
+        guard available, chooser == nil, selectionError == nil, !runner.running, prompt.utf8.count <= 32768,
               !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if runner.loaded { return model.localRunActive }
         return !model.localRunActive && environment != nil && checkpoint != nil &&
@@ -622,22 +669,20 @@ struct LocalModelSheet: View {
                 asyncExperts = false
                 adaptiveCache = false
                 decode = .standard
-                mappedLayers = 3
-                mixedExperts = nil
+                resetMode()
                 keepLoaded = false
             }
         }
         .onChange(of: decode) { _, _ in
             revokeConsent()
-            mappedLayers = 3
-            mixedExperts = nil
+            resetMode()
         }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.19.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.20.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -716,6 +761,10 @@ struct LocalModelSheet: View {
             if decode != .standard {
                 Label(modeLabel, systemImage: "cpu").foregroundStyle(.secondary)
                 if decode == .mixed { mixedWarning }
+                if decode == .streamlined {
+                    Text(streamlinedSummary).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             promptEditor
             Text("Each prompt starts with a fresh context. Unload the model to change the environment or cache settings.")
@@ -726,6 +775,71 @@ struct LocalModelSheet: View {
     private var mixedWarning: some View {
         Label("Mixed precision can change the model’s answers.", systemImage: "exclamationmark.triangle")
             .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var minimumCacheMiB: Int {
+        decode.minimumMiB(layers: decode == .streamlined ? streamlined.mappedLayers : mappedLayers)
+    }
+
+    private var streamlinedSummary: String {
+        var items: [String] = []
+        if streamlined.reserveRound { items.append("Decode reserve") }
+        if streamlined.prefillGuard { items.append("Prefill guard") }
+        if streamlined.mappedLayers > 0 { items.append("\(streamlined.mappedLayers) mapped") }
+        if streamlined.nativeMetal { items.append("Native Metal") }
+        if streamlined.packedExperts != nil { items.append("Packed experts") }
+        return items.joined(separator: " · ")
+    }
+
+    private func expertFile(_ kind: LocalExpertFile) -> some View {
+        let file = kind == .mixed ? mixedExperts : streamlined.packedExperts
+        return HStack {
+            Text(verbatim: file?.lastPathComponent ?? (kind == .mixed ? "No expert file selected" : "Packed experts · Optional"))
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            Spacer()
+            Button("Choose .\(kind.rawValue)…") { choose(python: false, sidecar: kind) }
+                .accessibilityLabel(kind == .mixed ? "Choose trusted mixed precision experts" : "Choose trusted packed experts")
+            if kind == .packed, file != nil || selectionError != nil {
+                Button(file == nil ? "Skip file" : "Remove") {
+                    revokeConsent()
+                    streamlined.packedExperts = nil
+                }
+                .help("Run without the packed file. The file stays on disk.")
+                .accessibilityLabel("Remove packed experts from this run")
+            }
+        }
+    }
+
+    private var streamlinedOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 20) {
+                Toggle("Reserve one decode step", isOn: setting($streamlined.reserveRound))
+                    .help("Keep room for one decoding step when the active cache is large enough.")
+                Toggle("Protect cache during prefill", isOn: setting($streamlined.prefillGuard))
+                    .help("Reduce eviction of cached experts while processing the prompt.")
+            }
+            if streamlined.reserveRound, adaptiveCache || (LocalExpertCache.budget(cacheBudget) ?? 0) < streamlined.roundMiB {
+                Text("The reserve applies only when the active cache reaches \(streamlined.roundMiB) MiB.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            expertFile(.packed)
+            if !streamlined.enabled {
+                Text("Choose a reserve, prefill protection or a packed file to continue.")
+                    .foregroundStyle(.orange).font(.callout)
+            }
+            HStack {
+                Stepper("Mapped layers \(streamlined.mappedLayers)", value: setting($streamlined.mappedLayers),
+                        in: 0...LocalMetalDecode.layerRange.upperBound)
+                    .monospacedDigit().help("Zero disables mapping. Each mapped layer needs 324 MiB.")
+                Spacer()
+                Text("Minimum \(minimumCacheMiB) MiB").monospacedDigit().foregroundStyle(.secondary)
+            }
+            Toggle("Use Native Metal", isOn: setting($streamlined.nativeMetal))
+            if streamlined.nativeMetal {
+                Text("Build the optional Metal extension offline in the selected Python environment first.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private var decodeOptions: some View {
@@ -742,23 +856,21 @@ struct LocalModelSheet: View {
                             value: setting($mappedLayers), in: LocalMetalDecode.layerRange)
                         .monospacedDigit()
                     Spacer()
-                    Text("Minimum \(decode.minimumMiB(layers: mappedLayers)) MiB")
+                    Text("Minimum \(minimumCacheMiB) MiB")
                         .monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             if decode == .mixed {
                 mixedWarning
-                HStack {
-                    Text(verbatim: mixedExperts?.lastPathComponent ?? "No expert file selected")
-                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Choose .ramo…") { choose(python: false, sidecar: true) }
-                        .accessibilityLabel("Choose trusted mixed precision experts")
-                }
+                expertFile(.mixed)
+            } else if decode == .streamlined {
+                streamlinedOptions
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("Metal modes require Qwen3-30B-A3B 4-bit.").fontWeight(.medium)
                 switch decode {
+                case .streamlined:
+                    Text("An optional .ramopack file keeps the original precision and uses about 15.19 GiB of extra disk space. Choose a trusted file prepared for this model.")
                 case .standard:
                     Text("Choose a Metal mode to try additional optimizations on this Mac.")
                 case .experimental:
@@ -817,8 +929,8 @@ struct LocalModelSheet: View {
                     decodeOptions
                     Divider()
                     if let budget = LocalExpertCache.budget(cacheBudget) {
-                        if budget < decode.minimumMiB(layers: mappedLayers) {
-                            Text("Increase the cache to at least \(decode.minimumMiB(layers: mappedLayers)) MiB.")
+                        if budget < minimumCacheMiB {
+                            Text("Increase the cache to at least \(minimumCacheMiB) MiB.")
                                 .font(.callout).foregroundStyle(.orange)
                         } else if model.budget.availableMiB > 0 && budget + model.budget.reserveMiB >= model.budget.availableMiB {
                             Label("This cache could leave too little RAM for the model.", systemImage: "exclamationmark.triangle")
@@ -856,23 +968,25 @@ struct LocalModelSheet: View {
         }
     }
 
-    private func choose(python: Bool, sidecar: Bool = false) {
+    private func choose(python: Bool, sidecar: LocalExpertFile? = nil) {
         guard let window = NSApp.keyWindow, chooser == nil, !runner.running, !runner.loaded else { return }
-        let panel = LocalModelRunner.selectionPanel(environment: python, folder: !sidecar && (python || backend == .mlx),
+        let panel = LocalModelRunner.selectionPanel(environment: python, folder: sidecar == nil && (python || backend == .mlx),
                                                     sidecar: sidecar)
         chooser = panel
         panel.beginSheetModal(for: window) { response in
             chooser = nil
             guard response == .OK, let url = panel.url else { return }
-            if sidecar {
-                guard decode == .mixed, cacheEnabled, backend == .mlx else { return }
+            if let sidecar {
+                guard decode == (sidecar == .mixed ? .mixed : .streamlined), cacheEnabled, backend == .mlx else { return }
                 revokeConsent()
-                mixedExperts = nil
-                guard LocalModelRunner.validSidecar(url) else {
-                    selectionError = "Choose a trusted, readable .ramo file stored on this Mac."
+                if sidecar == .mixed { mixedExperts = nil }
+                else { streamlined.packedExperts = nil }
+                guard LocalModelRunner.validSidecar(url, kind: sidecar) else {
+                    selectionError = "Choose a trusted, readable .\(sidecar.rawValue) file stored on this Mac."
                     return
                 }
-                mixedExperts = url
+                if sidecar == .mixed { mixedExperts = url }
+                else { streamlined.packedExperts = url }
                 return
             }
             clearPermissions()
@@ -901,6 +1015,12 @@ struct LocalModelSheet: View {
         runner.clear()
     }
 
+    private func resetMode() {
+        mappedLayers = 3
+        mixedExperts = nil
+        streamlined = LocalStreamlined()
+    }
+
     private func clearPermissions() {
         revokeConsent()
         stream = false
@@ -909,8 +1029,7 @@ struct LocalModelSheet: View {
         asyncExperts = false
         adaptiveCache = false
         decode = .standard
-        mappedLayers = 3
-        mixedExperts = nil
+        resetMode()
         keepLoaded = false
     }
 

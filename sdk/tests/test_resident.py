@@ -353,13 +353,15 @@ class LocalCacheProtocolTests(unittest.TestCase):
             self.assertNotIn("async_experts", load)
             self.assertNotIn("experimental_metal", load)
             self.assertNotIn("adaptive_metal", load)
-            for key in ("mapped_layers", "native_metal", "mixed_experts"):
+            for key in ("mapped_layers", "native_metal", "mixed_experts", "reserve_round",
+                        "prefill_guard", "packed_experts"):
                 self.assertNotIn(key, load)
         with self.assertRaises(Unavailable):
             model.expert_cache_stats()
 
     def test_acceleration_requires_local_cached_mlx_and_valid_budget(self):
-        for mode in (dict(native_metal=True), dict(mapped_layers=1), dict(mixed_experts=__file__)):
+        for mode in (dict(native_metal=True), dict(mapped_layers=1), dict(mixed_experts=__file__),
+                     dict(reserve_round=True), dict(prefill_guard=True), dict(packed_experts=__file__)):
             for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(resident_layers=1),
                             dict(expert_cache_mib=0), dict(experimental_metal=True), dict(adaptive_metal=True)):
                 with self.subTest(mode=mode, invalid=invalid), self.assertRaises(ValueError):
@@ -369,7 +371,12 @@ class LocalCacheProtocolTests(unittest.TestCase):
                         dict(mapped_layers=1, expert_cache_mib=355), dict(mapped_layers=2, expert_cache_mib=679),
                         dict(mixed_experts=__file__, expert_cache_mib=323), dict(mixed_experts=False),
                         dict(mixed_experts=Path(__file__).parent), dict(mixed_experts=""),
-                        dict(mixed_experts=__file__, mapped_layers=1), dict(mixed_experts=__file__, native_metal=True)):
+                        dict(mixed_experts=__file__, mapped_layers=1), dict(mixed_experts=__file__, native_metal=True),
+                        dict(mixed_experts=__file__, reserve_round=True), dict(mixed_experts=__file__, prefill_guard=True),
+                        dict(mixed_experts=__file__, packed_experts=__file__),
+                        dict(reserve_round=1), dict(prefill_guard=0), dict(reserve_round="true"), dict(prefill_guard=None),
+                        dict(packed_experts=False), dict(packed_experts=""), dict(packed_experts=Path(__file__).parent),
+                        dict(packed_experts=Path(__file__) / "missing.ramopack")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.mlx(**(dict(expert_cache_mib=1024) | invalid))
         self.launch.assert_not_called()
@@ -377,13 +384,17 @@ class LocalCacheProtocolTests(unittest.TestCase):
     def test_local_acceleration_wire_omits_defaults_and_rejects_peer_attachment(self):
         path = Path(__file__).resolve()
         for options in (dict(mapped_layers=1), dict(native_metal=True),
-                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path)):
+                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path),
+                        dict(prefill_guard=True), dict(reserve_round=True), dict(packed_experts=path),
+                        dict(mapped_layers=1, native_metal=True, reserve_round=True, prefill_guard=True,
+                             packed_experts=path)):
             child = self.script()
             with self.mlx(expert_cache_mib=356, **options) as model:
                 frame = json.loads(child.stdin.getvalue())
-                keys = ("mapped_layers", "native_metal", "mixed_experts")
+                keys = ("mapped_layers", "native_metal", "mixed_experts", "reserve_round",
+                        "prefill_guard", "packed_experts")
                 self.assertEqual({k: frame[k] for k in keys if k in frame},
-                                 {k: str(v) if k == "mixed_experts" else v for k, v in options.items()})
+                                 {k: str(v) if isinstance(v, Path) else v for k, v in options.items()})
                 args = self.launch.call_args.args[0]
                 self.assertNotIn(str(path), args)
                 with self.assertRaisesRegex(RamoError, "local expert caching"), model.remote_experts(

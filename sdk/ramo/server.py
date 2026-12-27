@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .client import Client, RamoError
 from .expert_trial import _auto_options, _check_auto, _choose, _request, _terms
-from .model import LocalModel, _metal_options
+from .model import LocalModel, _METAL_FIELDS, _metal_options
 
 
 def _json(obj):
@@ -298,6 +298,12 @@ def configure_streaming(parser):
                         help="Map 1–47 local Qwen3 MoE layers, reserving 324 MiB each plus 32 MiB for streaming")
     parser.add_argument("--native-metal", action="store_true",
                         help="Enable native Metal execution locally, optionally with --mapped-layers")
+    parser.add_argument("--reserve-round", action="store_true",
+                        help="Reserve expert cache space for one decode pass")
+    parser.add_argument("--prefill-guard", action="store_true",
+                        help="Limit eviction of reusable experts during prompt processing")
+    parser.add_argument("--packed-experts", metavar="PATH",
+                        help="Use a trusted local .ramopack file for streamed experts")
     parser.add_argument("--mixed-experts", metavar="PATH",
                         help="Use a trusted local mixed-precision sidecar (changes weights, minimum cache 324 MiB)")
 
@@ -306,10 +312,7 @@ def local_cache_options(args, *, sharing):
     """Keep local streaming independent from the peer storage cache."""
     size = args.expert_cache_mib
     adaptive = getattr(args, "adaptive_cache", False)
-    experimental = getattr(args, "experimental_metal", False)
-    adaptive_metal = getattr(args, "adaptive_metal", False)
-    modes = _metal_options(size, experimental, adaptive_metal, getattr(args, "mapped_layers", 0),
-                           getattr(args, "native_metal", False), getattr(args, "mixed_experts", None))
+    modes = _metal_options(size, **{k: getattr(args, k) for k in _METAL_FIELDS if hasattr(args, k)})
     if size == 0:
         if adaptive:
             raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")

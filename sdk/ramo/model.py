@@ -19,20 +19,35 @@ from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
 _METAL_FIELDS = frozenset({"experimental_metal", "adaptive_metal", "mapped_layers",
-                           "native_metal", "mixed_experts"})
+                           "native_metal", "mixed_experts", "reserve_round", "prefill_guard",
+                           "packed_experts"})
+
+
+def _expert_file(value, kind):
+    if not isinstance(value, (str, Path)) or not value or str(value).startswith(("//", "\\\\")):
+        raise ValueError(f"Select a trusted local {kind} expert file.")
+    try:
+        path = Path(value).expanduser().resolve(strict=True)
+        if not path.is_file():
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError(f"Select an existing local {kind} expert file.") from None
+    return str(path)
 
 
 def _metal_options(expert_cache_mib, experimental_metal=False, adaptive_metal=False,
-                   mapped_layers=0, native_metal=False, mixed_experts=None):
+                   mapped_layers=0, native_metal=False, mixed_experts=None,
+                   reserve_round=False, prefill_guard=False, packed_experts=None):
     """Only explicit opt-ins belong in a model worker's startup frame."""
-    if any(type(flag) is not bool for flag in (experimental_metal, adaptive_metal, native_metal)):
+    flags = (experimental_metal, adaptive_metal, native_metal, reserve_round, prefill_guard)
+    if any(type(flag) is not bool for flag in flags):
         raise ValueError("Metal decode options must be booleans.")
     if type(mapped_layers) is not int or not 0 <= mapped_layers <= 47:
         raise ValueError("Choose 1–47 mapped layers or zero to disable mapping.")
-    modes = sum((experimental_metal, adaptive_metal, bool(mapped_layers or native_metal),
-                 mixed_experts is not None))
+    accelerate = bool(mapped_layers or native_metal or reserve_round or prefill_guard or packed_experts is not None)
+    modes = sum((experimental_metal, adaptive_metal, accelerate, mixed_experts is not None))
     if modes > 1:
-        raise ValueError("Only mapped layers and native Metal can be combined.")
+        raise ValueError("Adaptive Metal, experimental Metal and mixed experts each require a separate mode.")
     if not modes:
         return {}
     if not expert_cache_mib:
@@ -40,20 +55,14 @@ def _metal_options(expert_cache_mib, experimental_metal=False, adaptive_metal=Fa
     if mixed_experts is not None:
         if expert_cache_mib < 324:
             raise ValueError("Mixed experts require at least 324 MiB of local cache.")
-        if (not isinstance(mixed_experts, (str, Path)) or not mixed_experts
-                or str(mixed_experts).startswith(("//", "\\\\"))):
-            raise ValueError("Select a trusted local mixed expert file.")
-        try:
-            path = Path(mixed_experts).expanduser().resolve(strict=True)
-            if not path.is_file():
-                raise ValueError("Expected a regular mixed expert file.")
-        except (OSError, RuntimeError, ValueError):
-            raise ValueError("Select an existing local mixed expert file.") from None
-        return dict(mixed_experts=str(path))
+        return dict(mixed_experts=_expert_file(mixed_experts, "mixed"))
     if mapped_layers and expert_cache_mib < 324 * mapped_layers + 32:
         raise ValueError("Reserve 324 MiB per mapped layer plus 32 MiB for streamed experts.")
     options = dict(experimental_metal=experimental_metal, adaptive_metal=adaptive_metal,
-                   mapped_layers=mapped_layers, native_metal=native_metal)
+                   mapped_layers=mapped_layers, native_metal=native_metal,
+                   reserve_round=reserve_round, prefill_guard=prefill_guard)
+    if packed_experts is not None:
+        options["packed_experts"] = _expert_file(packed_experts, "packed")
     return {key: value for key, value in options.items() if value}
 
 
@@ -61,9 +70,9 @@ def _wire_metal_options(request):
     """The local wire format omits disabled keys and never resolves relative input."""
     options = {k: request[k] for k in _METAL_FIELDS.intersection(request)}
     for key, value in options.items():
-        if key == "mixed_experts":
+        if key in ("mixed_experts", "packed_experts"):
             if type(value) is not str or not Path(value).is_absolute():
-                raise ValueError("Expected an absolute local mixed expert path.")
+                raise ValueError("Expected an absolute local expert file path.")
         elif key == "mapped_layers":
             if type(value) is not int or not 1 <= value <= 47:
                 raise ValueError("Omit mapped_layers or use an integer from 1 to 47.")
@@ -172,7 +181,8 @@ class LocalModel:
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
                  resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False,
                  adaptive_cache=False, experimental_metal: bool = False, adaptive_metal: bool = False,
-                 mapped_layers: int = 0, native_metal: bool = False, mixed_experts: Path | str | None = None):
+                 mapped_layers: int = 0, native_metal: bool = False, mixed_experts: Path | str | None = None,
+                 reserve_round: bool = False, prefill_guard: bool = False, packed_experts: Path | str | None = None):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -193,7 +203,8 @@ class LocalModel:
         self._resident = resident_layers
         validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
         self._metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal,
-                                     mapped_layers, native_metal, mixed_experts)
+                                     mapped_layers, native_metal, mixed_experts,
+                                     reserve_round, prefill_guard, packed_experts)
         self._adaptive_cache = adaptive_cache
         self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream

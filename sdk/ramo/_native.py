@@ -71,7 +71,7 @@ def _load():
     import mlx.core as mx
     from . import _ramo_native as native
 
-    if (Path(native.__file__).resolve() != target or native.api != 1
+    if (Path(native.__file__).resolve() != target or native.api != 2
             or native.mlx_version != _MLX or native.source_hash != _digest()):
         raise RuntimeError("Rebuild the native expert extension for this SDK and MLX version.")
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
@@ -85,7 +85,11 @@ def bind(bank):
 
     if not _compatible(bank.bank):
         raise ValueError("Expected a Qwen3 4-bit group-64 expert pool.")
-    return _load().Bank(bank.spans, bank.pool.buffers, bank.pool.tensors, bank.count)
+    span = getattr(bank, "packed_span", None)
+    if span is not None and type(span) is not tuple:
+        raise ValueError("Expected one packed layer span.")
+    source = bank.spans if span is None else span
+    return _load().Bank(source, bank.pool.buffers, bank.pool.tensors, bank.count)
 
 
 if __name__ == "__main__":

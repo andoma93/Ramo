@@ -8,6 +8,17 @@ from expert_stability import CHANGES, HELD_OUT, decode_stats, measure, options, 
 
 
 class StabilityTests(unittest.TestCase):
+    def test_prefill_first_reuse_excludes_reloads_and_duplicate_hits(self):
+        from expert_stability import StreamCounters
+        counts = StreamCounters()
+        counts(2, {3: 0}, [4, 5], True, {4})
+        counts(3, {}, [5], True, None)
+        counts(2, {3: 0}, [4], False, None)
+        counts(2, {3: 0, 4: 2, 5: 1}, [], False, None)
+        counts(3, {5: 1}, [], False, None)
+        self.assertEqual(counts.stats(10), dict(prefill_rows=4, prefill_reused=3, prefill_preferred=1,
+                                                prefill_loads=3, decode_loads=1, copied_bytes=40))
+
     def test_distinct_prompt_workload_and_policy(self):
         self.assertEqual(len(CHANGES), 12)
         self.assertEqual(len(set(CHANGES)), len(CHANGES))

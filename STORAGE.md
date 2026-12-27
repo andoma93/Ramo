@@ -1,5 +1,7 @@
 # Local expert storage and execution
 
+This page records the 0.19.0 experiments. For 0.20.0, see [streaming policy and contiguous experts](STREAMING.md).
+
 These experiments use the full [4-bit Qwen3-30B-A3B checkpoint](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit/tree/d388dead1515f5e085ef7a0431dd8fadf0886c57) on one Apple silicon Mac. The target is **at least 35 decode tokens/s for every new prompt** with the same greedy tokens as Standard MLX. That gives each response a mean inter-token budget of 28.57 ms. A warm repeat or an aggregate above 35 would be insufficient.
 
 ## M5 measurements

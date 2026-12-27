@@ -221,7 +221,8 @@ class ServerCacheOptions(unittest.TestCase):
 
     def test_http_cannot_enable_or_disable_metal_modes(self):
         for chat, data in ((False, dict(prompt="test")), (True, dict(messages=[dict(role="user", content="test")]))):
-            for key in ("experimental_metal", "adaptive_metal", "native_metal", "mapped_layers", "mixed_experts"):
+            for key in ("experimental_metal", "adaptive_metal", "native_metal", "mapped_layers", "mixed_experts",
+                        "reserve_round", "prefill_guard", "packed_experts"):
                 for value in (True, False):
                     with self.assertRaises(ValueError):
                         _input(data | {key: value}, chat, True)
@@ -239,6 +240,10 @@ class ServerCacheOptions(unittest.TestCase):
             stream + ["--experimental-metal"],
             stream + ["--adaptive-metal"],
             stream + ["--native-metal"], cache + ["--mapped-layers", "1"],
+            stream + ["--reserve-round"], stream + ["--prefill-guard"], stream + ["--packed-experts", __file__],
+            cache + ["--reserve-round", "--adaptive-metal"], cache + ["--prefill-guard", "--experimental-metal"],
+            cache + ["--packed-experts", __file__, "--auto-stage", "1", "--link", "test",
+                     "--share-weights", "--share-activations"],
             cache + ["--mixed-experts", __file__],
             cache + ["--native-metal", "--auto-stage", "1", "--link", "test",
                      "--share-weights", "--share-activations"],
@@ -284,6 +289,12 @@ class ServerCacheOptions(unittest.TestCase):
         self.assertEqual(model.call_args.kwargs["mapped_layers"], 1)
         self.run_cli(cache + ["--mixed-experts", __file__], 0)
         self.assertEqual(model.call_args.kwargs["mixed_experts"], str(Path(__file__).resolve()))
+        self.run_cli(cache + ["--mapped-layers", "1", "--native-metal", "--prefill-guard",
+                              "--reserve-round", "--packed-experts", __file__], 0)
+        for key in ("native_metal", "reserve_round", "prefill_guard"):
+            self.assertIs(model.call_args.kwargs[key], True)
+        self.assertEqual(model.call_args.kwargs["mapped_layers"], 1)
+        self.assertEqual(model.call_args.kwargs["packed_experts"], str(Path(__file__).resolve()))
         self.run_cli([], 0, model_type="qwen3")
         self.assertNotIn("expert_cache_mib", model.call_args.kwargs)
         self.assertNotIn("async_experts", model.call_args.kwargs)

@@ -22,15 +22,18 @@ For streamed Qwen3 MoE on this Mac, replace `--resident-layers 10` with `--exper
 
 With a positive local expert cache, the operator can also set `--adaptive-cache`. The worker applies its [memory policy](../MODELS.md#adapt-the-cache-to-available-memory) between requests. The configured ceiling remains unchanged. Read `active_bytes` and `resizes` inside `expert_cache` to track the active allocation. The API client cannot change these settings.
 
-For cached local 4-bit Qwen3-30B-A3B on Apple silicon, choose the execution mode when starting the server. Only mapped layers and native Metal can be combined. Omit all five flags for standard MLX decoding. HTTP clients cannot change modes or supply weight files.
+For cached local 4-bit Qwen3-30B-A3B on Apple silicon, choose the execution mode when starting the server. You can combine mapped layers, native Metal, the two retention options and packed experts. Adaptive Metal, experimental Metal and mixed precision each run separately. Omit the following flags for standard cached MLX decoding. HTTP clients cannot change modes or supply weight files.
 
 - `--adaptive-metal` automatically selects Metal optimizations and adjusts expert retention as the topic changes. The loaded checkpoint verifies bounded speculative continuations from token sequences in the current request. No additional model is downloaded. Speculative token history is discarded between requests.
 - `--experimental-metal` enables the [device router, predictive reads and fused kernel](../METAL.md) together.
 - `--mapped-layers N` maps 1–47 layers. The minimum budget is 324 MiB per mapped layer plus 32 MiB for the shared pool.
 - `--native-metal` enables native Metal execution and can run with mapped layers.
+- `--reserve-round` leaves room for one decode pass of new experts when the cache is large enough.
+- `--prefill-guard` uses frequency and recency to limit how many experts gain protected status as each layer processes the prompt.
+- `--packed-experts PATH` opens a [trusted local `.ramopack` file](README.md) prepared from the original 4-bit checkpoint. Keep the checkpoint available too.
 - `--mixed-experts PATH` opens a [local sidecar](README.md) with lower-precision cold experts. The original model remains required. Allow at least 324 MiB of cache. The reduced precision can change responses.
 
-All five options require `--backend mlx --cpu --gpu --stream-experts` and a positive `--expert-cache-mib` budget. All exclude peer delegation. Check available memory before loading the model.
+All these options require `--backend mlx --cpu --gpu --stream-experts` and a positive `--expert-cache-mib` budget. All exclude peer delegation. Check available memory before loading the model.
 
 | Client setting | Value |
 | --- | --- |

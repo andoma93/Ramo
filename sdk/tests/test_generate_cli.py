@@ -149,11 +149,25 @@ class GenerateCLI(unittest.TestCase):
         report, = self.run_cli(cache + ["--mixed-experts", path], "prompt")
         self.assertEqual(self.LocalModel.call_args.kwargs["mixed_experts"], path)
         self.assertNotIn(path, str(report))
+        flags = ["--mapped-layers", "1", "--native-metal", "--reserve-round", "--prefill-guard",
+                 "--packed-experts", path]
+        report, = self.run_cli(cache + flags, "prompt")
+        options = self.LocalModel.call_args.kwargs
+        self.assertEqual(options["mapped_layers"], 1)
+        for key in ("native_metal", "reserve_round", "prefill_guard"):
+            self.assertIs(options[key], True)
+        self.assertEqual(options["packed_experts"], path)
+        self.assertNotIn(path, str(report))
         self.LocalModel.reset_mock()
         for invalid in (["--native-metal"], cache + ["--mapped-layers", "2"],
                         cache + ["--mixed-experts", path, "--mapped-layers", "1"],
                         cache + ["--native-metal", "--experimental-metal"],
                         cache + ["--adaptive-metal", "--mixed-experts", path],
+                        ["--reserve-round"], ["--packed-experts", path], ["--prefill-guard"],
+                        cache + ["--reserve-round", "--adaptive-metal"],
+                        cache + ["--prefill-guard", "--experimental-metal"],
+                        cache + ["--packed-experts", path, "--mixed-experts", path],
+                        cache + ["--packed-experts", path] + REMOTE,
                         cache + ["--native-metal"] + REMOTE):
             self.run_cli(invalid, status=1)
         self.LocalModel.assert_not_called()

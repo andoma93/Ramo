@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.19.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.20.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -42,7 +42,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.19.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.19.0/Ramo-0.19.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.20.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.20.0/Ramo-0.20.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -580,11 +580,12 @@ On one 24 GiB M5, combining three mapped layers and native execution raised deco
 
 ### Step 35.5 — Reduce stalls when topics change
 
-The [cache experiment](STORAGE.md#follow-up-cache-experiment) improved the slowest reply in a small run but left aggregate throughput unchanged. Test these ideas independently before changing the default.
+Choose **Streamlined Metal** in the local Mac model window to try these options. The [streaming guide](STREAMING.md) explains the cache limits, disk requirements and how to reproduce the measurements. The original 4-bit checkpoint is required. Standard MLX remains the default.
 
-- [ ] Keep space for one round of new selections when a layer repeatedly evicts its own recent rows. Test multiple active budgets and both topic sets.
-- [ ] Reduce contention between prefill and decode. Compare per-layer admission against the global split, counting useful reuse, copies and process reads.
-- [ ] Benchmark a local layout that stores one expert's nine fields together. Include conversion cost, loading time and worst-case latency. Require matching token digests and report the fraction of changed prompts reaching 35 tokens/s.
+- [x] Keep space for a round of new selections when the cache is large enough. Compare two budgets and topic sets.
+- [x] Limit promotion during prompt processing separately for each streamed layer. Count first reuse, copies and process reads.
+- [x] Pack each expert's nine fields together without requantization. Check the source, layout and payload, and measure conversion, startup and request latency separately.
+- [ ] Reach at least 35 decode tokens/s on **every** changed prompt with identical token IDs.
 
 ### Step 36 — Evaluate placement on physical computers
 

@@ -106,7 +106,10 @@ class DesktopSessionTests(unittest.TestCase):
         base = dict(REQUEST, expert_cache_mib=512)
         path = str(Path(__file__).resolve())
         for options in (dict(native_metal=True), dict(mapped_layers=1),
-                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path)):
+                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path),
+                        dict(reserve_round=True), dict(prefill_guard=True), dict(packed_experts=path),
+                        dict(mapped_layers=1, native_metal=True, reserve_round=True, prefill_guard=True,
+                             packed_experts=path)):
             self.load.reset_mock()
             self.channel = Output()
             session = frame(base | options) * 2 + frame(base)
@@ -120,7 +123,10 @@ class DesktopSessionTests(unittest.TestCase):
         for bad in (dict(native_metal=False), dict(native_metal=1), dict(mapped_layers=0),
                     dict(mapped_layers=2), dict(mapped_layers=True), dict(mixed_experts=None),
                     dict(mixed_experts="sidecar"), dict(mixed_experts=path, native_metal=True),
-                    dict(native_metal=True, adaptive_metal=True), dict(mapped_layers=1, experimental_metal=True)):
+                    dict(native_metal=True, adaptive_metal=True), dict(mapped_layers=1, experimental_metal=True),
+                    dict(reserve_round=False), dict(prefill_guard=1), dict(packed_experts=None),
+                    dict(packed_experts="relative.ramopack"), dict(packed_experts=path, mixed_experts=path),
+                    dict(reserve_round=True, adaptive_metal=True), dict(prefill_guard=True, experimental_metal=True)):
             self.assertEqual(self.run_main(frame(base | bad), "--session"), 1)
         self.load.assert_not_called()
 

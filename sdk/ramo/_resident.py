@@ -1,6 +1,6 @@
 """Per-model segmented LRU for read-only local experts across decoder layers."""
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -15,8 +15,16 @@ def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_exp
         raise ValueError("Expert caching requires streamed MLX with no fixed resident layers.")
 
 
+def prefill_priority(route, limit):
+    """Choose repeated rows first. Counter retains first-seen order on ties."""
+    return {i for i, _ in Counter(reversed(route)).most_common(limit)}
+
+
 class GlobalExpertCache:
     """Assign fixed-size slots in a single pool. Only the owner changes metadata."""
+
+    # Optional benchmark observer. Production workers retain no extra routes.
+    observer = None
 
     def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0, adaptive=False):
         self.capacity, self.size = capacity, size
@@ -40,6 +48,21 @@ class GlobalExpertCache:
         self._admission_age = self.slots // 4 if 0 < 4 * round_size <= self.slots else 0
         self._loaded_at = None
         self._topic_requests = self._topic_demotions = self._topic_promotions = 0
+        self.prefill_limit = 0
+
+    def configure_streaming(self, layers, *, reserve_round=False, prefill_guard=False):
+        """Set the partition before the first load, including after an adaptive resize."""
+        if (self._closed or self._hot or self._cold or type(layers) is not int or layers < 1
+                or type(reserve_round) is not bool or type(prefill_guard) is not bool):
+            raise ValueError("Configure a fresh cache with a positive streamed layer count.")
+        routes = layers * 8
+        if reserve_round and self.slots >= routes:
+            self._protected = min(self._protected, self.slots - routes)
+            self._default_protected = self._protected
+        if prefill_guard:
+            # At most half a fair layer share gets first-pass protection.
+            # The other half stays available to earlier and later decode rows.
+            self.prefill_limit = max(1, self.slots // (2 * layers))
 
     def begin_topic(self):
         """Start a new request without moving weights or reserving slots."""
@@ -159,7 +182,7 @@ class GlobalExpertCache:
                 self._evictions += 1
         self._peak = max(self._peak, (self.slots - len(self._free) + needed) * self.size)
 
-    def resolve(self, layer, ids, read, on_hits=None):
+    def resolve(self, layer, ids, read, on_hits=None, *, promote=None):
         """Map unique routed IDs to slots or bypass an oversized batch.
 
         Reserve space before dispatch. Only the reader writes the reserved
@@ -172,13 +195,22 @@ class GlobalExpertCache:
             return None
         records, missing = {}, []
         for i in ids:
-            slot = self._touch((layer, i))
+            key = layer, i
+            if promote is not None and i not in promote:
+                # One wide prompt must not promote every scanned row.
+                slot = self._hot.get(key)
+                if slot is None:
+                    slot = self._cold.get(key)
+            else:
+                slot = self._touch(key)
             if slot is None:
                 missing.append(i)
             else:
                 records[i] = slot
         self._hits += len(records)
         self._misses += len(missing)
+        if self.observer is not None:
+            self.observer(layer, records, missing, on_hits is None, promote)
         if not missing:
             if self._topic is not None and layer not in self._topic:
                 self._topic_route(layer, ids)
@@ -210,7 +242,14 @@ class GlobalExpertCache:
                 self._loaded_at[slot] = self._misses
             if self.slot_map is not None:
                 self.slot_map[layer][i] = slot
-            if i in previous:
+            if promote is not None:
+                if i in promote:
+                    self._protect((layer, i), slot)
+                else:
+                    # The next layer may reclaim these after its usual drain.
+                    self._cold[layer, i] = slot
+                    self._cold.move_to_end((layer, i), last=False)
+            elif i in previous:
                 # This still counts as a miss and requires a complete read.
                 self._protect((layer, i), slot)
             elif topic and i in topic:

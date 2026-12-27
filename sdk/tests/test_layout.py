@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,7 +30,8 @@ class LayoutTests(unittest.TestCase):
         try:
             import mlx.core as mx
             import numpy as np
-            from ramo import _layout, _mlx
+            with mx.stream(mx.cpu):
+                from ramo import _layout, _mlx
         except ImportError as exc:
             raise unittest.SkipTest("Optional MLX dependencies unavailable.") from exc
         cls.mx, cls.np, cls.layout, cls.mlx = mx, np, _layout, _mlx
@@ -40,6 +41,9 @@ class LayoutTests(unittest.TestCase):
         stream = self.mx.stream(self.mx.cpu)
         stream.__enter__()
         self.addCleanup(stream.__exit__, None, None, None)
+        generation = patch.object(self.mlx, "generation_stream", self.mx.default_stream(self.mx.cpu))
+        generation.start()
+        self.addCleanup(generation.stop)
 
     def bank(self, layer=0, bits=4, ids=range(128)):
         """Only one 64-column row per projection. Each plane has a byte prefix."""
@@ -49,7 +53,7 @@ class LayoutTests(unittest.TestCase):
         bank.layer, bank.count, bank.size = layer, len(ids), 0
         bank.fields, bank.spans = [], []
         bank.fused = bank.native_enabled = False
-        bank.advice = bank.kernel = bank.native = bank.observe = bank.predictor = None
+        bank.advice = bank.kernel = bank.native = bank.observe = bank.predictor = bank.packed_span = None
         for name in ("gate_proj", "up_proj", "down_proj"):
             proj = Projection()
             proj.bits = bits
@@ -68,6 +72,21 @@ class LayoutTests(unittest.TestCase):
         layers = [SimpleNamespace(mlp=SimpleNamespace(switch_mlp=bank)) for bank in banks]
         return SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
                                _asynchronous=False, _budget=None)
+
+    def packed(self, *banks):
+        # Every field gets a different marker, including successive layers.
+        blob = bytearray(b"synthetic header")
+        offset = len(blob)
+        for layer, bank in enumerate(banks):
+            for expert in range(bank.count):
+                for plane, field in enumerate(bank.fields):
+                    tag = (layer * 71 + expert + plane * 13) % 256
+                    if plane == 0:
+                        blob.extend(expert.to_bytes(4, "little"))
+                        blob.extend(bytes([tag]) * (field[3] - 4))
+                    else:
+                        blob.extend(bytes([tag]) * field[3])
+        return SimpleNamespace(data=bytes(blob), offset=offset, size=banks[0].size)
 
     def mixed(self, bits):
         # Full IDs are odd, packed cold IDs are even and noncontiguous.
@@ -97,6 +116,94 @@ class LayoutTests(unittest.TestCase):
                 self.assertGreaterEqual(low, low_min)
                 self.assertGreaterEqual(full, full_min)
                 self.assertLessEqual(full, 48 * full_min)
+
+    def test_prefill_guard_is_layer_specific_and_keeps_decode_order(self):
+        first, second = self.bank(), self.bank(layer=1)
+        backend = self.backend(first, second)
+        layout = self.layout.ExpertLayout(backend, prefill_guard=True)
+        # Scale the budget unit so two tiny banks share only 16 slots.
+        with patch.object(self.layout, "MIB", first.size // 2):
+            cache = layout.allocate(backend, 32).cache
+        try:
+            self.assertEqual((cache.slots, cache.prefill_limit), (16, 4))
+            seen = []
+            cache.observer = lambda layer, hits, misses, prefill, keep: seen.append((layer, prefill, keep))
+            self.check_route(first, [[1, 5, 4, 0], [1, 8, 7, 9], [3, 4, 2, 1]])
+            self.check_route(second, [[4, 1, 7], [9, 9, 6], [1, 6, 9]])
+            self.assertEqual(seen, [(0, True, {1, 4, 2, 3}), (1, True, {9, 1, 6, 7})])
+            self.assertEqual(set(cache._hot), {(layer, i) for layer, _, keep in seen for i in keep})
+            self.assertEqual(cache.stats()["misses"], 14)
+            self.check_route(first, [[5, 1, 5]])
+            self.assertEqual(seen[-1], (0, False, None))
+            self.assertIn((0, 5), cache._hot)
+            self.assertEqual(cache.stats()["hits"], 2)
+        finally:
+            layout.release()
+
+    def test_python_packed_reads_one_expert_span_and_charges_the_streamed_layers_only(self):
+        first, second = self.bank(), self.bank(layer=1)
+        backend = self.backend(first, second)
+        backend._budget = True
+        packed = self.packed(first, second)
+        layout = self.layout.ExpertLayout(backend, mapped=1, packed=packed,
+                                          reserve_round=True, prefill_guard=True)
+        base = packed.offset + 128 * second.size
+        expected_span = (packed.data, base, second.size)
+        # The first allocation has 16 streamed slots, the second has 32.
+        # Both also account for the 128 directly mapped rows.
+        for attempt, (target, slots, protected) in enumerate(((288, 16, 8), (320, 32, 24))):
+            second.advice = Mock() if not attempt else None
+            with (patch.object(self.layout, "MIB", second.size // 2),
+                  patch.object(self.layout, "snapshot", return_value={"pressure_level": 1})):
+                high = layout.allocate(backend, target)
+            try:
+                cache = high.cache
+                self.assertEqual((cache.slots, cache._protected), (slots, protected))
+                self.assertEqual(cache.prefill_limit, slots // 2)
+                self.assertIsNone(first.packed_span)
+                self.assertEqual(second.packed_span, expected_span)
+                self.assertIsNone(second.native)
+                # The records must come from the pack, never the source planes.
+                second.spans = []
+                self.check_route(second, [[127, 3, 127, 0]])
+                locations = {i: cache._cold[1, i] for i in (127, 3, 0)}
+                for i, slot in locations.items():
+                    for table, field in zip(high.buffers, second.fields):
+                        start = base + i * packed.size + field[2]
+                        self.assertEqual(table[slot].tobytes(), packed.data[start:start + field[3]])
+                self.check_route(second, [[3, 0]])
+                if second.advice:
+                    second.advice.submit.assert_called_once_with([expected_span], locations)
+                self.assertEqual(layout.stats()["misses"], 3 * (attempt + 1))
+                self.assertEqual(layout.stats()["hits"], 2 * (attempt + 1))
+                self.assertEqual(layout.stats()["resident_bytes"], 131 * second.size)
+            finally:
+                layout.release()
+            self.assertIsNone(second.packed_span)
+            self.assertEqual(high.buffers, [])
+            self.assertEqual(layout.stats()["evictions"], 3 * (attempt + 1))
+
+    def test_python_packed_partial_read_and_bad_geometry_are_rejected(self):
+        bank = self.bank()
+        backend, packed = self.backend(bank), self.packed(bank)
+        layout = self.layout.ExpertLayout(backend, packed=packed)
+        packed.size += 4
+        try:
+            with self.assertRaises(ValueError):
+                layout.allocate(backend, 32)
+        finally:
+            layout.release()
+        self.assertIsNone(bank.packed_span)
+        packed.size -= 4
+        packed.data = packed.data[:-1]
+        high = layout.allocate(backend, 32)
+        try:
+            with self.assertRaises(ValueError):
+                self.check_route(bank, [[0, 127]])
+            self.assertEqual(high.cache.stats()["resident_bytes"], 0)
+            self.assertEqual(len(high.cache._free), high.cache.slots)
+        finally:
+            layout.release()
 
     def test_direct_shares_all_read_only_source_planes_including_offsets(self):
         bank = self.bank()

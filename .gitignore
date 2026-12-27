@@ -38,6 +38,7 @@ captures/
 diagnostics/
 *.safetensors
 *.ramo
+*.ramopack
 *.ref
 *.so
 *.gguf

@@ -18,7 +18,7 @@ from ._adaptive import AdaptiveBudget, MIB, check_pressure
 from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
 from ._macos_io import snapshot
 from ._read_ahead import ReadAhead, map_weights
-from ._resident import GlobalExpertCache, validate_cache
+from ._resident import GlobalExpertCache, prefill_priority, validate_cache
 
 
 class MLXBackend:
@@ -48,7 +48,7 @@ class MLXBackend:
         self._pool = None
         self._router = self._predictor = None
         self._decode_policy = None
-        self._layout = self._mixed = None
+        self._layout = self._mixed = self._packed = None
         self._path = path
         self._advice = ReadAhead() if expert_cache_mib else None
         self._control = None
@@ -131,14 +131,20 @@ class MLXBackend:
                 if bank.kernel is None:
                     raise ValueError("Unsupported Metal expert layout.")
 
-    def accelerate(self, *, mapped_layers=0, native=False):
-        """Use file views on the first layers and optionally native streamed experts."""
+    def accelerate(self, *, mapped_layers=0, native=False, reserve_round=False, prefill_guard=False,
+                   packed_experts=None):
+        """Configure a lossless combination of local expert storage and admission options."""
         self.experimental_decode()
         if (type(mapped_layers) is not int or not 0 <= mapped_layers <= 47
-                or type(native) is not bool or not (mapped_layers or native)
+                or any(type(v) is not bool for v in (native, reserve_round, prefill_guard))
+                or not (mapped_layers or native or reserve_round or prefill_guard or packed_experts is not None)
                 or self.active_cache_mib < 324 * mapped_layers + 32):
-            raise ValueError("Invalid mapped or native expert configuration.")
-        self._install_layout(mapped=mapped_layers, native=native)
+            raise ValueError("Invalid expert storage or cache configuration.")
+        if packed_experts is not None:
+            from ._packed import Packed
+            self._packed = Packed(packed_experts, self._path, self._advice)
+        self._install_layout(mapped=mapped_layers, native=native, packed=self._packed,
+                             reserve_round=reserve_round, prefill_guard=prefill_guard)
 
     def mixed_decode(self, path):
         """Use the original hot experts and a local validated lower-bit sidecar."""
@@ -353,6 +359,9 @@ class MLXBackend:
         if getattr(self, "_mixed", None):
             self._mixed.close()
             self._mixed = None
+        if getattr(self, "_packed", None):
+            self._packed.close()
+            self._packed = None
         for data in self.files:
             data.close()
 
@@ -596,7 +605,7 @@ class _CachedExperts(_MappedExperts):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
         self.fused = False
-        self.native = self.observe = None
+        self.native = self.observe = self.packed_span = None
         self.native_enabled = False
         self.kernel = self.predictor = None
         self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size, adaptive)
@@ -625,10 +634,19 @@ class _CachedExperts(_MappedExperts):
 
     def _read(self, fresh):
         # No MLX calls on the reader. These slots are disjoint from all hits.
+        packed = self.packed_span
         if self.advice:
-            self.advice.submit(self.spans, fresh)
+            self.advice.submit([packed] if packed else self.spans, fresh)
         if self.native is not None:
             self.native.read(fresh)
+            return
+        if packed:
+            data, base, size = packed
+            for i, slot in fresh.items():
+                row = np.frombuffer(data, np.uint8, size, base + i * size)
+                for table, field in zip(self.pool.buffers, self.fields):
+                    start, width = field[2:4]
+                    table[slot] = row[start:start + width]
             return
         for table, (data, offset, n) in zip(self.pool.buffers, self.spans):
             for i, slot in fresh.items():
@@ -653,6 +671,7 @@ class _CachedExperts(_MappedExperts):
 
     def __call__(self, x, indices):
         single = indices.size == indices.shape[-1]
+        promote = None
         if single:
             route = indices.reshape(-1).tolist()
             if self.observe:
@@ -664,6 +683,9 @@ class _CachedExperts(_MappedExperts):
             slots = np.asarray(indices)
             active, positions = np.unique(slots, return_index=True)
             ids = active[positions.argsort()].tolist()
+            if self.pool.cache.prefill_limit:
+                # Never reorder the token inputs or the selected experts.
+                promote = prefill_priority(slots.reshape(-1).tolist(), self.pool.cache.prefill_limit)
         self.pool.drain()
         if not ids or min(ids) < 0 or max(ids) >= self.count:
             raise ValueError("Invalid routed expert.")
@@ -686,7 +708,8 @@ class _CachedExperts(_MappedExperts):
         # Preserve SwitchGLU's sorted prefill. Only split a single routing row.
         if single and self.predictor is not None:
             self.predictor.observe(self.layer, ids, self.pool.cache, self.advice, self.layers)
-        records = self.pool.cache.resolve(self.layer, ids, self._read, dispatch if single else None)
+        records = self.pool.cache.resolve(self.layer, ids, self._read, dispatch if single else None,
+                                          promote=promote)
         if records is None:
             try:
                 return super().__call__(x, indices)
