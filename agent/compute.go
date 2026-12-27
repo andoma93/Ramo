@@ -209,7 +209,7 @@ func (a *agent) startCompute(s *session) bool {
 	var engine *engine
 	var err error
 	if s.Workload == "qwen" {
-		engine, err = spawnExpert(s.ctx, s.deadline, s.environment)
+		engine, err = a.spawnExpert(s.ctx, s.deadline)
 	} else {
 		engine, err = spawnEngine(s.ctx, s.deadline, s.Adaptive)
 	}

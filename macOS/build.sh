@@ -10,6 +10,7 @@ stage=$(mktemp -d dist/ramo-build.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Ramo.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+sh macOS/expert.sh "$app"
 ditto --noextattr --norsrc "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 cp LICENSE "$app/Contents/Resources/Ramo-LICENSE.txt"

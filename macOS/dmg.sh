@@ -68,7 +68,9 @@ unexpected=$(find "$volume" -mindepth 1 -maxdepth 1 \
     ! -name Ramo.app ! -name Applications ! -name .fseventsd \
     ! -name .Trashes ! -name .metadata_never_index ! -name .Spotlight-V100 -print)
 [ -z "$unexpected" ] || fail "Unexpected content in the mounted image."
-for item in Contents/MacOS/Ramo Contents/MacOS/ramo-agent Contents/MacOS/ramo-worker Contents/_CodeSignature/CodeResources; do
+expert=Contents/Helpers/RamoExpert.app/Contents
+for item in Contents/MacOS/Ramo Contents/MacOS/ramo-agent Contents/MacOS/ramo-worker Contents/_CodeSignature/CodeResources \
+    "$expert/MacOS/ramo-expert" "$expert/Frameworks/libmlx.dylib" "$expert/Frameworks/mlx.metallib"; do
     cmp "$payload/Ramo.app/$item" "$volume/Ramo.app/$item"
 done
 codesign --verify --deep --strict "$volume/Ramo.app"

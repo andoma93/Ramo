@@ -4,4 +4,4 @@ package main
 
 const expertSupported = false
 
-func expertInterpreter(string) (string, bool) { return "", false }
+func validExpertHelper(string) bool { return false }

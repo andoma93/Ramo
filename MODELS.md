@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.9.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. A storage provider only needs the Ramo app. In a separate compute experiment, an Apple silicon provider with MLX runs one bank of trained experts. The requester always runs attention, routing and sampling. The data connection is direct, with no central scheduler or relay.
+Ramo 0.10.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. A storage provider only needs the Ramo app. In a separate compute experiment, an Apple silicon provider running macOS 15 or later evaluates one expert bank with the MLX runtime included in Ramo. The requester always runs attention, routing and sampling. The data connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.9.0/ramo_sdk-0.9.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.10.0/ramo_sdk-0.10.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.9.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.10.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,10 +18,10 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.9.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.9.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.10.0-py3-none-any.whl[llama]'
 ```
 
-A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The separate worker process runs with the same OS privileges. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
+A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
 
 ## Use the Mac window
 
@@ -60,9 +60,9 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.9.0 and the MLX environment above on both Apple silicon Macs. Only the requester needs a checkpoint. On the provider, choose the trusted link and enable **Offer memory** with at least 384 MiB. Keep the environment folder ready.
+1. Install Ramo 0.10.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
-3. On the provider, review the Qwen3 request. Click **Choose environment…**, select the virtual environment folder containing `pyvenv.cfg` and `bin/python`, enable the model, CPU and Metal checkboxes, and choose **Allow once**. Use **Revoke** to end the grant early.
+3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 
 ```sh
 ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
@@ -72,11 +72,11 @@ ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
 
 The requester sends a bank of affine 4-bit MLX projections once, then BF16 activations, selected expert IDs and normalized routing weights for up to 32 rows per call. The provider returns a weighted BF16 result. For Qwen3-30B-A3B this means 324 MiB once, then 4,120 bytes out and 4,096 bytes back per row, excluding framing and TLS. The only other supported layout is the tiny test fixture. Cache options apply to storage only.
 
-**Trust both computers.** Activations can expose prompt details. A provider can inspect weights and inputs and could return plausible but incorrect answers. The client checks dimensions and finite values and compares greedy IDs in the CLI experiment. Such checks cannot certify arbitrary computations. The grant counts the logical bank size. Keep extra memory free for Python, Metal and temporary buffers. The worker runs with the provider’s user privileges. Ramo never requests a Python path from the network and never transfers executable code.
+**Trust both computers.** Activations can expose prompt details. A provider can inspect weights and inputs and could return plausible but incorrect answers. The client checks dimensions and finite values and compares greedy IDs in the CLI experiment. Such checks cannot certify arbitrary computations. The grant counts the logical bank size. Keep extra memory free for Metal and temporary buffers. Ramo launches a fixed [native helper](macOS/ExpertWorker/main.cpp) in the macOS App Sandbox with no network or user-file access entitlements. Only the agent communicates with the peer. The helper accepts fixed binary operations on private pipes and keeps tensors in process memory. Ending the session stops the helper. The OS may swap pages or cache shaders. Ramo never accepts executable code from peers. Old Qwen permissions for the Python worker require new approval.
 
 ### Alternate local and delegated runs
 
-Use the same provider setup and permissions as above. Set `RAMO_AGENT` to the local agent executable and `LINK_ID` to a trusted interface ID from `ramo info`. The provider needs at least 384 MiB of headroom plus space for MLX. Both machines need a compatible MLX environment. This example runs eight tokens on both a repeated and a held-out public input.
+Use the same provider setup and permissions as above. Set `RAMO_AGENT` to the local agent executable and `LINK_ID` to a trusted interface ID from `ramo info`. The provider needs at least 384 MiB of headroom plus space for MLX. Only the requester needs a local MLX environment. This example runs eight tokens on both a repeated and a held-out public input.
 
 ```sh
 ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID" \
@@ -173,6 +173,6 @@ cd agent
 RAMO_TEST_METAL=1 go test -count=1 -run '^TestTrainedExpertStorage$' -v -timeout 11m .
 ```
 
-Set `RAMO_TEST_PLAN` to `storage` (default), `cache` (64 MiB), `prefetch` (64 MiB, up to two predictions), `remote` (MLX computation), or `paired` (alternating local and peer computation). Use `RAMO_TEST_RESIDENT_LAYERS=10` to repeat the smaller memory configuration with the full checkpoint. Leave that variable unset for the tiny fixture. The test compares ten timed runs after a warm-up, checks a second prompt separately and verifies release on both ends.
+For `remote` and `paired`, set `RAMO_TEST_EXPERT` to the absolute path of `Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert` inside the installed app. Set `RAMO_TEST_PLAN` to `storage` (default), `cache` (64 MiB), `prefetch` (64 MiB, up to two predictions), `remote` (MLX computation), or `paired` (alternating local and peer computation). Use `RAMO_TEST_RESIDENT_LAYERS=10` to repeat the smaller memory configuration with the full checkpoint. Leave that variable unset for the tiny fixture. The test compares ten timed runs after a warm-up, checks a second prompt separately and verifies release on both ends.
 
 For an offline functional check with small generated weights, create a new model with [fixture.py](backends/fixture.py) and select it instead. Its timing and output have no relevance to language model quality.

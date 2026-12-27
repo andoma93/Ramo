@@ -153,12 +153,15 @@ struct NearbyView: View {
                                         if let name = model.metalName {
                                             Label("Metal device · \(name)", systemImage: "checkmark.circle")
                                                 .foregroundStyle(.teal)
-                                            Text("MLX also requires a trusted Python environment with MLX installed. Ramo checks the runtime on launch.")
-                                        } else {
-                                            Label("MLX unavailable · Requires Metal on Apple silicon", systemImage: "minus.circle")
                                         }
-                                        Text("GGUF uses the CPU by default. GPU offload requires Metal support in llama.cpp and separate approval. CPU and GPU names stay on this Mac.")
-                                        Text("Current sharing capacity · \(model.budget.ceiling > 0 ? Hardware.memory(model.budget.ceiling) : "Paused")")
+                                        if let issue = model.expertIssue {
+                                            Label(issue, systemImage: "minus.circle")
+                                        } else {
+                                            Label("Qwen3 sharing uses the built-in Metal helper. No extra setup is needed.", systemImage: "checkmark.circle")
+                                                .foregroundStyle(.teal)
+                                        }
+                                        Text("Local text generation requires a trusted Python environment. GGUF uses the CPU by default. GPU offload requires Metal support in llama.cpp and separate approval. CPU and GPU names stay on this Mac.")
+                                        Text("Current sharing capacity · \(model.budget.ceiling > 0 ? Hardware.memory(model.budget.ceiling) : model.budget.pauseLabel)")
                                             .monospacedDigit()
                                     }
                                     .font(.callout).foregroundStyle(.secondary)
@@ -205,7 +208,7 @@ struct NearbyView: View {
                 if model.ready {
                     Text(model.budget.ceiling > 0 ?
                          "\(Hardware.memory(model.budget.availableMiB)) available · \(Hardware.memory(model.budget.ceiling)) max" :
-                         "Memory grants paused")
+                         model.budget.pauseLabel)
                         .monospacedDigit()
                 }
                 Text(model.hasSessions ? "Changing network settings or the limit ends every session." :
@@ -263,7 +266,7 @@ struct NearbyView: View {
                 .font(.system(size: 38)).foregroundStyle(.teal).frame(width: 80, height: 80)
                 .background(.teal.opacity(0.10), in: Circle()).accessibilityHidden(true)
             if !model.ready {
-                Text(model.pressure ? "Sharing paused" : "Waiting for Ramo").font(.title2.bold())
+                Text(model.pressure ? "Paused for memory pressure" : "Waiting for Ramo").font(.title2.bold())
             } else if model.networks.isEmpty {
                 Text("Connect to a network").font(.title2.bold())
                 Text("Join Wi-Fi, plug in Ethernet, or set up a Thunderbolt bridge. This list updates automatically.")

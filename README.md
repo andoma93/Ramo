@@ -4,7 +4,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.9.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.10.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -20,14 +20,14 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 - **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
 - **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
-- **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. The last option needs a separate grant and an MLX environment on both Macs. Activations can disclose prompt information.
+- **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. For peer computation the lending Mac needs only Ramo, macOS 15 or later and explicit model, CPU and Metal approval. The requester supplies the model and uses the SDK. Activations can disclose prompt information.
 - **See the [two-Mac Wi-Fi test](MODELS.md#two-macs-over-wi-fi).** A warm cache nearly matched local decode on the repeated prompt. Moving to a different prompt required new network reads and slowed generation.
 
 [Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.9.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.9.0/Ramo-0.9.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.10.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.10.0/Ramo-0.10.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -44,7 +44,7 @@ sh macOS/build.sh
 open dist/Ramo.app
 ```
 
-The first build downloads the pinned [Sparkle](https://sparkle-project.org/) archive and Go dependencies. The build verifies the archives and includes license notices. Use `sh macOS/dmg.sh` to package the existing app. Release artifacts go in `dist`. See [validation](VALIDATION.md) for loopback and opt-in multicast tests.
+The first build downloads the pinned [Sparkle](https://sparkle-project.org/) archive, the pinned MLX Metal 0.33.0 distribution and Go dependencies. The build verifies the archives and includes license notices. Use `sh macOS/dmg.sh` to package the existing app. Release artifacts go in `dist`. See [validation](VALIDATION.md) for loopback and opt-in multicast tests.
 
 ## Updates
 
@@ -282,7 +282,7 @@ The context manager releases the block. The agent publishes a block only after t
 
 ## Build plan
 
-Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Version 0.8.0 covers hardware budgets, scoped access and measured CPU/GPU scheduling in steps 17–21. Version 0.9.0 adds three reproducible hardware trials in steps 22–24. Run physical tests with internet access disabled and all required software already installed.
+Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Version 0.8.0 covers hardware budgets, scoped access and measured CPU/GPU scheduling in steps 17–21. Version 0.9.0 adds three reproducible hardware trials in steps 22–24. Version 0.10.0 adds the sandboxed Mac provider in step 25. Run physical tests with internet access disabled and all required software already installed.
 
 ### Step 1 — Prove the permission model locally
 
@@ -450,6 +450,13 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Measure CPU, partial and full Metal placement and independent jobs on an M5. [Read the results](RESOURCES.md#cpu-and-metal-trial).
 - [ ] Run on an actual RX 580 with a compatible Linux runtime. Confirm the card, free VRAM and sustained performance before considering a third computer.
 
+### Step 25 — Lend memory and Metal with one app
+
+- [x] Read the Mach memory counters common to supported macOS versions. Explain a missing reading, low headroom and system pressure separately. Preserve the system reserve and repeat the check before approval.
+- [x] Include a fixed, sandboxed MLX worker in the Mac app. The requester sends one bank and bounded numerical inputs over an approved direct session. The provider needs no separate environment, checkpoint or runtime download. Require fresh consent after migration from the Python worker.
+- [x] Check native worker replies against the Python reference, including release, reload and invalid inputs.
+- [ ] Verify on a second Mac with only the packaged app installed. Start with a small memory grant and compare a full checkpoint with the same model on the requester alone.
+
 ### Next placement decisions
 
 Keep one backend for requests that need repeatable tokens. Prefer running the expert near its weights when that reduces measured delay. Keep a worker idle if scheduling it would increase completion time or compromise the host reserve. Compare with Infer Ring on the same checkpoint, quantization, prompts and hardware before claiming a speed advantage.
@@ -495,7 +502,7 @@ Keep private experiments, machine-specific files and model weights outside the p
 
 ## License
 
-Ramo is available under the [MIT License](LICENSE). Sparkle and its bundled components retain their [upstream licenses](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE). The desktop builds also include third-party dependency notices. No model weights are distributed.
+Ramo is available under the [MIT License](LICENSE). Sparkle and its bundled components retain their [upstream licenses](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE). The Mac helper includes [MLX](https://github.com/ml-explore/mlx) and Metal C++ license notices. The desktop builds also include third-party dependency notices. No model weights are distributed.
 
 ## First contribution
 

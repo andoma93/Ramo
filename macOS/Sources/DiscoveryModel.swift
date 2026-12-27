@@ -19,6 +19,9 @@ final class DiscoveryModel: ObservableObject {
     private let canApprove: @MainActor () -> Bool
     private let availableMiB: () -> Int
     let metalName: String?
+    private let macOSMajor: Int
+    private let expertHelperAvailable: () -> Bool
+    static let minimumExpertMacOS = 15
     private var events: DesktopEvents?
     private var started = false
     private var wifiTest = false
@@ -43,11 +46,15 @@ final class DiscoveryModel: ObservableObject {
     private var interfaceNames: [String: String] = [:]
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
-         availableMiB: @escaping () -> Int = { MacSafety.availableMiB }, metalName: String? = MacSafety.metalName) {
+         availableMiB: @escaping () -> Int = { MacSafety.availableMiB }, metalName: String? = MacSafety.metalName,
+         macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+         expertHelperAvailable: @escaping () -> Bool = { AgentBridge.hasExpertHelper(for: Bundle.main.executableURL) }) {
         self.agent = agent ?? AgentBridge()
         self.canApprove = canApprove
         self.availableMiB = availableMiB
         self.metalName = metalName
+        self.macOSMajor = macOSMajor
+        self.expertHelperAvailable = expertHelperAvailable
     }
 
     var alias: String { snapshot?.alias ?? "Ramo" }
@@ -70,6 +77,16 @@ final class DiscoveryModel: ObservableObject {
     var providers: [Session] { snapshot?.outgoings ?? [] }
     var budget: MemoryBudget { snapshot?.budget ?? .unavailable }
     var hasMetal: Bool { metalName?.isEmpty == false }
+    var expertIssue: String? {
+        guard hasMetal else { return "Qwen3 sharing requires Metal on Apple silicon." }
+        guard macOSMajor >= Self.minimumExpertMacOS else {
+            return "Qwen3 sharing requires macOS \(Self.minimumExpertMacOS) or later. This Mac runs macOS \(macOSMajor)."
+        }
+        guard expertHelperAvailable() else {
+            return "The built-in Metal helper is unavailable. Reinstall the complete Ramo app to share Qwen3 experts."
+        }
+        return nil
+    }
     var savedPermissions: [DeviceInfo] { snapshot?.known.filter { !$0.blocked && $0.access != nil } ?? [] }
 
     func grantLimit(_ request: Session) -> Int {
@@ -78,7 +95,7 @@ final class DiscoveryModel: ObservableObject {
 
     func canRemember(_ session: Session) -> Bool {
         accessError == nil && snapshot?.persistent == true && session.matches(pending) && session.automatic != true &&
-        enabled.contains(where: { $0.id == session.route })
+        enabled.contains(where: { $0.id == session.route }) && (session.workload != .qwen || expertIssue == nil)
     }
 
     var borrowedMiB: Int { providers.filter(\.granted).reduce(0) { $0 + $1.mib } }
@@ -337,30 +354,33 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool,
-               permissions: ComputeConsent = ComputeConsent(), environment: URL? = nil, remember: Bool = false) {
+               permissions: ComputeConsent = ComputeConsent(), remember: Bool = false) {
         guard offering, !localRunActive, let snapshot, session.matches(pending),
               session.automatic != true, !remember || canRemember(session),
               permissions.allows(session.workload, adaptive: session.adaptive),
               mib >= session.workload.minimumMiB, mib <= min(snapshot.limit, session.mib, MemoryBudget.protocolLimit),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
-        if session.workload == .qwen {
-            guard hasMetal, let environment, LocalModelRunner.interpreter(in: environment) != nil else {
-                message = "Choose a trusted local Python environment with Ramo and MLX installed."
-                return
-            }
-        } else if environment != nil { return }
-        guard consent(session, compared: compared) else { return }
-        guard budget.ceiling > 0 else {
-            message = "Sharing is paused until this Mac has a usable memory budget."
+        if session.workload == .qwen, let issue = expertIssue {
+            message = issue
             return
         }
-        guard mib <= budget.ceiling, availableMiB() >= mib + budget.reserveMiB else {
+        guard consent(session, compared: compared) else { return }
+        guard budget.ceiling > 0 else {
+            message = budget.pauseAdvice
+            return
+        }
+        let available = availableMiB()
+        guard available > 0 else {
+            message = MemoryBudget.unavailable.pauseAdvice
+            return
+        }
+        guard mib <= budget.ceiling, available >= mib + budget.reserveMiB else {
             message = "Free memory or reduce the grant. Keep \(Hardware.memory(budget.reserveMiB)) available for this Mac."
             return
         }
         send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
                           cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive,
-                          gpu: session.workload == .qwen ? permissions.gpu : nil, environment: environment?.path,
+                          gpu: session.workload == .qwen ? permissions.gpu : nil,
                           remember: remember))
     }
 

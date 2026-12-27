@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.9.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.10.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -43,18 +43,22 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 
 Pairing alone never grants access. On a desktop with a persistent identity the owner can set `remember=true` on a local `allow` decision. The [rule](policy.go) takes effect after both owners accept the final terms and the worker starts successfully. There is one rule per requester certificate for the local identity. Saving another replaces it. A one-time approval leaves an existing rule unchanged.
 
-- A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review. A saved Qwen environment is checked again before use.
+- A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review.
 - The provider must still be offering on that interface. Startup always leaves sharing off. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
 - The provider sees `automatic=true` on a session approved by a saved rule. The local `known[].access` view exposes only workload, adaptive flag, MiB, seconds and link. Closing the current session retains the rule. A peer can request another bounded session while sharing remains enabled. There is no cumulative time or byte allowance.
 - `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice are local. They add no fields to v3 peer packets.
 
-The [private peer file](policy_store.go) in the user's configuration directory stores fingerprints, block decisions and any saved permissions, including the local virtual environment directory for Qwen. Legacy pairing files grant no automatic access. Older agents reject the versioned format while permissions exist. Revoke saved permissions before downgrading. A separate commit marker prevents restoring an old peer file alone from restoring grants. A full backup can restore both files. Anyone controlling the local account can change them.
+The [private peer file](policy_store.go) in the user's configuration directory stores fingerprints, block decisions and saved permissions. The 0.10.0 provider ignores existing Qwen approvals for the Python worker and drops their old paths on the next save. The bundled helper requires fresh consent under a separate local revision. Pairings, blocked devices and unrelated permissions remain in effect.
+
+Legacy pairing files grant no automatic access. Older agents reject the versioned format while permissions exist. Revoke saved permissions before downgrading. A separate commit marker prevents restoring an old peer file alone from restoring grants. A full backup can restore both files. Anyone controlling the local account can change them.
 
 If saving fails, `accessError` stays visible and automatic approval pauses. The desktop still shows the previous decisions. A revocation stops the incoming session immediately. When `retryAccess` is true, use **Retry saving** before quitting. This retries outstanding removals and blocks only. Pending changes are held in memory, so a restart can bring back earlier permissions if saving never succeeds.
 
 ### Provider memory budget
 
 The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The current maximum is the remaining available memory after this reserve, capped at 65,536 MiB (64 GiB) per grant. The low and recommended values are 40% and 70% of that maximum, rounded down to whole MiB. The initial agent limit is the recommendation clamped to 1–1,024 MiB. Owners must explicitly raise it to share more. An initial limit of 1 MiB cannot override a zero budget.
+
+When the maximum is zero, the local snapshot reports `budget.pauseReason`. A value of `unavailable` means the agent has no positive availability estimate. A value of `reserve` means the estimate is at or below the host reserve. A value of `pressure` means the agent has paused grants following a pressure signal despite apparent headroom. New grants require a fresh positive budget.
 
 Only the provider sees `workerRSSBytes` in the local desktop snapshot. It samples the current resident set of the supervised worker at most once per second. It omits missing readings and clears them on worker replacement. The number can include shared pages and runtime overhead. It is independent of the grant size. No PID or RSS value enters discovery or the peer protocol.
 
@@ -95,11 +99,11 @@ The [benchmark](inference/benchmark.go) checks router outputs and scores against
 
 ### Qwen3 expert frames
 
-Only the SDK or its CLI can request `qwen`. Only an Apple silicon Mac can approve it. The `request`, `offer`, `accept` and `ready` packets require revision `qwen3-mlx-q4-v1`, `model=true`, `cpu=true`, `gpu=true`, `adaptive=false` and at least 384 MiB. A larger grant still permits only one fixed bank at a time. The revision identifies a binary layout. It cannot establish the provenance of the uploaded weights. Like `moe`, this workload favors the lowest sum of median and p95 round-trip times among verified links.
+Only the SDK or its CLI can request `qwen`. The provider requires the complete Ramo app on an Apple silicon Mac with Metal and macOS 15 or later. The `request`, `offer`, `accept` and `ready` packets require revision `qwen3-mlx-q4-v1`, `model=true`, `cpu=true`, `gpu=true`, `adaptive=false` and at least 384 MiB. The wire layout remains compatible with requests from SDK 0.9.0. A larger grant still permits only one fixed bank at a time. The revision identifies a binary layout. It cannot establish the provenance of the uploaded weights. Like `moe`, this workload favors the lowest sum of median and p95 round-trip times among verified links.
 
-The provider owner selects a trusted local Python virtual environment with the SDK and MLX installed. The desktop supplies its absolute directory as `environment` in the local `allow` command. It stays out of snapshots and peer messages. The [provider](expert_darwin_arm64.go) checks for local files `pyvenv.cfg` and executable `bin/python`. After both owners agree, the [agent](expert.go) runs that interpreter directly with `-I -B -m ramo._expert_worker` and offline library settings. The peer cannot specify an interpreter, module, command or model path. Revoke saved access if the environment changes or is no longer trusted.
+The requester uses the Python SDK, MLX and a local checkpoint. The provider needs only the desktop app. The owner approves the uploaded experts, CPU and Metal GPU in the request window. The [agent](expert.go) starts the nested helper at `Ramo.app/Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert` with no arguments, an empty environment and private pipes. Neither the requester nor a local approval command can supply a path. The [provider](expert_darwin_arm64.go) checks for a local executable and rejects symlinks. A missing helper prevents a Qwen grant. Storage remains available.
 
-The [worker](../sdk/ramo/_expert_worker.py) has 30 seconds to send a single unframed `0x01` on its private pipe before the agent acknowledges readiness. Startup counts against the lease. Subsequent requests and replies on both the worker pipe and TLS data channel have a one-byte marker `0xa7`, a four-byte big-endian unsigned body length and a body of 1–262,145 bytes. The local SDK operation `expert` carries only the body in `data`. Each request waits for its reply.
+The [native MLX worker](../macOS/ExpertWorker/main.cpp) has 30 seconds to send a single unframed `0x01` on its private pipe before the agent acknowledges readiness. Startup counts against the lease. Subsequent requests and replies on both the worker pipe and TLS data channel have a one-byte marker `0xa7`, a four-byte big-endian unsigned body length and a body of 1–262,145 bytes. The local SDK operation `expert` carries only the body in `data`. Each request waits for its reply.
 
 | [Layout](../sdk/ramo/_expert_wire.py) | Experts | Width W | Inner width | Top K | Bank bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -131,4 +135,4 @@ Explicit network or quota changes, **Stop all** and desktop safety resets on det
 
 ## Scope
 
-This prototype trusts both owners with the data their machines receive. It does not sandbox local processes or prevent OS swapping or crash dumps. Anyone controlling an endpoint may inspect data there. First-use pairing and platform protections require independent review. Use trusted links only. See [validation](../VALIDATION.md) for limitations.
+This prototype trusts both owners with the data their machines receive. Process separation cannot prevent OS swapping or crash dumps. Anyone controlling an endpoint may inspect data there. First-use pairing and platform protections require independent review. Use trusted links only. See [validation](../VALIDATION.md) for limitations.

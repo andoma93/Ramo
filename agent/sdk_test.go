@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 // Re-execution must exercise the actual isolated inference process.
 func TestMain(m *testing.M) {
-	if len(os.Args) == 5 && os.Args[1] == "-I" {
+	if filepath.Base(os.Args[0]) == "ramo-expert" {
 		os.Exit(expertFixture())
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--sdk" && os.Getenv("RAMO_SDK_FIXTURE") != "" {

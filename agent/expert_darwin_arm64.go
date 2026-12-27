@@ -3,29 +3,30 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-const expertSupported = true
+// The MLX helper targets macOS 15. Older systems can still share storage.
+var expertSupported = func() bool {
+	version, err := unix.Sysctl("kern.osproductversion")
+	major, _, _ := strings.Cut(version, ".")
+	n, parseErr := strconv.Atoi(major)
+	return err == nil && parseErr == nil && n >= 15
+}()
 
-// The owner supplies a virtual environment through the desktop, never a
-// Python command from the peer. Keep the final symlink so Python discovers
-// pyvenv.cfg. Check the target volume as well as the chosen directory.
-func expertInterpreter(folder string) (string, bool) {
-	if !filepath.IsAbs(folder) || strings.HasPrefix(folder, "//") {
-		return "", false
+func validExpertHelper(path string) bool {
+	if !expertSupported || !filepath.IsAbs(path) || filepath.Base(path) != "ramo-expert" || filepath.Clean(path) != path {
+		return false
 	}
-	cfg := filepath.Join(folder, "pyvenv.cfg")
-	python := filepath.Join(folder, "bin", "python")
-	for _, path := range []string{folder, cfg, python} {
-		var volume unix.Statfs_t
-		info, err := os.Stat(path)
-		if err != nil || unix.Statfs(path, &volume) != nil || volume.Flags&unix.MNT_LOCAL == 0 ||
-			(path == folder && !info.IsDir()) || (path != folder && !info.Mode().IsRegular()) {
-			return "", false
-		}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
 	}
-	return python, unix.Access(python, unix.X_OK) == nil
+	resolved, err := filepath.EvalSymlinks(path)
+	var volume unix.Statfs_t
+	return err == nil && resolved == path && unix.Statfs(path, &volume) == nil &&
+		volume.Flags&unix.MNT_LOCAL != 0 && unix.Access(path, unix.X_OK) == nil
 }

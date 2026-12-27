@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 )
@@ -97,19 +96,22 @@ func TestExpertPermissions(t *testing.T) {
 			t.Fatal("missing explicit permission")
 		}
 	}
-	s := session{sessionView: sessionView{Workload: "qwen", Mib: 384, Seconds: 120}, environment: "owner-only"}
+	s := session{sessionView: sessionView{Workload: "qwen", Mib: 384, Seconds: 120}}
 	p := s.terms("offer")
 	if !p.validWorkload() || p.Revision != "qwen3-mlx-q4-v1" {
 		t.Fatal("bad expert revision")
 	}
 	for _, value := range []any{p, s.sessionView} {
 		body, _ := json.Marshal(value)
-		if bytes.Contains(body, []byte("owner-only")) || bytes.Contains(body, []byte("environment")) {
-			t.Fatal("local environment disclosed")
+		if bytes.Contains(body, []byte("ramo-expert")) || bytes.Contains(body, []byte("environment")) {
+			t.Fatal("local worker details disclosed")
 		}
 	}
-	if strictJSON([]byte(`{"op":"request","environment":"other"}`), &packet{}) == nil {
-		t.Fatal("wire accepted environment")
+	for _, field := range []string{"environment", "expert", "path", "executable", "args"} {
+		data := []byte(`{"op":"allow","` + field + `":"other"}`)
+		if strictJSON(data, &packet{}) == nil || strictJSON(data, &command{}) == nil || strictJSON(data, &query{}) == nil {
+			t.Fatal("peer, desktop or SDK selected the executable")
+		}
 	}
 	for _, bad := range []func(*packet){
 		func(p *packet) { p.Revision = "other" }, func(p *packet) { p.Gpu = false }, func(p *packet) { p.Cpu = false },
@@ -128,20 +130,24 @@ func TestExpertPermissions(t *testing.T) {
 	}
 }
 
-// Only the test binary handles this mode. A temporary venv symlink invokes
-// it as a tiny stand-in for the installed Python worker, without MLX.
+// Only the test binary handles this mode. It is installed in a temporary
+// bundle as a stand-in for the native helper, without using MLX.
 func expertFixture() int {
-	if !slices.Equal(os.Args[1:], []string{"-I", "-B", "-m", "ramo._expert_worker"}) ||
-		filepath.Base(os.Args[0]) != "python" || os.Getenv("HF_HUB_OFFLINE") != "1" ||
-		os.Getenv("TRANSFORMERS_OFFLINE") != "1" || os.Getenv("PYTHONPATH") != "" {
+	cwd, err := os.Getwd()
+	if err != nil || cwd != "/" || len(os.Args) != 1 || len(os.Environ()) != 0 {
 		return 2
 	}
-	dir := filepath.Dir(filepath.Dir(os.Args[0]))
-	mode, err := os.ReadFile(filepath.Join(dir, "pyvenv.cfg"))
+	dir := filepath.Dir(os.Args[0])
+	mode, err := os.ReadFile(filepath.Join(dir, "mode"))
 	if err != nil {
 		return 2
 	}
 	if string(mode) == "waiting" {
+		lock, err := lockDecisions(filepath.Join(dir, "startup.lock"))
+		if err != nil {
+			return 2
+		}
+		defer lock.Close()
 		if os.WriteFile(filepath.Join(dir, "waiting"), nil, 0600) != nil {
 			return 2
 		}
@@ -169,45 +175,69 @@ func expertFixture() int {
 	}
 }
 
-func expertEnvironment(t *testing.T, mode string) string {
+func expertFixturePath(t *testing.T, mode string) string {
 	t.Helper()
-	dir := t.TempDir()
-	path, err := os.Executable()
-	if err != nil || os.Mkdir(filepath.Join(dir, "bin"), 0700) != nil ||
-		os.Symlink(path, filepath.Join(dir, "bin", "python")) != nil ||
-		os.WriteFile(filepath.Join(dir, "pyvenv.cfg"), []byte(mode), 0600) != nil {
-		t.Fatal("cannot create temporary test environment")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal("cannot resolve test directory")
 	}
-	return dir
+	contents := filepath.Join(root, "Ramo.app", "Contents")
+	agentDir := filepath.Join(contents, "MacOS")
+	dir := filepath.Join(contents, "Helpers", "RamoExpert.app", "Contents", "MacOS")
+	agentPath := filepath.Join(agentDir, "ramo-agent")
+	helperPath := filepath.Join(dir, "ramo-expert")
+	path, err := os.Executable()
+	if err != nil || os.MkdirAll(agentDir, 0700) != nil || os.MkdirAll(dir, 0700) != nil ||
+		os.Link(path, helperPath) != nil || os.Link(path, agentPath) != nil ||
+		os.WriteFile(filepath.Join(dir, "mode"), []byte(mode), 0600) != nil {
+		t.Fatal("cannot create temporary helper bundle")
+	}
+	if bundledExpert(agentPath) != helperPath {
+		t.Fatal("desktop agent did not select the nested helper app")
+	}
+	return helperPath
 }
 
-func TestExpertEnvironment(t *testing.T) {
+func TestExpertBundle(t *testing.T) {
 	if !expertSupported {
 		t.Skip("requires the Apple silicon provider path")
 	}
-	dir := expertEnvironment(t, "normal")
-	path := filepath.Join(dir, "bin", "python")
-	if got, ok := expertInterpreter(dir); !ok || got != path {
-		t.Fatal("Python symlink must retain its virtual environment")
+	path := expertFixturePath(t, "normal")
+	dir := filepath.Dir(path)
+	testBinary, err := os.Executable()
+	if err != nil || !validExpertHelper(path) {
+		t.Fatal("missing bundled worker")
+	}
+	if bundledExpert("Ramo.app/Contents/MacOS/ramo-agent") != "" ||
+		bundledExpert(filepath.Join(t.TempDir(), "ramo-agent")) != "" ||
+		bundledExpert(filepath.Join(dir, "other")) != "" || validExpertHelper(testBinary) {
+		t.Fatal("accepted a non-bundled path")
+	}
+	link := filepath.Join(filepath.Dir(dir), "alias")
+	if os.Symlink(dir, link) != nil || validExpertHelper(filepath.Join(link, "ramo-expert")) {
+		t.Fatal("accepted a symlinked helper directory")
+	}
+	if os.Remove(path) != nil || validExpertHelper(path) || os.Symlink(testBinary, path) != nil || validExpertHelper(path) {
+		t.Fatal("accepted an absent or symlinked helper")
+	}
+	a := &agent{expert: path}
+	if _, err := a.spawnExpert(t.Context(), time.Now().Add(time.Second)); !errors.Is(err, errWorkload) {
+		t.Fatal("launch did not recheck an invalid helper")
 	}
 	if os.Remove(path) != nil || os.WriteFile(path, nil, 0600) != nil {
 		t.Fatal("cannot create non-executable test file")
 	}
-	if _, ok := expertInterpreter(dir); ok {
-		t.Fatal("selected a non-executable interpreter")
-	}
-	dir = expertEnvironment(t, "normal")
-	if os.Remove(filepath.Join(dir, "pyvenv.cfg")) != nil {
-		t.Fatal("cannot remove fixture metadata")
-	}
-	if _, ok := expertInterpreter(dir); ok {
-		t.Fatal("missing virtual environment metadata")
+	if validExpertHelper(path) {
+		t.Fatal("selected a non-executable helper")
 	}
 }
 
 func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 	t.Helper()
 	a, b := testAgent(t), testAgent(t)
+	if expertSupported && mode != "missing" {
+		b.expert = expertFixturePath(t, mode)
+	}
 	r := provide(t, b)
 	request := expertCommand("request", "")
 	a.action(request)
@@ -231,7 +261,7 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 	}
 	confirm.Gpu = true
 	invoke(t, a, query{command: confirm})
-	if !expertSupported {
+	if !expertSupported || mode == "missing" {
 		waitFor(t, a, func(s screen) bool { return s.Outgoing == nil })
 		if b.snapshot().Incoming != nil {
 			t.Fatal("unsupported provider received expert request")
@@ -243,14 +273,20 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 		t.Fatal("unexpected approval")
 	}
 	allow := expertCommand("allow", in.Id)
+	// Removal during review must prevent approval.
+	if os.Rename(b.expert, b.expert+".away") != nil {
+		t.Fatal("cannot simulate a missing helper")
+	}
 	b.action(allow)
 	if b.snapshot().Incoming.State != "pending" {
-		t.Fatal("missing local environment accepted")
+		t.Fatal("missing bundled worker accepted")
 	}
-	allow.Environment = expertEnvironment(t, mode)
+	if os.Rename(b.expert+".away", b.expert) != nil {
+		t.Fatal("cannot restore fixture")
+	}
 	for _, change := range []func(*command){
 		func(c *command) { c.Gpu = false }, func(c *command) { c.Mib = 383 }, func(c *command) { c.Adaptive = true },
-		func(c *command) { c.Id = randomID() }, func(c *command) { c.Environment = "relative" },
+		func(c *command) { c.Id = randomID() },
 	} {
 		bad := allow
 		change(&bad)
@@ -263,7 +299,7 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 	if mode == "waiting" {
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(allow.Environment, "waiting")); err == nil {
+			if _, err := os.Stat(filepath.Join(filepath.Dir(b.expert), "waiting")); err == nil {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -278,6 +314,14 @@ func expertGrant(t *testing.T, mode string) (*agent, *agent, string) {
 		}
 	}
 	return a, b, out.Id
+}
+
+func TestExpertMissingHelperKeepsStorage(t *testing.T) {
+	client, provider, _ := expertGrant(t, "missing")
+	connectWork(t, client, provider, provide(t, provider), "blocks", 1, 1, false)
+	if in := provider.snapshot().Incoming; in == nil || in.Workload != "blocks" || in.State != "active" {
+		t.Fatal("unavailable expert helper affected storage grants")
+	}
 }
 
 func TestExpertLoopback(t *testing.T) {
@@ -362,8 +406,8 @@ func TestExpertExpiry(t *testing.T) {
 	if !expertSupported {
 		t.Skip("requires the Apple silicon provider path")
 	}
-	dir := expertEnvironment(t, "normal")
-	worker, err := spawnExpert(t.Context(), time.Now().Add(time.Second), dir)
+	a := &agent{expert: expertFixturePath(t, "normal")}
+	worker, err := a.spawnExpert(t.Context(), time.Now().Add(time.Second))
 	if err != nil {
 		t.Fatal("fixture worker unavailable")
 	}
@@ -380,17 +424,19 @@ func TestExpertCancelDuringStartup(t *testing.T) {
 		t.Skip("requires the Apple silicon provider path")
 	}
 	a, b, id := expertGrant(t, "waiting")
-	b.mu.Lock()
-	pending := b.in
-	b.mu.Unlock()
+	lockPath := filepath.Join(filepath.Dir(b.expert), "startup.lock")
+	if lock, err := lockDecisions(lockPath); err == nil {
+		lock.Close()
+		t.Fatal("fixture did not hold the startup lock")
+	}
 	a.action(command{Op: "close", Id: id})
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		b.mu.Lock()
-		stopped := b.in == nil && pending.environment == ""
-		b.mu.Unlock()
-		if stopped {
-			return
+		if b.snapshot().Incoming == nil {
+			if lock, err := lockDecisions(lockPath); err == nil {
+				lock.Close()
+				return
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("startup continued after requester left")

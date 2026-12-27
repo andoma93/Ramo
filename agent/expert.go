@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -108,21 +109,32 @@ func readExpert(r io.Reader, expected int) ([]byte, error) {
 	return body, nil
 }
 
-func spawnExpert(parent context.Context, deadline time.Time, folder string) (*engine, error) {
-	python, ok := expertInterpreter(folder)
-	if !ok {
+// The only production caller supplies os.Executable() for the desktop
+// agent. Never search PATH, a working directory or a user-selected folder.
+func bundledExpert(agentPath string) string {
+	dir := filepath.Dir(agentPath)
+	contents := filepath.Dir(dir)
+	if !expertSupported || !filepath.IsAbs(agentPath) || filepath.Clean(agentPath) != agentPath ||
+		filepath.Base(agentPath) != "ramo-agent" || filepath.Base(dir) != "MacOS" ||
+		filepath.Base(contents) != "Contents" || filepath.Ext(filepath.Dir(contents)) != ".app" {
+		return ""
+	}
+	if info, err := os.Lstat(agentPath); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return filepath.Join(contents, "Helpers", "RamoExpert.app", "Contents", "MacOS", "ramo-expert")
+}
+
+func (a *agent) spawnExpert(parent context.Context, deadline time.Time) (*engine, error) {
+	// Recheck after the peer accepts. A missing or replaced helper never
+	// falls back to another executable.
+	if !validExpertHelper(a.expert) {
 		return nil, errWorkload
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, errUnavailable
-	}
 	ctx, stop := context.WithDeadline(parent, deadline)
-	cmd := exec.CommandContext(ctx, python, "-I", "-B", "-m", "ramo._expert_worker")
+	cmd := exec.CommandContext(ctx, a.expert)
 	cmd.Dir = "/"
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + os.TempDir(),
-		"HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1",
-		"TOKENIZERS_PARALLELISM=false", "LANG=en_US.UTF-8"}
+	cmd.Env = []string{}
 	return superviseEngine(cmd, stop, expertStart)
 }
 
@@ -130,7 +142,6 @@ func (a *agent) startExperts(s *session) {
 	ok := a.startCompute(s)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s.environment = ""
 	if !ok || !a.live(s) || s != a.in {
 		a.endLocked(s, "MLX worker unavailable. No expert bank granted.")
 		return

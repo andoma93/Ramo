@@ -4,8 +4,7 @@ import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
 	ConfigID    int      `json:"configID,omitempty"`
-	Remember    bool     `json:"remember,omitempty"`    // Local approval only.
-	Environment string   `json:"environment,omitempty"` // Local approval only.
+	Remember    bool     `json:"remember,omitempty"` // Local approval only.
 	Goal        string   `json:"goal,omitempty"`
 	Workload    string   `json:"workload"`
 	Adaptive    bool     `json:"adaptive"`

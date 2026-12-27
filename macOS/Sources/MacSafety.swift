@@ -37,7 +37,13 @@ enum MacSafety {
             }
         }
         var pageSize: vm_size_t = 0
-        guard result == KERN_SUCCESS, host_page_size(host, &pageSize) == KERN_SUCCESS else { return 0 }
+        // A kernel older than the SDK may return only the initial fields.
+        // Match the agent and require all counters used in this estimate.
+        guard result == KERN_SUCCESS,
+              let offset = MemoryLayout<vm_statistics64_data_t>.offset(of: \.external_page_count),
+              Int(count) * MemoryLayout<integer_t>.size >= offset + MemoryLayout.size(ofValue: stats.external_page_count),
+              Int(count) * MemoryLayout<integer_t>.size <= MemoryLayout.size(ofValue: stats),
+              host_page_size(host, &pageSize) == KERN_SUCCESS else { return 0 }
         let reclaimable = min(stats.inactive_count, stats.external_page_count)
         return (Int(stats.free_count) + Int(reclaimable)) * Int(pageSize) / 1_048_576
     }

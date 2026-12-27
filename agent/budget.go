@@ -10,12 +10,13 @@ import (
 const maxGrantMiB = scheduler.MaxGrantMiB
 
 type memoryBudget struct {
-	TotalMiB       int `json:"totalMiB"`
-	AvailableMiB   int `json:"availableMiB"`
-	ReserveMiB     int `json:"reserveMiB"`
-	LowMiB         int `json:"lowMiB"`
-	RecommendedMiB int `json:"recommendedMiB"`
-	MaximumMiB     int `json:"maximumMiB"`
+	TotalMiB       int    `json:"totalMiB"`
+	AvailableMiB   int    `json:"availableMiB"`
+	ReserveMiB     int    `json:"reserveMiB"`
+	LowMiB         int    `json:"lowMiB"`
+	RecommendedMiB int    `json:"recommendedMiB"`
+	MaximumMiB     int    `json:"maximumMiB"`
+	PauseReason    string `json:"pauseReason,omitempty"`
 }
 
 func budgetFor(total, available int, pressure bool) memoryBudget {
@@ -23,10 +24,17 @@ func budgetFor(total, available int, pressure bool) memoryBudget {
 	available = min(total, max(0, available))
 	reserve := max(512, total/8)
 	room := min(maxGrantMiB, max(0, available-reserve))
-	if pressure {
+	reason := ""
+	switch {
+	case available == 0:
+		reason = "unavailable"
+	case room == 0:
+		reason = "reserve"
+	case pressure:
+		reason = "pressure"
 		room = 0
 	}
-	return memoryBudget{TotalMiB: total, AvailableMiB: available, ReserveMiB: reserve,
+	return memoryBudget{TotalMiB: total, AvailableMiB: available, ReserveMiB: reserve, PauseReason: reason,
 		LowMiB: room * 4 / 10, RecommendedMiB: room * 7 / 10, MaximumMiB: room}
 }
 

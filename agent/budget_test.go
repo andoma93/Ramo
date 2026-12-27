@@ -29,6 +29,26 @@ func TestBudgetHeadroom(t *testing.T) {
 	}
 }
 
+func TestBudgetPauseReasons(t *testing.T) {
+	for _, sample := range []struct {
+		available int
+		pressure  bool
+		reason    string
+		maximum   int
+	}{
+		{0, true, "unavailable", 0},
+		{2048, true, "reserve", 0},
+		{6144, true, "pressure", 0},
+		{2049, false, "", 1},
+		{6144, false, "", 4096},
+	} {
+		b := budgetFor(16384, sample.available, sample.pressure)
+		if b.PauseReason != sample.reason || b.MaximumMiB != sample.maximum {
+			t.Fatalf("unexpected budget %+v for %+v", b, sample)
+		}
+	}
+}
+
 func TestReservePressure(t *testing.T) {
 	a := newAgent(loadRecord(generate()), "")
 	a.hardware.TotalMiB = 16384

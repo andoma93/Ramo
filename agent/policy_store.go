@@ -91,6 +91,11 @@ func (d *identity) peers() map[string]bool {
 			if !paired || blocked || pin == d.fingerprint || !rule.valid() {
 				return nil
 			}
+			// Retire only old Python approvals. Preserve the pairing, blocks
+			// and all unrelated grants. The next save drops obsolete paths.
+			if rule.legacyExpert() {
+				delete(file.Access, pin)
+			}
 		}
 		if d.committed() {
 			d.access, d.protected = file.Access, true

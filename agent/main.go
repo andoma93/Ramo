@@ -44,6 +44,7 @@ type agent struct {
 	browse, offer   bool
 	limit           int
 	notice, worker  string
+	expert          string // Fixed nested app in the desktop bundle. Empty for SDK processes.
 	in              *session
 	out             []*session
 	ended           map[string]string
@@ -72,7 +73,6 @@ type session struct {
 	nextBlock   uint64
 	data        net.Conn
 	compute     *engine
-	environment string      // Only the provider's reviewed local choice. Never serialized.
 	remember    *accessRule // Commit only after the accepted worker is ready.
 	scoped      bool        // Keep all provider-side connections on the reviewed link.
 	bank        expertBank
@@ -361,7 +361,7 @@ func (a *agent) runDesktop(input io.Reader, output io.Writer) {
 		scan := bufio.NewScanner(input)
 		for scan.Scan() {
 			var c command
-			if json.Unmarshal(scan.Bytes(), &c) == nil {
+			if strictJSON(scan.Bytes(), &c) == nil {
 				a.action(c)
 			}
 		}
@@ -421,6 +421,7 @@ func main() {
 		return
 	}
 	a := newAgent(device(), workerPath)
+	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)
 }
 

@@ -30,13 +30,14 @@ struct DeviceAccess: Decodable, Equatable {
 struct MemoryBudget: Decodable, Equatable {
     static let protocolLimit = 65_536
     let availableMiB, totalMiB, lowMiB, recommendedMiB, maximumMiB, reserveMiB: Int
+    var pauseReason: String?
 
     static let unavailable = Self(availableMiB: 0, totalMiB: 0, lowMiB: 0,
                                   recommendedMiB: 0, maximumMiB: 0, reserveMiB: 0)
 
     var ceiling: Int {
-        guard availableMiB > reserveMiB, reserveMiB > 0, totalMiB >= availableMiB,
-              maximumMiB > 0 else { return 0 }
+        guard pauseReason?.isEmpty != false, availableMiB > reserveMiB, totalMiB >= availableMiB,
+              reserveMiB >= max(512, totalMiB / 8), maximumMiB > 0 else { return 0 }
         return min(maximumMiB, availableMiB - reserveMiB, Self.protocolLimit)
     }
 
@@ -45,9 +46,29 @@ struct MemoryBudget: Decodable, Equatable {
     func risk(_ amount: Int) -> Risk {
         guard ceiling > 0 else { return .unavailable }
         guard amount > 0 && amount <= ceiling else { return .exceedsLimit }
-        if amount <= lowMiB { return .low }
-        return amount <= recommendedMiB ? .moderate : .high
+        if amount > recommendedMiB { return .high }
+        return amount <= lowMiB ? .low : .moderate
     }
+
+    var pauseLabel: String {
+        switch pauseReason {
+        case "pressure": "Paused · Memory pressure"
+        case "reserve": "Paused · Low memory"
+        default: "Paused · No memory reading"
+        }
+    }
+
+    var pauseAdvice: String {
+        switch pauseReason {
+        case "pressure":
+            "macOS reports memory pressure. Wait for pressure to return to normal before sharing."
+        case "reserve":
+            "Sharing even 1 MiB would dip into this Mac’s \(Hardware.memory(reserveMiB)) reserve. Close unused apps to free memory."
+        default:
+            "Ramo cannot read available memory on this Mac. Sharing pauses until a valid reading arrives."
+        }
+    }
+
 }
 
 enum MemoryUnit: String {
@@ -131,7 +152,7 @@ enum Workload: String, Codable {
         case .memory: "Synthetic memory test"
         case .blocks: "Application data · SDK"
         case .moe: "Ramo Mini MoE v1"
-        case .qwen: "Qwen3 · 4-bit MLX expert bank"
+        case .qwen: "Qwen3 · 4-bit expert bank"
         }
     }
 
@@ -206,7 +227,7 @@ struct Session: Decodable, Identifiable {
             return adaptive ? "A synthetic CPU benchmark requests adaptive placement and \(terms)." :
                               "A synthetic CPU benchmark requests \(terms)."
         case .qwen:
-            return "An app wants to run uploaded Qwen3 experts on this Mac using \(terms). Review before allowing."
+            return "A nearby app requests \(terms) to run Qwen3 experts with Ramo’s built-in Metal helper."
         }
     }
 }
@@ -251,9 +272,8 @@ struct AgentCommand: Encodable {
     var adaptive: Bool?
     var repetitions: Int?
     var goal: ScheduleGoal?
-    // Only a local Qwen approval carries a GPU decision and interpreter folder.
+    // Only a local Qwen approval carries a GPU decision.
     var gpu: Bool?
-    var environment: String?
     var remember: Bool?
     var configID: Int?
 }
@@ -269,6 +289,23 @@ protocol AgentConnection: AnyObject {
 /// may leave the UI showing an actionable snapshot from an earlier connection.
 @MainActor
 final class AgentBridge: AgentConnection {
+    // The provider accepts only the nested native helper in the app's bundle.
+    // Recheck at approval. Starting the helper is the agent's responsibility.
+    nonisolated static func hasExpertHelper(for executable: URL?) -> Bool {
+        guard let directory = executable?.deletingLastPathComponent(), directory.isFileURL,
+              directory.lastPathComponent == "MacOS",
+              directory.deletingLastPathComponent().lastPathComponent == "Contents",
+              directory.deletingLastPathComponent().deletingLastPathComponent().pathExtension == "app" else {
+            return false
+        }
+        let contents = directory.deletingLastPathComponent().resolvingSymlinksInPath()
+        let helper = contents.appendingPathComponent("Helpers/RamoExpert.app/Contents/MacOS/ramo-expert")
+        guard helper.resolvingSymlinksInPath().path == helper.path,
+              let values = try? helper.resourceValues(forKeys: [.isRegularFileKey]),
+              values.isRegularFile == true else { return false }
+        return FileManager.default.isExecutableFile(atPath: helper.path)
+    }
+
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()

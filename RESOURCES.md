@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.9.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.10.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Choose a limit
 
@@ -17,6 +17,8 @@ The estimate is refreshed while the app runs. It is a policy based on current co
 | High risk | Above 70% through the maximum | A change in load can interrupt work |
 
 For example, with 16 GiB physical and 8 GiB available, the reserve is 2 GiB and the maximum is 6 GiB. The recommendation is 4,300 MiB. The initial setting is at most 1 GiB. A grant above that amount requires an explicit increase by the owner. Older v3 peers may reject grants above 1 GiB.
+
+On macOS, Ramo counts free pages (including speculative pages) plus the smaller of inactive and file-backed pages. This estimate excludes swap and compressed memory. It accepts a shorter kernel statistics record when all required counters are present. A missing reading, headroom at or below the reserve and macOS memory pressure have distinct pause messages.
 
 The agent checks memory again before admission and during uploads. On macOS an elevated pressure signal also blocks new grants. Linux respects visible cgroup v2 headroom. Windows takes the lower of available physical memory and available commit. Three low samples in a row or one below half the reserve stop a live grant. An upload can stop sooner. Unknown headroom prevents new grants. Recovery never starts a new session automatically.
 
@@ -38,7 +40,7 @@ The desktop uses its own device identity. A Python caller has a fresh identity b
 
 Use the [backend setup](MODELS.md#set-up-one-backend) and select a trusted local environment. The Mac app can check for a Metal device. Whether a given model can use it depends on the selected runtime, the model and available memory. On Apple silicon both CPU and GPU share host memory. On a discrete GPU the host budget does not measure free VRAM.
 
-- **MLX** requires Apple silicon and Metal for the supported model path. The Qwen3 peer experiment requires a separate model, CPU and Metal grant on the lender. It delegates one expert bank.
+- **MLX** requires Apple silicon and Metal for the supported model path. The Qwen3 peer experiment requires a separate model, CPU and Metal grant on the lender. It delegates one expert bank. Only the requester needs a separate MLX environment. The provider uses the sandboxed helper included in Ramo on Apple silicon with macOS 15 or later.
 - **GGUF** uses the CPU by default. For GPU execution install a compatible llama.cpp build. On macOS, use `-DGGML_METAL=ON` instead of `-DGGML_METAL=OFF` when building the optional dependency. In the Mac model screen enable Metal for the selected GGUF. The SDK can also request partial offload. A missing offload confirmation fails the operation.
 - **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. The Radeon RX 580 has not been tested.
 

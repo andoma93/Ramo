@@ -350,36 +350,57 @@ struct ModelTests {
 
     @MainActor static func expertTests() throws {
         let files = FileManager.default
-        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try files.createDirectory(at: folder.appendingPathComponent("bin"), withIntermediateDirectories: true)
-        defer { try? files.removeItem(at: folder) }
-        let python = folder.appendingPathComponent("bin/python")
-        try files.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
-        let config = folder.appendingPathComponent("pyvenv.cfg")
+        let bundle = files.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        let directory = bundle.appendingPathComponent("Contents/MacOS")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: bundle) }
+        let executable = directory.appendingPathComponent("Ramo")
+        let helper = bundle.appendingPathComponent("Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert")
+        try files.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func installed() -> Bool { AgentBridge.hasExpertHelper(for: executable) }
+        precondition(!installed() && !AgentBridge.hasExpertHelper(for: nil))
+        try files.createSymbolicLink(at: helper, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
+        precondition(!installed())
+        try files.removeItem(at: helper)
+        try Data().write(to: helper)
+        precondition(!installed())
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        precondition(installed())
+        precondition(!AgentBridge.hasExpertHelper(for: bundle.appendingPathComponent("Ramo")))
 
         var unlocked = true
         var memory = 1024
         let agent = FakeAgent()
-        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory }, metalName: "Test")
+        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory },
+                                   metalName: "Test", macOSMajor: 15, expertHelperAvailable: installed)
         model.start(monitorSystem: false)
         defer { model.stop() }
         let update = agent.receive!
         let request = session("bank", "pending", mib: 512, workload: .qwen)
         let approved = ComputeConsent(cpu: true, model: true, gpu: true)
         func grant(_ target: Session, compared: Bool = true) {
-            model.allow(target, mib: 384, seconds: 120, compared: compared, permissions: approved, environment: folder)
+            model.allow(target, mib: 384, seconds: 120, compared: compared, permissions: approved)
+        }
+        precondition(model.expertIssue == nil)
+        for (metal, version, phrase) in [("Test", 14, "macOS 15"), (nil, 15, "Metal")] {
+            let blockedAgent = FakeAgent()
+            let unsupported = DiscoveryModel(agent: blockedAgent, canApprove: { true }, availableMiB: { 1024 },
+                                             metalName: metal, macOSMajor: version, expertHelperAvailable: installed)
+            unsupported.start(monitorSystem: false)
+            blockedAgent.receive!(screen(request, limit: 512, persistent: true))
+            precondition(!unsupported.canRemember(request))
+            unsupported.allow(request, mib: 384, seconds: 120, compared: true, permissions: approved)
+            precondition(blockedAgent.commands.isEmpty && unsupported.notice.contains(phrase))
+            unsupported.stop()
         }
         precondition(request.workload.notificationTitle.contains("Metal") && request.notificationBody.contains("Qwen3"))
         precondition(!approved.allows(.moe, adaptive: false) && !approved.allows(.qwen, adaptive: true))
         update(screen(request, limit: 512))
         model.request("a", link: "", mib: 512, seconds: 600, workload: .qwen, permissions: approved)
         model.manual("10.2.3.4", port: 12, on: "wifi", mib: 512, seconds: 600, workload: .qwen, permissions: approved)
-        grant(request) // No pyvenv.cfg.
-        try Data().write(to: config)
-        precondition(LocalModelRunner.interpreter(in: folder) == python)
+        model.allow(request, mib: 384, seconds: 120, compared: true)
         grant(request, compared: false)
-        model.allow(request, mib: 384, seconds: 120, compared: true, permissions: approved)
-        model.allow(request, mib: 383, seconds: 120, compared: true, permissions: approved, environment: folder)
+        model.allow(request, mib: 383, seconds: 120, compared: true, permissions: approved)
         model.setLocalRunActive(true)
         grant(request)
         model.setLocalRunActive(false)
@@ -394,11 +415,13 @@ struct ModelTests {
         for invalid in [ComputeConsent(cpu: true, model: true), ComputeConsent(cpu: true, gpu: true),
                         ComputeConsent(model: true, gpu: true),
                         ComputeConsent(cpu: true, model: true, adaptive: true, gpu: true)] {
-            model.allow(known, mib: 384, seconds: 120, compared: false, permissions: invalid, environment: folder)
+            model.allow(known, mib: 384, seconds: 120, compared: false, permissions: invalid)
         }
-        try files.removeItem(at: python)
+        try files.removeItem(at: helper)
         grant(known)
-        try files.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
+        precondition(agent.commands.isEmpty && model.notice.contains("built-in Metal helper"))
+        try Data().write(to: helper)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
         memory = 895
         grant(known)
         precondition(agent.commands.isEmpty && model.notice.contains("512 MiB"))
@@ -410,7 +433,12 @@ struct ModelTests {
                      json["mib"] as? Int == 384 && json["seconds"] as? Int == 120 &&
                      json["cpu"] as? Bool == true && json["gpu"] as? Bool == true &&
                      json["model"] as? Bool == true && json["adaptive"] as? Bool == false &&
-                     json["environment"] as? String == folder.path)
+                     json["environment"] == nil && json["remember"] as? Bool == false)
+        update(screen(request, limit: 512, persistent: true))
+        model.allow(request, mib: 384, seconds: 120, compared: false, permissions: approved, remember: true)
+        model.allow(request, mib: 384, seconds: 120, compared: true, permissions: approved, remember: true)
+        let remembered = agent.take("allow")
+        precondition(remembered.remember == true && remembered.gpu == true && remembered.workload == .qwen)
         let active = session("bank", "active", mib: 384, workload: .qwen)
         update(screen(active, limit: 512))
         grant(known)
@@ -418,17 +446,16 @@ struct ModelTests {
         model.schedule(active, goal: .speed)
         model.close(active)
         let close = agent.take("close")
-        precondition(close.id == active.id && close.environment == nil && close.gpu == nil)
+        precondition(close.id == active.id && close.gpu == nil)
         let memoryRequest = session("memory", "pending")
         update(screen(memoryRequest))
-        model.allow(memoryRequest, mib: 64, seconds: 60, compared: true, environment: folder)
         model.allow(memoryRequest, mib: 64, seconds: 60, compared: true)
         let memoryGrant = agent.take("allow")
-        precondition(memoryGrant.environment == nil && memoryGrant.gpu == nil)
+        precondition(memoryGrant.gpu == nil)
         update(screen(known, limit: 512))
         model.reset()
         grant(known)
-        precondition(agent.take("reset").environment == nil)
+        precondition(agent.take("reset").gpu == nil)
     }
 
     @MainActor static func budgetTests() {
@@ -491,6 +518,36 @@ struct ModelTests {
             model.setLimit(1)
         }
         precondition(agent.commands.isEmpty)
+        let small = MemoryBudget(availableMiB: 513, totalMiB: 4096, lowMiB: 0, recommendedMiB: 0,
+                                 maximumMiB: 1, reserveMiB: 512)
+        precondition(small.risk(1) == .high && small.risk(2) == .exceedsLimit)
+        for (reason, phrase) in [("pressure", "memory pressure"), ("reserve", "1 MiB"), ("unavailable", "cannot read")] {
+            var paused = small
+            paused.pauseReason = reason
+            update(screen(request, budget: paused))
+            precondition(model.grantLimit(request) == 0)
+            model.allow(request, mib: 1, seconds: 60, compared: false)
+            precondition(model.notice.contains(phrase) && agent.commands.isEmpty)
+        }
+        update(screen(request, budget: small))
+        precondition(model.grantLimit(request) == 1)
+        available = 513
+        model.allow(request, mib: 2, seconds: 60, compared: false) // Never silently reduce a requested amount.
+        available = 512
+        model.allow(request, mib: 1, seconds: 60, compared: false)
+        precondition(agent.commands.isEmpty)
+        available = 513
+        model.allow(request, mib: 1, seconds: 60, compared: false)
+        precondition(agent.take("allow").mib == 1)
+
+        let normal = MemoryBudget(availableMiB: 6144, totalMiB: 16384, lowMiB: 1638,
+                                  recommendedMiB: 2867, maximumMiB: 4096, reserveMiB: 2048)
+        available = 6144
+        let single = session("small", "pending", known: true, mib: 1, workload: .blocks)
+        update(screen(single, limit: 1, budget: normal))
+        precondition(model.grantLimit(single) == 1 && model.budget.risk(1) == .low)
+        model.allow(single, mib: 1, seconds: 60, compared: false)
+        precondition(agent.take("allow").mib == 1)
     }
 
     @MainActor static func accessTests() throws {
@@ -598,7 +655,8 @@ struct ModelTests {
          "links":[],"peers":[],"limit":1024,"incoming":null,"notice":"",
          "known":[{"fingerprint":"\(peerKey)","blocked":false,
                    "access":{"workload":"moe","adaptive":false,"mib":2048,"seconds":100,"link":"first"}}],
-         "budget":{"totalMiB":16384,"availableMiB":2048,"reserveMiB":2048,"lowMiB":0,"recommendedMiB":0,"maximumMiB":0},
+         "budget":{"totalMiB":16384,"availableMiB":2048,"reserveMiB":2048,"lowMiB":0,"recommendedMiB":0,"maximumMiB":0,
+                   "pauseReason":"pressure"},
          "hardware":{"os":"darwin","arch":"arm64","cpu":"","threads":8,"totalMiB":16384,"availableMiB":2048,"gpu":""},
          "outgoings":[{"id":"job","state":"active","fingerprint":"\(peerKey)","known":true,
          "mib":16,"seconds":100,"remaining":70,"used":0,"progress":100,"route":"first","reason":"",
@@ -611,6 +669,7 @@ struct ModelTests {
         precondition(snapshot.hardware?.system == "macOS" && snapshot.hardware?.threads == 8)
         precondition(Hardware.memory(snapshot.hardware?.totalMiB) == "16 GiB")
         precondition(snapshot.budget?.ceiling == 0 && snapshot.budget?.reserveMiB == 2048)
+        precondition(snapshot.budget?.pauseReason == "pressure")
         precondition(snapshot.known.first?.access == DeviceAccess(workload: .moe, adaptive: false, mib: 2048,
                                                                 seconds: 100, link: "first"))
         let provider = snapshot.outgoings[0]

@@ -62,15 +62,18 @@ func TestTrainedExpertStorage(t *testing.T) {
 		plan = "storage"
 	}
 	approval := command{Op: "allow", Workload: "blocks", Mib: 384, Seconds: 600}
+	var expert string
 	switch plan {
 	case "storage", "cache", "prefetch":
 	case "remote", "paired":
-		python := os.Getenv("RAMO_SDK_PYTHON")
 		approval.Workload = "qwen"
 		approval.Cpu, approval.Gpu, approval.Model = true, true, true
-		approval.Environment = filepath.Dir(filepath.Dir(python))
-		if _, ok := expertInterpreter(approval.Environment); !ok || filepath.Base(filepath.Dir(python)) != "bin" {
-			t.Fatal("remote requires an installed SDK virtual environment")
+		expert = os.Getenv("RAMO_TEST_EXPERT")
+		if expert == "" {
+			t.Skip("Set RAMO_TEST_EXPERT to the installed ramo-expert for remote and paired trials.")
+		}
+		if !validExpertHelper(expert) {
+			t.Fatal("expected an absolute, local, non-symlink RAMO_TEST_EXPERT on macOS 15 or later")
 		}
 	default:
 		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch, remote or paired")
@@ -106,6 +109,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 	}
 	pin := out.Text()
 	p := testAgent(t)
+	p.expert = expert
 	p.action(command{Op: "configure", Offer: true, Links: []string{link}, Limit: 384})
 	s := p.snapshot()
 	if !s.Offer || s.Persistent || s.Browse || s.Fingerprint == pin ||

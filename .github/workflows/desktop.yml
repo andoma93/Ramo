@@ -74,6 +74,10 @@ jobs:
         if: runner.os == 'macOS'
         run: sh macOS/test.sh
 
+      - name: Build and verify the sandboxed Apple silicon expert helper
+        if: runner.os == 'macOS'
+        run: sh macOS/expert.sh dist/Ramo.app
+
       - name: Build the desktop agent
         working-directory: agent
         run: go build -trimpath -buildvcs=false -ldflags='-s -w' -o ../dist/ramo-agent${{ matrix.exe }} .

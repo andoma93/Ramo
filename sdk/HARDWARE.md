@@ -1,6 +1,6 @@
 # Local GGUF hardware trial
 
-Use one trusted local GGUF, the matching Ramo agent, and a Python environment with this SDK and a GPU-enabled build of `llama-cpp-python` 0.3.38. The trial uses local model workers. It never selects a link, browses for peers or downloads weights. Both consent flags are required.
+Run everything on the computer being measured. Use one trusted local GGUF, the matching Ramo agent and a Python environment with this SDK and a GPU-enabled build of `llama-cpp-python` 0.3.38. The trial uses local model workers. It never selects a link, browses for peers or downloads weights. Both consent flags are required.
 
 Set `GGUF_FILE` and `RAMO_AGENT` to the local files. Run this from the checkout root. For an installed SDK, omit `PYTHONPATH=sdk`. Choose fewer partial layers than the model can offload.
 

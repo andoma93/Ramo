@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 struct HardwareRows: View {
@@ -127,15 +126,17 @@ private struct Limits: View {
             TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
             Text("sec")
         }
-        HStack {
-            Text(maxMiB < minMiB ? "This request needs at least \(minMiB) MiB. The current limit is too low." :
-                    "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
-            if unit == .gib, let amount = unit.parse(draft) {
-                Spacer()
-                Text("\(amount) MiB").monospacedDigit()
+        if maxMiB > 0 {
+            HStack {
+                Text(maxMiB < minMiB ? "This request needs at least \(minMiB) MiB. The current limit is too low." :
+                        "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
+                if unit == .gib, let amount = unit.parse(draft) {
+                    Spacer()
+                    Text("\(amount) MiB").monospacedDigit()
+                }
             }
+            .font(.callout).foregroundStyle(.secondary)
         }
-        .font(.callout).foregroundStyle(.secondary)
     }
 }
 
@@ -146,7 +147,7 @@ private struct RiskLabel: View {
     var body: some View {
         Group {
             if budget.ceiling == 0 {
-                Label("Sharing unavailable", systemImage: "pause.circle").foregroundStyle(.secondary)
+                Label(budget.pauseLabel, systemImage: "pause.circle").foregroundStyle(.secondary)
             } else if let amount {
                 switch budget.risk(amount) {
                 case .low:
@@ -178,7 +179,7 @@ private struct AccessSummary: View {
             if access.workload == .moe {
                 Text(access.adaptive ? "CPU · Adaptive placement" : "CPU · Fixed placement")
             } else if access.workload == .qwen {
-                Text("CPU and Metal GPU · Uses the saved local Python environment")
+                Text("CPU and Metal GPU · Built-in helper · In-memory expert bank")
             }
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -214,57 +215,21 @@ private struct ComputeChecks: View {
     }
 }
 
-@MainActor
 private struct QwenChecks: View {
-    @ObservedObject var model: DiscoveryModel
-    let session: Session
-    @Binding var environment: URL?
     @Binding var permissions: ComputeConsent
-    @State private var chooser: NSOpenPanel?
-    @State private var invalidFolder = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("Select a trusted local Python environment with Ramo SDK 0.9.0 and MLX. The folder path stays on this Mac.")
-                .font(.callout).foregroundStyle(.secondary)
-            HStack {
-                Button("Choose environment…", action: choose)
-                if let environment {
-                    Text(verbatim: environment.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                        .help(environment.path)
-                }
+            Label("Ramo’s built-in Metal helper processes the bank in memory. The requester sends no executable code. No local files or setup are needed.",
+                  systemImage: "checkmark.shield")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("Run the uploaded Qwen3 4-bit experts", isOn: $permissions.model)
+            HStack(spacing: 20) {
+                Toggle("Allow CPU", isOn: $permissions.cpu)
+                Toggle("Allow Metal GPU", isOn: $permissions.gpu)
             }
-            if invalidFolder {
-                Text("Choose a local folder with pyvenv.cfg and executable bin/python.")
-                    .font(.callout).foregroundStyle(.orange)
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Run uploaded Qwen3 4-bit MLX experts", isOn: $permissions.model)
-                HStack(spacing: 20) {
-                    Toggle("Allow CPU", isOn: $permissions.cpu)
-                    Toggle("Allow Metal GPU", isOn: $permissions.gpu)
-                }
-            }
-            .toggleStyle(.checkbox).disabled(environment == nil)
         }
-        .disabled(!session.matches(model.pending))
-        .onChange(of: model.pending?.reviewKey) { _, key in
-            if key != session.reviewKey { chooser?.cancel(nil) }
-        }
-        .onDisappear { chooser?.cancel(nil) }
-    }
-
-    private func choose() {
-        guard session.matches(model.pending), let window = NSApp.keyWindow, chooser == nil else { return }
-        let panel = LocalModelRunner.selectionPanel(environment: true, folder: true)
-        chooser = panel
-        panel.beginSheetModal(for: window) { response in
-            chooser = nil
-            guard response == .OK, session.matches(model.pending), let url = panel.url else { return }
-            permissions = ComputeConsent()
-            invalidFolder = LocalModelRunner.interpreter(in: url) == nil
-            environment = invalidFolder ? nil : url
-        }
+        .toggleStyle(.checkbox)
     }
 }
 
@@ -275,7 +240,6 @@ struct SessionCard: View {
     let incoming: Bool
     @State private var compared = false
     @State private var permissions = ComputeConsent()
-    @State private var environment: URL?
     @State private var remember = false
     @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
@@ -287,8 +251,7 @@ struct SessionCard: View {
         self.model = model
         self.session = session
         self.incoming = incoming
-        let cap = model.grantLimit(session)
-        _draft = State(initialValue: String(cap > 0 ? cap : min(session.mib, model.sharingLimit ?? 0)))
+        _draft = State(initialValue: String(session.mib))
         _seconds = State(initialValue: String(session.seconds))
     }
 
@@ -377,7 +340,7 @@ struct SessionCard: View {
                     MeasuredLinks(model: model, metrics: metrics)
                 }
                 if session.workload == .qwen {
-                    Text("\(session.used.formatted()) bytes of weights reserved · \(session.mib) MiB grant plus Python and MLX overhead")
+                    Text("\(session.used.formatted()) bytes of weights reserved · \(session.mib) MiB grant plus helper and Metal overhead")
                         .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                 } else if session.workload == .moe {
                     Text("\(session.mib) MiB compute budget. Process overhead can use additional memory.")
@@ -391,7 +354,7 @@ struct SessionCard: View {
                         .help("Current resident memory of the local worker, including runtime overhead. Sampled locally and never sent to the requester.")
                 }
                 if session.state == "testing" {
-                    let task = session.workload == .qwen ? "MLX computation" :
+                    let task = session.workload == .qwen ? "Metal computation" :
                         (session.workload == .moe ? "CPU workload" : "Testing memory")
                     if session.progress == 0 {
                         ProgressView("\(task) in progress…").controlSize(.small)
@@ -409,13 +372,13 @@ struct SessionCard: View {
             }
             if pending {
                 if session.workload == .qwen {
-                    if !model.hasMetal {
-                        Text("MLX requires a Metal device on Apple silicon. This Mac cannot run this request.")
-                            .foregroundStyle(.orange)
+                    if let issue = model.expertIssue {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     } else if session.adaptive {
                         Text("Adaptive placement is unavailable. Decline this request.").foregroundStyle(.orange)
                     } else {
-                        QwenChecks(model: model, session: session, environment: $environment, permissions: $permissions)
+                        QwenChecks(permissions: $permissions).disabled(!session.matches(model.pending))
                     }
                 }
                 Label("Approval shares this Mac’s operating system, architecture, memory tier and logical CPU count with the requester.",
@@ -428,7 +391,8 @@ struct SessionCard: View {
                 HStack {
                     RiskLabel(budget: model.budget, amount: unit.parse(draft))
                     Spacer()
-                    let suggestion = min(model.budget.recommendedMiB, model.grantLimit(session))
+                    let suggested = max(session.workload.minimumMiB, model.budget.recommendedMiB)
+                    let suggestion = min(suggested, model.grantLimit(session))
                     if suggestion >= session.workload.minimumMiB && (amount ?? Int.max) > suggestion {
                         Button("Use \(Hardware.memory(suggestion))") { draft = unit.format(suggestion) }
                             .buttonStyle(.link)
@@ -436,8 +400,11 @@ struct SessionCard: View {
                 }
                 Text("Available \(Hardware.memory(model.budget.availableMiB)) · Host reserve \(Hardware.memory(model.budget.reserveMiB))")
                     .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                if model.budget.ceiling == 0 {
+                    Text(model.budget.pauseAdvice).font(.callout).foregroundStyle(.orange)
+                }
                 if session.workload == .qwen {
-                    Text("Python and MLX can use additional memory.")
+                    Text("The helper and Metal buffers can use additional memory.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 accessOptions
@@ -454,8 +421,10 @@ struct SessionCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: draft) { _, _ in remember = false }
         .onChange(of: seconds) { _, _ in remember = false }
-        .onChange(of: environment) { _, _ in remember = false }
         .onChange(of: model.canRemember(session)) { _, allowed in if !allowed { remember = false } }
+        .onChange(of: pending && session.workload == .qwen ? model.expertIssue : nil) { _, issue in
+            if issue != nil { permissions = ComputeConsent() }
+        }
     }
 
     @ViewBuilder private var accessOptions: some View {
@@ -515,7 +484,7 @@ struct SessionCard: View {
                 Text("This Mac runs one bank at a time, up to 324 MiB of weights each. It receives selected expert IDs, scores and activations. These can reveal private information even though the SDK keeps prompt text on the requester’s device.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                Text("CPU and Metal GPU · Uploaded weights and derived inputs")
+                Text("Built-in Metal helper · CPU and GPU · In-memory weights and derived inputs")
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .moe:
@@ -555,13 +524,13 @@ struct SessionCard: View {
                     Button(remember ? "Allow until revoked" : (reduced ? "Offer less once" : "Allow once")) {
                         if let amount, let duration {
                             model.allow(session, mib: amount, seconds: duration, compared: compared,
-                                        permissions: permissions, environment: environment, remember: remember)
+                                        permissions: permissions, remember: remember)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(amount == nil || duration == nil || mustCompare || !session.matches(model.pending) ||
                               model.localRunActive || (remember && !model.canRemember(session)) ||
-                              (session.workload == .qwen && (environment == nil || !model.hasMetal)) ||
+                              (session.workload == .qwen && model.expertIssue != nil) ||
                               !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
                     Button("Confirm & request") { model.confirm(session, compared: compared) }
@@ -656,7 +625,7 @@ struct QuotaSheet: View {
     private var valid: Bool { model.ready && (amount ?? Int.max) <= budget.ceiling }
 
     private var advice: String {
-        guard budget.ceiling > 0 else { return "Sharing pauses when memory is low, unavailable or under pressure." }
+        guard budget.ceiling > 0 else { return budget.pauseAdvice }
         guard let amount else { return "Enter 1 MiB to 64 GiB. Fractional GiB are rounded down to whole MiB." }
         switch budget.risk(amount) {
         case .unavailable, .exceedsLimit: return "Reduce the amount to keep enough memory for this Mac."
@@ -724,7 +693,7 @@ struct QuotaSheet: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(advice).fontWeight(.medium)
-                Text("This limit caps each grant. Ramo keeps one eighth of RAM or 512 MiB available for this Mac, whichever is larger. The recommendation uses 70% of the remaining budget.")
+                Text("Ramo reserves one eighth of RAM for this Mac, with a minimum of 512 MiB. The recommendation uses 70% of the remaining budget. Amounts above it carry higher risk.")
                     .font(.callout).foregroundStyle(.secondary)
                 if model.hasSessions { Text("Changing this limit ends all sessions.").foregroundStyle(.orange) }
             }

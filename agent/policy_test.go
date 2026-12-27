@@ -183,7 +183,6 @@ func TestPolicyLegacyAndRollback(t *testing.T) {
 
 func TestPolicyIdentityAndScopePrivacy(t *testing.T) {
 	c := expertCommand("allow", "")
-	c.Environment = filepath.Join(t.TempDir(), "owner-private")
 	d, pin := policyWithGrant(t, c)
 	a := newAgent(d, "")
 	v := a.snapshot()
@@ -197,12 +196,12 @@ func TestPolicyIdentityAndScopePrivacy(t *testing.T) {
 	defer a.in.cancel()
 	a.in.Workload, a.in.State = "qwen", "pending"
 	allow, ok := a.savedApprovalLocked(a.in)
-	if !ok || !allow.Gpu || allow.Environment != c.Environment {
+	if !ok || !allow.Gpu || !allow.Cpu || !allow.Model || a.me.access[pin].Revision == revision("qwen") {
 		t.Fatal("saved local approval missing")
 	}
 	a.approveLocked(a.in, allow, true)
 	if a.in.State != "pending" {
-		t.Fatal("missing local environment allowed")
+		t.Fatal("missing bundled worker allowed")
 	}
 	other := loadRecord(generate())
 	other.path = d.path
@@ -211,6 +210,53 @@ func TestPolicyIdentityAndScopePrivacy(t *testing.T) {
 	}
 	if strictJSON([]byte(`{"op":"request","remember":true}`), &packet{}) == nil {
 		t.Fatal("peer selected the local persistence setting")
+	}
+}
+
+func TestPolicyRetiresOnlyPythonApprovals(t *testing.T) {
+	d := policyOwner(t)
+	db := d.peers()
+	old := loadRecord(generate()).fingerprint
+	storage := loadRecord(generate()).fingerprint
+	blocked := loadRecord(generate()).fingerprint
+	db[old], db[storage], db[blocked] = false, false, true
+	legacy := ruleFor(expertCommand("allow", ""), "test")
+	legacy.Revision = "qwen3-mlx-q4-v1"
+	legacy.LegacyEnvironment = filepath.Join(t.TempDir(), "owner-private")
+	d.access[old] = legacy
+	d.access[storage] = ruleFor(workload("allow", "blocks", "", 16, false), "test")
+	if !d.save(db) {
+		t.Fatal("cannot create previous-version decisions")
+	}
+	a := newAgent(d, "")
+	if len(a.known) != 3 || a.known[old] || !a.known[blocked] ||
+		len(a.me.access) != 1 || a.me.access[storage] != d.access[storage] {
+		t.Fatal("legacy approval survived or unrelated permissions changed")
+	}
+	a.offer, a.enabled["test"] = true, true
+	s := a.newSession(old, "test", 384, 120)
+	defer s.cancel()
+	s.Workload, s.State = "qwen", "pending"
+	if _, ok := a.savedApprovalLocked(s); ok {
+		t.Fatal("legacy Python consent authorized the native helper")
+	}
+	store := a.newSession(storage, "test", 16, 120)
+	defer store.cancel()
+	store.Workload, store.State = "blocks", "pending"
+	if _, ok := a.savedApprovalLocked(store); !ok {
+		t.Fatal("storage approval no longer applies")
+	}
+	a.me.access[old] = legacy
+	if _, ok := a.savedApprovalLocked(s); ok {
+		t.Fatal("old backend revision still authorized")
+	}
+	delete(a.me.access, old)
+	if !a.me.save(a.known) {
+		t.Fatal("could not save updated permissions")
+	}
+	raw, err := os.ReadFile(d.path)
+	if err != nil || bytes.Contains(raw, []byte("owner-private")) || bytes.Contains(raw, []byte("environment")) {
+		t.Fatal("obsolete worker path persisted")
 	}
 }
 

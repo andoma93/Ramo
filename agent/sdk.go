@@ -107,7 +107,7 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.Environment != "" || c.Remember {
+	if c.Remember {
 		return errWorkload
 	}
 	switch c.Op {

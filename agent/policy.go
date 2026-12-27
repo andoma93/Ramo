@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// Only these fields are visible to the desktop. The environment is an
-// owner-local choice and never goes into a snapshot or a peer packet.
+// Only these fields are visible to the desktop.
 type accessView struct {
 	Workload string `json:"workload"`
 	Adaptive bool   `json:"adaptive"`
@@ -18,23 +17,39 @@ type accessView struct {
 
 type accessRule struct {
 	accessView
-	Model       bool   `json:"model"`
-	Cpu         bool   `json:"cpu"`
-	Gpu         bool   `json:"gpu"`
-	Revision    string `json:"revision"`
-	Environment string `json:"environment,omitempty"`
+	Model    bool   `json:"model"`
+	Cpu      bool   `json:"cpu"`
+	Gpu      bool   `json:"gpu"`
+	Revision string `json:"revision"`
+	// Read only to recognize and retire approvals for the previous worker.
+	LegacyEnvironment string `json:"environment,omitempty"`
+}
+
+// Changing the execution backend requires new owner consent. The on-wire
+// revision stays unchanged because the tensor layouts have not changed.
+func policyRevision(workload string) string {
+	if workload == "qwen" {
+		return revision(workload) + "+bundled-v1"
+	}
+	return revision(workload)
 }
 
 func ruleFor(c command, link string) accessRule {
 	return accessRule{
 		accessView: accessView{Workload: c.Workload, Adaptive: c.Adaptive, Mib: c.Mib, Seconds: c.Seconds, Link: link},
-		Model:      c.Model, Cpu: c.Cpu, Gpu: c.Gpu, Revision: revision(c.Workload), Environment: c.Environment,
+		Model:      c.Model, Cpu: c.Cpu, Gpu: c.Gpu, Revision: policyRevision(c.Workload),
 	}
 }
 
 func (r accessRule) approval() command {
 	return command{Op: "allow", Workload: r.Workload, Adaptive: r.Adaptive, Mib: r.Mib, Seconds: r.Seconds,
-		Model: r.Model, Cpu: r.Cpu, Gpu: r.Gpu, Environment: r.Environment}
+		Model: r.Model, Cpu: r.Cpu, Gpu: r.Gpu}
+}
+
+func (r accessRule) legacyExpert() bool {
+	return r.Workload == "qwen" && r.Revision == revision("qwen") &&
+		filepath.IsAbs(r.LegacyEnvironment) && !strings.HasPrefix(r.LegacyEnvironment, "//") &&
+		!strings.ContainsRune(r.LegacyEnvironment, 0)
 }
 
 func (r accessRule) valid() bool {
@@ -42,11 +57,7 @@ func (r accessRule) valid() bool {
 		len(r.Link) == 0 || len(r.Link) > 1024 || strings.ContainsAny(r.Link, "\x00\r\n") {
 		return false
 	}
-	if r.Workload == "qwen" {
-		return filepath.IsAbs(r.Environment) && !strings.HasPrefix(r.Environment, "//") &&
-			!strings.ContainsRune(r.Environment, 0)
-	}
-	return r.Environment == ""
+	return r.LegacyEnvironment == "" || r.legacyExpert()
 }
 
 func (s *session) allowsLink(link string) bool {
@@ -60,7 +71,7 @@ func (a *agent) savedApprovalLocked(s *session) (command, bool) {
 	blocked, paired := a.known[s.Fingerprint]
 	if !found || !paired || blocked || a.accessError != "" || !a.offer || !a.enabled[s.controlLink] || a.me.path == "" ||
 		!r.valid() || s.Workload != r.Workload || s.Adaptive != r.Adaptive || s.controlLink != r.Link ||
-		r.Revision != revision(s.Workload) || s.Mib > r.Mib || s.Seconds > r.Seconds || !a.me.current() {
+		r.Revision != policyRevision(s.Workload) || s.Mib > r.Mib || s.Seconds > r.Seconds || !a.me.current() {
 		return command{}, false
 	}
 	c := r.approval()
@@ -75,11 +86,9 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 		a.notice = "Choose limits within the request and your local quota."
 		return
 	}
-	if s.Workload == "qwen" {
-		if _, ok := expertInterpreter(c.Environment); !ok {
-			a.notice = "Select a local Python virtual environment with the installed MLX worker."
-			return
-		}
+	if s.Workload == "qwen" && !validExpertHelper(a.expert) {
+		a.notice = "The bundled expert worker is unavailable. Use the complete Ramo app on Apple silicon with macOS 15 or later."
+		return
 	}
 	rule := ruleFor(c, s.controlLink)
 	if c.Remember && (a.accessError != "" || a.me.path == "" || !rule.valid() || !a.me.current()) {
@@ -92,9 +101,6 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 	}
 	if c.Remember {
 		s.remember = &rule
-	}
-	if s.Workload == "qwen" {
-		s.environment = c.Environment
 	}
 	s.Automatic, s.scoped = automatic, automatic || c.Remember
 	s.Mib, s.Seconds = c.Mib, c.Seconds

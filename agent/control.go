@@ -89,7 +89,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		send(c, packet{Op: "identity", Run: a.run})
 	case "request":
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
-			(p.Workload == "qwen" && !expertSupported) || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
+			a.in != nil || time.Since(a.lastPrompt) < 3*time.Second || (p.Workload == "qwen" && !validExpertHelper(a.expert)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
