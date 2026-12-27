@@ -23,7 +23,7 @@ class Terminal(io.StringIO):
 class SimulatedAgent(Fake):
     def __init__(self):
         super().__init__()
-        self.persistent = False
+        self.persistent = True
         self.main_grants = self.reads = 0
         self.restart = None
         self.final_reason = "The other peer declined or stopped sharing."
@@ -93,7 +93,7 @@ class PeerTrialTests(unittest.TestCase):
     def test_complete_discovery_trial_and_redacted_report(self):
         with patch.object(peer_trial, "SIZE", 4 * MIB):
             self.assertEqual(self.trial(), 0, self.errors.getvalue())
-        self.agent.assert_called_once_with(None)
+        self.agent.assert_called_once_with(None, persistent=True)
         self.assertEqual(self.checked, 4)
         self.assertTrue(self.fake.closed)
         self.assertFalse(self.fake.rows)

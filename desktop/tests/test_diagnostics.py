@@ -11,7 +11,43 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("The desktop requires Python with Tk.") from exc
 
-from ramo import Budget, Desktop, hardware_summary, memory_size, metric_rows, permission_prompt, schedule_command
+from ramo import Budget, Desktop, hardware_summary, memory_size, metric_rows, peer_row, permission_prompt, schedule_command
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_metadata_and_protocol_compatibility_are_separate(self):
+        peer = dict(id="one", name="Ramo Demo", links=["demo"], compatible=True, available=True, protocolVersion="3")
+        self.assertEqual(peer_row(peer), ("one", ("Ramo Demo", "—", "—", "v3 · Compatible", "demo")))
+        updated = dict(peer, appVersion="0.22.0", os="macOS", osVersion="27.0")
+        self.assertEqual(peer_row(updated)[1][1:3], ("0.22.0", "macOS 27.0"))
+        other = dict(updated, protocolVersion="4", compatible=False)
+        self.assertIn("v4 · Incompatible", peer_row(other)[1])
+        self.assertIn("Offline", peer_row(dict(peer, available=False))[1])
+
+    def test_stale_selection_cannot_start_an_incompatible_request(self):
+        app = object.__new__(Desktop)
+        app.peers = Mock()
+        app.peers.selection.return_value = ("selected",)
+        peer = dict(id="selected", compatible=True, available=True)
+        app.peer_rows = [peer]
+        self.assertIs(app.selected_peer(), peer)
+        for change in (dict(compatible=False), dict(compatible=None), dict(available=False), dict(id="other")):
+            app.peer_rows = [dict(peer, **change)]
+            self.assertIsNone(app.selected_peer())
+
+    def test_restore_runs_once_only_on_an_unlocked_safe_start(self):
+        for reason in ("", "Locked"):
+            app = object.__new__(Desktop)
+            app.poll, app.watch, app.agent, app.guard = Mock(), Mock(), Mock(), Mock()
+            app.ended, app.blocked, app.awaiting, app.config_id = False, "", "", 0
+            app.update_settings, app.refresh_cluster, app.clear_selection = Mock(), Mock(), Mock()
+            app.summary, app.show_notice = Mock(), Mock()
+            app.guard.check.return_value = reason
+            app.start()
+            app.agent.send.assert_called_once_with(dict(op="reset", configID=1) if reason else dict(op="restore"))
+            app.guard.check.assert_called_once_with()
+            app.poll.assert_called_once_with()
+            app.watch.assert_called_once_with()
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -91,10 +127,11 @@ class PermissionTests(unittest.TestCase):
         cmd = dict(self.command, trust=True)
         prompt = permission_prompt(dict(self.pending, requestedUnlimited=True), cmd)
         for text in ("BC01" * 16, "128 MiB", "No time limit", "RAM", "CPU", "adaptive",
-                     "every link", "survives restarts", "Revoke access"):
+                     "every link", "survives restarts", "Revoke access", "Offer memory"):
             self.assertIn("".join(text.split()), "".join(prompt.split()))
         self.assertNotIn("60 s", prompt)
         self.assertIn("60 s", permission_prompt(self.pending, cmd))
+        self.assertIn("separate from the desktop app", permission_prompt(dict(self.pending, caller="sdk"), cmd))
 
     def test_promotion_rechecks_selection_and_saved_permission_after_prompt(self):
         key = self.pending["fingerprint"]
@@ -126,7 +163,7 @@ class PermissionTests(unittest.TestCase):
     def test_stale_dialog_never_authorizes_a_changed_request(self):
         for change in (dict(id="new"), dict(route="radio"), dict(fingerprint="ab01" * 16),
                        dict(state="active"), dict(seconds=50), dict(workload="blocks"), dict(adaptive=False),
-                       dict(requestedUnlimited=True), dict(unlimited=True), dict(trusted=True)):
+                       dict(requestedUnlimited=True), dict(unlimited=True), dict(trusted=True), dict(caller="temporary")):
             self.app.state["incoming"] = dict(self.pending, **change)
             with self.assertRaises(ValueError):
                 self.app.approve(self.pending, self.command)

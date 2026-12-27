@@ -182,8 +182,8 @@ private struct TrustScope: View {
             Label("Automatic access to all current Ramo workloads", systemImage: "checkmark.shield")
                 .fontWeight(.semibold).foregroundStyle(.tint)
             Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
-            Text("While you offer memory, this computer can use any enabled network within your live sharing limit. It can request sessions with no time limit.")
-            Text("Trust stays in effect across restarts until you revoke it.").fontWeight(.medium)
+            Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
+            Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
@@ -296,7 +296,7 @@ struct SessionCard: View {
     }
 
     private var pending: Bool { incoming && session.state == "pending" }
-    private var verify: Bool { !incoming && session.state == "verify" }
+    private var verify: Bool { !incoming && session.state == "verify" && !model.submitted(session) }
     private var granted: Bool { session.granted }
     private var savedAccess: DeviceAccess? {
         model.savedPermissions.first { $0.fingerprint == session.fingerprint }?.access
@@ -321,7 +321,7 @@ struct SessionCard: View {
     private var title: String {
         switch session.state {
         case "pending": "Pending · Incoming request"
-        case "verify": "Review this computer"
+        case "verify": verify ? "Review this computer" : "Connecting…"
         case "waiting": incoming ? (session.workload.usesMetalHelper ? "Preparing session" : "Waiting for acceptance") :
                                    "Waiting for approval"
         case "offer": incoming ? "Waiting for acceptance" : "Review reduced offer"
@@ -346,6 +346,9 @@ struct SessionCard: View {
             }
             if !incoming {
                 Text(verbatim: model.providerName(session)).fontWeight(.medium).textSelection(.enabled)
+            } else if let description = session.callerDescription {
+                Label(description, systemImage: session.canSaveCaller ? "person.crop.circle" : "clock")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             terms
             if incoming && !pending && (session.automatic == true || session.trusted == true || hasAccess) {
@@ -554,7 +557,7 @@ struct SessionCard: View {
         if model.canRemember(session) {
             Picker("Approval", selection: $approval) {
                 Text("Once").tag(ApprovalChoice.once)
-                Text("Until revoked").tag(ApprovalChoice.scoped)
+                Text("Limited").tag(ApprovalChoice.scoped)
                 Text("Trusted").tag(ApprovalChoice.trusted)
             }
             .pickerStyle(.segmented)
@@ -581,7 +584,7 @@ struct SessionCard: View {
                     AccessSummary(access: DeviceAccess(workload: session.workload, adaptive: session.adaptive,
                                                        mib: amount, seconds: duration, link: session.route),
                                   network: model.label(session.route))
-                    Text("Only this fingerprint can use this permission. It replaces any previous permission for this computer. Revoke in Fingerprint & devices.")
+                    Text("This permission lasts until revoked and covers the selected workload, limits and network. It replaces any previous permission for this fingerprint. Revoke in Fingerprint & devices.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
@@ -760,14 +763,14 @@ struct DevicesSheet: View {
                 Button("Retry saving") { model.retryAccess() }
             }
             Fingerprint(title: model.alias, value: model.snapshot?.fingerprint ?? "")
-            Text("Compare every group on the other screen. Trust a paired computer to approve all current Ramo workloads automatically.")
+            Text("Compare every group on the other screen. The desktop app and Ramo tools have separate fingerprints. Trust applies only to the one you choose.")
                 .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
             Divider()
             if let devices = model.snapshot?.known, !devices.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(devices.sorted { $0.trusted && !$1.trusted }) { device in
-                            let status = device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Until revoked")
+                            let status = device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Limited access until revoked")
                             Fingerprint(title: device.trusted ? "Trusted computer" : status, value: device.fingerprint)
                             if device.trusted {
                                 TrustScope()
@@ -928,6 +931,7 @@ struct QuotaSheet: View {
 struct RequestSheet: View {
     @ObservedObject var model: DiscoveryModel
     let peer: PeerInfo?
+    @Binding private var queuedRequest: (@MainActor () -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var selected: String
     @State private var address = ""
@@ -939,15 +943,20 @@ struct RequestSheet: View {
     @State private var seconds = "600"
     @State private var unlimited = true
 
-    init(model: DiscoveryModel, peer: PeerInfo?) {
+    init(model: DiscoveryModel, peer: PeerInfo?, queuedRequest: Binding<(@MainActor () -> Void)?>) {
         self.model = model
         self.peer = peer
+        _queuedRequest = queuedRequest
         _selected = State(initialValue: peer == nil ? (model.enabled.first?.id ?? "") : "")
     }
 
+    private var livePeer: PeerInfo? {
+        guard let peer else { return nil }
+        return model.peers.first { $0.id == peer.id }
+    }
     private var links: [LinkInfo] {
-        guard let peer else { return model.enabled }
-        guard let live = model.peers.first(where: { $0.id == peer.id && $0.available && $0.compatible }) else { return [] }
+        guard peer != nil else { return model.enabled }
+        guard let live = livePeer, live.available, live.compatible else { return [] }
         return model.enabled.filter { live.links.contains($0.id) }
     }
     private var ip: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -956,15 +965,19 @@ struct RequestSheet: View {
         guard model.canRequest, !links.isEmpty, let amount = unit.parse(draft), amount >= workload.minimumMiB,
               seconds.within(600) != nil, permissions.allows(workload, adaptive: permissions.adaptive) else { return false }
         let hasLink = links.contains { $0.id == selected }
-        if let peer { return model.canRequest(peer) && (selected.isEmpty || hasLink) }
+        if let livePeer { return model.canRequest(livePeer) && (selected.isEmpty || hasLink) }
         return hasLink && validIP && port.within(65535) != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(peer?.name ?? "Enter address").font(.system(.title2, design: .rounded).bold())
-            Text(peer == nil ? "Enter the IP address and port shown by Ramo on the other computer." :
-                    "Names are unverified. Review the computer’s fingerprint before sending a request.")
+            Text(verbatim: livePeer?.name ?? peer?.name ?? "Enter address").font(.system(.title2, design: .rounded).bold())
+            if let livePeer {
+                Text(verbatim: "\(livePeer.softwareSummary) · \(livePeer.protocolStatus)")
+                    .font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            }
+            Text(peer == nil ? "Enter the IP address and port from the other computer. Trusted connections can resume automatically." :
+                    "Discovery details are unverified. Ramo checks the fingerprint before reconnecting automatically to a trusted computer.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
                 GridRow {
@@ -989,7 +1002,9 @@ struct RequestSheet: View {
                     }
                 }
             }
-            if links.isEmpty {
+            if livePeer?.compatible == false {
+                Text("Use compatible Ramo versions on both computers.")
+            } else if links.isEmpty {
                 Text("There is no active connection to this computer.")
             } else if !ip.isEmpty && !validIP {
                 Text("Enter a numeric local address. An IPv6 zone must match the selected network.")
@@ -1016,15 +1031,19 @@ struct RequestSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Review connection") {
+                Button("Connect") {
                     guard canRequest, let amount = unit.parse(draft),
                           let duration = seconds.within(600) else { return }
                     if let peer {
-                        model.request(peer.id, link: selected, mib: amount, seconds: duration,
-                                      workload: workload, permissions: permissions, unlimited: unlimited)
+                        queuedRequest = { [model, selected, workload, permissions, unlimited] in
+                            model.request(peer.id, link: selected, mib: amount, seconds: duration,
+                                          workload: workload, permissions: permissions, unlimited: unlimited)
+                        }
                     } else if let number = port.within(65535) {
-                        model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration,
-                                     workload: workload, permissions: permissions, unlimited: unlimited)
+                        queuedRequest = { [model, ip, selected, workload, permissions, unlimited] in
+                            model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration,
+                                         workload: workload, permissions: permissions, unlimited: unlimited)
+                        }
                     }
                     dismiss()
                 }

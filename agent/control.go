@@ -20,6 +20,10 @@ const timeout = 9 * time.Second
 // ignores it, so its strict decoder receives an ordinary timed request.
 const trustCapability = "trust-v1"
 
+// Use an existing field only on identify/identity so older strict v3
+// decoders still negotiate trust-v1. No caller details enter DNS-SD.
+const callerCapability = "caller-v1"
+
 func receive(c net.Conn) (packet, error) {
 	var header [2]byte
 	var p packet
@@ -89,30 +93,57 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 	}
 	switch p.Op {
 	case "identify":
-		a.mu.Unlock()
 		answer := packet{Op: "identity", Run: a.run}
 		if p.Id == trustCapability {
 			answer.Id = trustCapability
+			if p.Revision == callerCapability {
+				answer.Revision = callerCapability
+				answer.Trusted = a.trustsLocked(pin)
+			}
 		}
+		a.mu.Unlock()
 		send(c, answer)
 	case "request":
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
 			p.Trusted || (p.Unlimited && !p.TrustV1) ||
-			a.in != nil || time.Since(a.lastPrompt) < 3*time.Second || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
+			(p.Caller != "" && (!p.TrustV1 || !validCaller(p.Caller))) ||
+			a.in != nil || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
 		}
-		a.lastPrompt = time.Now()
 		s := a.newSession(pin, link, p.Mib, p.Seconds)
+		s.Caller = p.Caller
 		s.wireTrust, s.RequestedUnlimited = p.TrustV1, p.Unlimited
 		s.Workload, s.Adaptive = p.Workload, p.Adaptive
 		s.wire = p.Id
 		s.State = "pending"
+		approval, automatic := a.savedApprovalLocked(s)
+		if !automatic && time.Since(a.lastPrompt) < 3*time.Second {
+			s.cancel()
+			a.mu.Unlock()
+			send(c, packet{Op: "busy"})
+			return
+		}
 		a.in = s
 		a.notice = ""
-		if c, ok := a.savedApprovalLocked(s); ok {
-			a.approveLocked(s, c, true)
+		if automatic {
+			a.approveLocked(s, approval, true)
+			// A user's quota or live memory budget can prevent a trusted
+			// grant. Repeating consent cannot fix capacity.
+			if approval.Trust && s.State == "pending" {
+				a.endLocked(s, a.notice)
+				a.mu.Unlock()
+				if p.Caller != "" {
+					send(c, packet{Op: "capacity"})
+				} else {
+					send(c, packet{Op: "busy"})
+				}
+				return
+			}
+		}
+		if s.State == "pending" {
+			a.lastPrompt = time.Now()
 		}
 		a.changed()
 		a.mu.Unlock()
@@ -183,14 +214,15 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 	go func() {
 		defer stop()
 		var verified []route
-		var wireTrust bool
+		var wireTrust, wireCaller, trustedThere bool
 		var pin string
 		// At most one usable address per interface. A discovery hint is never
 		// enough to merge two devices with different certificates.
 		type answer struct {
-			r         route
-			fp        string
-			wireTrust bool
+			r                        route
+			fp                       string
+			wireTrust                bool
+			wireCaller, trustedThere bool
 		}
 		ch := make(chan answer, len(routes))
 		for _, r := range routes {
@@ -204,7 +236,7 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 				defer c.Close()
 				stop := context.AfterFunc(ctx, func() { c.NetConn().Close() })
 				defer stop()
-				if send(c, packet{Op: "identify", Run: r.run, Id: trustCapability}) != nil {
+				if send(c, packet{Op: "identify", Run: r.run, Id: trustCapability, Revision: callerCapability}) != nil {
 					return
 				}
 				p, e := receive(c)
@@ -212,6 +244,8 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 					result.r.run = p.Run
 					result.fp = fp
 					result.wireTrust = p.Id == trustCapability
+					result.wireCaller = result.wireTrust && p.Revision == callerCapability
+					result.trustedThere = result.wireCaller && p.Trusted
 				}
 			}()
 		}
@@ -227,6 +261,7 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 			pin = r.fp
 			if len(verified) == 0 {
 				wireTrust = r.wireTrust
+				wireCaller, trustedThere = r.wireCaller, r.trustedThere
 			}
 			if !slices.ContainsFunc(verified, func(v route) bool { return v.link == r.r.link }) {
 				verified = append(verified, r.r)
@@ -254,6 +289,10 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 			}
 		}
 		s := a.newSession(pin, verified[0].link, request.Mib, request.Seconds)
+		s.RequestID = request.Id
+		s.wireCaller, s.Caller = wireCaller, a.caller
+		s.savePin = a.sdkPersistent && request.Reconnect
+		s.Reconnect = a.reconnectLocked(s, trustedThere)
 		s.wireTrust, s.RequestedUnlimited = wireTrust, request.Unlimited
 		s.Workload, s.Adaptive, s.Peer = request.Workload, request.Adaptive, verified[0].run
 		s.wire = randomID()
@@ -322,6 +361,10 @@ func (a *agent) control(c *tls.Conn, s *session, provider bool) {
 			reason = "Peer busy. Try again later."
 			break
 		}
+		if p.Op == "capacity" && !provider && s.wireCaller {
+			reason = "Trusted access is still saved. The request exceeds the provider's limit or available memory."
+			break
+		}
 		if p.Op == "closed" {
 			reason = "The other peer declined or stopped sharing."
 			break
@@ -355,7 +398,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 	if !a.live(s) || s.State != "waiting" || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() || p.Workload != s.Workload || p.Adaptive != s.Adaptive {
 		return false
 	}
-	if p.TrustV1 || (!s.wireTrust && (p.Trusted || p.Unlimited)) ||
+	if p.Caller != "" || p.TrustV1 || (!s.wireTrust && (p.Trusted || p.Unlimited)) ||
 		(p.Unlimited && (!s.RequestedUnlimited || !p.Trusted)) {
 		return false
 	}

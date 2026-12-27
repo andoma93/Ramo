@@ -259,7 +259,7 @@ func mlxGrant(t *testing.T, mode, work string, mib int) (*agent, *agent, string)
 	request.Peer = r.run
 	a.mu.Lock()
 	a.enabled[r.link], a.browse = true, true
-	a.candidates[r.run] = &candidate{peerView: peerView{Id: r.run}, routes: map[route]time.Time{r: time.Now().Add(time.Minute)}, last: time.Now()}
+	a.candidates[r.run] = &candidate{peerView: peerView{Id: r.run, Compatible: true, ProtocolVersion: protocolVersion}, routes: map[route]time.Time{r: time.Now().Add(time.Minute)}, last: time.Now()}
 	a.mu.Unlock()
 	invoke(t, a, query{command: request})
 	out := waitFor(t, a, func(s screen) bool { return s.Outgoing != nil && s.Outgoing.State == "verify" }).Outgoing

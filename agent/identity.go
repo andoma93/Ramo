@@ -22,7 +22,8 @@ import (
 )
 
 const service = "org.ramo.local.peer"
-const protocol = "ramo/3"
+const protocolVersion = "3"
+const protocol = "ramo/" + protocolVersion
 
 var errIdentity = errors.New("unverified peer identity")
 

@@ -70,6 +70,9 @@ func (s *session) terms(op string) packet {
 	if s.wireTrust {
 		if op == "request" {
 			p.TrustV1, p.Unlimited = true, s.RequestedUnlimited
+			if s.wireCaller {
+				p.Caller = s.Caller
+			}
 		} else {
 			p.Trusted, p.Unlimited = s.Trusted, s.Unlimited
 		}

@@ -28,7 +28,8 @@ def compare(local, remote):
 class Fake:
     """One deterministic agent. Offers and revocations are controlled by each test."""
 
-    def __init__(self):
+    def __init__(self, *, stable=False):
+        self.stable = stable
         self.log, self.rows, self.ended, self.store = [], {}, {}, {}
         self.enabled = self.browse = self.closed = False
         self.offers, self.denied = {}, set()
@@ -131,6 +132,7 @@ class Fake:
             if row["state"] == "active":
                 row["hardware"] = dict(os="linux", arch="amd64", threads=8, totalMiB=16384)
         r["screen"] = dict(
+            callerPersistent=self.stable, supportsReconnect=self.stable,
             budget=dict(totalMiB=16384, availableMiB=1024, reserveMiB=2048,
                         lowMiB=0, recommendedMiB=0, maximumMiB=0),
             hardware=dict(os="darwin", arch="arm64", cpu="Example", threads=8, totalMiB=16384, availableMiB=1024, gpu=""),
@@ -138,7 +140,8 @@ class Fake:
             outgoings=list(self.rows.values()), browse=self.browse,
             links=[dict(id="test", address="192.0.2.10", title="Example", enabled=self.enabled)],
             peers=[dict(id=str(n), name=f"Peer {n}", links=["test"], available=n < 4,
-                        compatible=n != 3) for n in range(1, 5)],
+                        compatible=n != 3, **(dict(appVersion="1.2.3", os="macOS", osVersion="15.2",
+                                                  protocolVersion="3") if n == 1 else {})) for n in range(1, 5)],
         )
         return copy.deepcopy(r)
 
@@ -426,7 +429,7 @@ class SDK(unittest.TestCase):
         def run(arguments, answers):
             output = io.StringIO()
             with patch.object(sys, "argv", ["ramo", *arguments]), patch("builtins.input", side_effect=answers), \
-                    patch("sys.stdout", output), patch("ramo.client.Pipe", return_value=Fake()):
+                    patch("sys.stdout", output), patch("ramo.client.Pipe", return_value=Fake(stable=arguments[0] == "demo")):
                 self.assertEqual(main(), 0)
             return output.getvalue()
 
@@ -439,6 +442,45 @@ class SDK(unittest.TestCase):
         self.assertIn('"goal": "throughput"', result)
         self.assertIn("Peer hardware", result)
         self.assertIn('"provider": -1', run(["local", "--goal", "speed", "1", "2"], ["yes"] * 2))
+
+    def test_discovery_versions_are_optional_and_incompatible_targets_are_display_only(self):
+        self.client.select(["test"], browse=True)
+        one, old, bad = self.client.discover(0, include_incompatible=True)
+        self.assertEqual((one.app_version, one.os, one.os_version, one.protocol_version),
+                         ("1.2.3", "macOS", "15.2", "3"))
+        self.assertTrue(old.compatible)
+        self.assertEqual(old.app_version, "")
+        self.assertFalse(bad.compatible)
+        with self.assertRaises(RamoError):
+            self.client.request(bad, Terms(), verify=self.fail)
+        self.assertFalse(any(q["op"] == "request" for q in self.fake.log))
+
+    def test_reconnect_only_for_confirmed_sdk_pin_and_explicit_client_mode(self):
+        with self.assertRaises(ValueError):
+            Client(reconnect=True)
+        for enabled, changes in [(False, {}), (True, {"known": False}), (True, {"caller": "temporary"}),
+                                 (True, {"route": "elsewhere"}), (True, {"peer": "2"}),
+                                 (True, {"reconnect": False}), (True, {})]:
+            fake = Fake(stable=True)
+            send = fake.exchange
+
+            def exchange(q):
+                result = send(q)
+                if fake.pending:
+                    fake.pending.update(dict(known=True, reconnect=True, caller="sdk", peer="1") | changes)
+                return result
+
+            fake.exchange = exchange
+            with patch("ramo.client.Pipe", return_value=fake), Client(persistent=True, reconnect=enabled) as client:
+                client.select(["test"], browse=True)
+                target = client.discover(0)[0]
+                if enabled and not changes:
+                    lease = client.request(target, Terms(), verify=self.fail)
+                    lease.close()
+                else:
+                    with self.assertRaises(Declined):
+                        client.request(target, Terms(), verify=lambda *_: False)
+                    self.assertFalse(any(q["op"] == "confirm" for q in fake.log))
 
     def test_local_permissions_and_ranges(self):
         self.assertEqual(self.client.local([1, 2, 3], model=True, cpu=True), [2, 3, 4])
@@ -490,14 +532,18 @@ class SDK(unittest.TestCase):
         with patch("sys.stdout", output):
             with patch.object(sys, "argv", ["ramo", "discover", "--link", "test"]):
                 self.assertEqual(main(), 0)
+            self.fake.stable = True
             with patch.object(sys, "argv", ["ramo", "demo", "--link", "test", "--providers", "2"]), \
                     patch("builtins.input", side_effect=["1 2", "yes", "yes", "yes"]):
                 self.assertEqual(main(), 0)
         self.assertIn("Found 2 compatible providers", output.getvalue())
+        self.assertIn("Incompatible", output.getvalue())
+        self.assertTrue(all(q["reconnect"] for q in self.fake.log if q["op"] == "request"))
         self.assertIn("Active capacity 384 MiB", output.getvalue())
 
     def test_cli_requires_model_cpu_and_adaptive_consent(self):
         argv = ["ramo", "demo", "--moe", "--adaptive", "--manual", "test", "192.0.2.1", "1234"]
+        self.fake.stable = True
         for answers in (["no"], ["yes", "no"], ["yes", "yes", "no"]):
             with patch.object(sys, "argv", argv), patch("builtins.input", side_effect=answers), \
                     patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):

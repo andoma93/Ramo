@@ -26,6 +26,7 @@ final class DiscoveryModel: ObservableObject {
     private var events: DesktopEvents?
     private var started = false
     private var wifiTest = false
+    private var diagnosticLaunch = false
     private var lastSnapshotTime = 0.0
     // A single identification can be in flight while earlier providers remain
     // connected. Bind each subsequent confirmation to its own local selection.
@@ -67,6 +68,9 @@ final class DiscoveryModel: ObservableObject {
     // Consecutive edits compose against the last local choice, even when the
     // agent coalesces updates or a previous snapshot arrives between clicks.
     var configuring: Bool { desired != nil }
+    var remembersSettings: Bool {
+        !diagnosticLaunch && snapshot?.persistent == true && accessError == nil && snapshot?.retryAccess != true
+    }
     var browsing: Bool { desired?.browse ?? (snapshot?.browse == true) }
     var offering: Bool { desired?.offer ?? (snapshot?.offer == true) }
     var sharingLimit: Int? { desired?.limit ?? snapshot?.limit }
@@ -118,7 +122,7 @@ final class DiscoveryModel: ObservableObject {
 
     func canRemember(_ session: Session) -> Bool {
         accessError == nil && snapshot?.retryAccess != true && snapshot?.persistent == true &&
-        session.matches(pending) && session.automatic != true &&
+        session.matches(pending) && session.automatic != true && session.canSaveCaller &&
         enabled.contains(where: { $0.id == session.route }) && (!session.workload.usesMetalHelper || expertIssue == nil)
     }
 
@@ -148,16 +152,23 @@ final class DiscoveryModel: ObservableObject {
 
     func isWiFi(_ id: String) -> Bool { interfaceNames[id] == "Wi-Fi" }
 
-    func start(wifiTest: Bool = false, monitorSystem: Bool = true) {
+    func start(wifiTest: Bool = false, monitorSystem: Bool = true,
+               makeEvents: @MainActor () -> DesktopEvents? = { DesktopEvents() },
+               canRestore: @MainActor () -> Bool = { MacSafety.canRestore }) {
         guard !started else { return }
         started = true
+        diagnosticLaunch = wifiTest
         self.wifiTest = wifiTest
         if monitorSystem {
-            events = DesktopEvents()
+            events = makeEvents()
             events?.start(self)
         }
         do {
             try agent.start { [weak self] value in self?.receive(value) }
+            if started, monitorSystem, !wifiTest, !pressure, !resetting, canRestore() {
+                agent.send(AgentCommand(op: "restore"))
+                events?.checkNotificationAccess()
+            }
         } catch { receive(nil) }
     }
 
@@ -192,13 +203,13 @@ final class DiscoveryModel: ObservableObject {
         if events != nil, networks.map(\.id) != next.links.map(\.id) { interfaceNames = MacSafety.linkNames() }
         lastSnapshotTime = ProcessInfo.processInfo.systemUptime
         let previous = snapshot
-        updateReviews(previous, next)
         snapshot = next
         if configuring { desired = nil }
         idle = next.idle && !localRunActive
-        if previous?.incoming?.id != next.incoming?.id || previous?.outgoings.map(\.id) != next.outgoings.map(\.id) {
+        if previous?.incoming?.id != next.incoming?.id || (previous?.outgoings ?? []).map(\.id) != next.outgoings.map(\.id) {
             message = ""
         }
+        updateReviews(previous, next)
         events?.updatePending(pending)
         // The explicit diagnostic flag opts in once, never after a safety reset.
         if wifiTest {
@@ -222,7 +233,7 @@ final class DiscoveryModel: ObservableObject {
         else { message = "Memory pressure eased. Select a network to start again." }
     }
 
-    func reset(_ reason: String = "All sessions stopped. Select a network to start again.") {
+    func reset(_ reason: String = "All sessions stopped. Select a network to start again.", saveSettings: Bool = false) {
         guard started else { return }
         wifiTest = false
         resetting = true
@@ -232,8 +243,11 @@ final class DiscoveryModel: ObservableObject {
         reviews.removeAll()
         snapshot = nil
         events?.updatePending(nil)
-        message = reason
-        agent.send(AgentCommand(op: "reset", configID: configID))
+        // Let the agent report whether an explicit stop was saved. Safety
+        // resets keep their local explanation and leave saved choices alone.
+        let persist = saveSettings && !diagnosticLaunch
+        message = persist ? "" : reason
+        agent.send(AgentCommand(op: "reset", configID: configID, saveSettings: persist ? true : nil))
     }
 
     private func send(_ command: AgentCommand) {
@@ -250,7 +264,7 @@ final class DiscoveryModel: ObservableObject {
         configID += 1
         let command = AgentCommand(op: "configure", browse: !selected.isEmpty && (browse ?? browsing),
                                    offer: !selected.isEmpty && (offer ?? offering), links: selected,
-                                   limit: quota, configID: configID)
+                                   limit: quota, configID: configID, saveSettings: diagnosticLaunch ? nil : true)
         desired = command
         requested = nil
         reviews.removeAll()
@@ -305,11 +319,25 @@ final class DiscoveryModel: ObservableObject {
             let permissions = ComputeConsent(cpu: command.cpu == true, model: command.model == true,
                                              adaptive: command.adaptive == true)
             guard command.mib == session.mib, command.seconds == session.seconds, command.workload == session.workload,
+                  session.requestID == nil || session.requestID == command.id,
                   session.unlimited != true, (session.requestedUnlimited == true) == (command.unlimited == true),
                   command.peer == nil || command.peer == session.peer,
                   command.link == "" || command.link == session.route,
                   permissions.allows(session.workload, adaptive: session.adaptive) else { return }
             reviews[session.id] = Review(session: session, permissions: permissions, requestedUnlimited: command.unlimited == true)
+            // Only the freshly submitted request can skip a second click.
+            // The agent sets reconnect after TLS. A discovery record cannot.
+            guard session.reconnect == true, session.known, session.requestID != nil,
+                  next.persistent, !localRunActive, accessError == nil, next.retryAccess != true,
+                  next.fingerprint != session.fingerprint,
+                  next.known.contains(where: { $0.fingerprint == session.fingerprint && !$0.blocked }),
+                  enabled.contains(where: { $0.id == session.route }) else { return }
+            if let peer = command.peer {
+                guard next.browse, next.peers.contains(where: {
+                    $0.id == peer && $0.available && $0.compatible && $0.links.contains(session.route)
+                }) else { return }
+            }
+            confirm(session, compared: false)
         } else if old?.connecting == true && next.connecting != true {
             requested = nil
         }
@@ -324,7 +352,8 @@ final class DiscoveryModel: ObservableObject {
                 workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent(), unlimited: Bool = false) {
         guard validRequest(mib, seconds, workload, permissions), port > 0, enabled.contains(where: { $0.id == link }),
               Self.numeric(ip, on: link) else { return }
-        let command = AgentCommand(op: "manual", link: link, address: ip, port: port, mib: mib, seconds: seconds,
+        let command = AgentCommand(op: "manual", link: link, address: ip, port: port, id: UUID().uuidString,
+                                   mib: mib, seconds: seconds,
                                    workload: workload, cpu: permissions.cpu, model: permissions.model,
                                    adaptive: permissions.adaptive, unlimited: unlimited ? true : nil)
         requested = command
@@ -337,7 +366,7 @@ final class DiscoveryModel: ObservableObject {
               canRequest(peer), enabled.contains(where: {
                   (link.isEmpty || link == $0.id) && peer.links.contains($0.id)
               }) else { return }
-        let command = AgentCommand(op: "request", peer: id, link: link, mib: mib, seconds: seconds,
+        let command = AgentCommand(op: "request", peer: id, link: link, id: UUID().uuidString, mib: mib, seconds: seconds,
                                    workload: workload, cpu: permissions.cpu, model: permissions.model,
                                    adaptive: permissions.adaptive, unlimited: unlimited ? true : nil)
         requested = command
@@ -367,13 +396,19 @@ final class DiscoveryModel: ObservableObject {
         providers.contains { session.matches($0) && validTime($0) }
     }
 
+    func submitted(_ session: Session) -> Bool {
+        guard let review = reviews[session.id] else { return false }
+        return review.confirmed && review.session.matches(session)
+    }
+
     func canConfirm(_ session: Session) -> Bool {
-        session.workload.desktopRequestable && session.state == "verify" &&
-        currentProvider(session) && reviews[session.id]?.session.matches(session) == true
+        guard let review = reviews[session.id], !review.confirmed else { return false }
+        return session.workload.desktopRequestable && session.state == "verify" &&
+            currentProvider(session) && review.session.matches(session)
     }
 
     func confirm(_ session: Session, compared: Bool) {
-        guard canConfirm(session), let review = reviews[session.id], !review.confirmed,
+        guard canConfirm(session), let review = reviews[session.id],
               consent(session, compared: compared) else { return }
         reviews[session.id]?.confirmed = true
         send(AgentCommand(op: "confirm", id: session.id, workload: session.workload,

@@ -47,13 +47,97 @@ struct ModelTests {
                        enabled: Bool = true, offer: Bool = true, connecting: Bool = false,
                        known: [DeviceInfo] = [], providers: [Session] = [], limit: Int = 128,
                        persistent: Bool = false, budget: MemoryBudget? = sampleBudget,
-                       browse: Bool = false, extra: [LinkInfo] = [], configID: Int? = nil) -> Snapshot {
+                       browse: Bool = false, extra: [LinkInfo] = [], configID: Int? = nil,
+                       discovered: [PeerInfo]? = nil, notice: String = "") -> Snapshot {
         let link = LinkInfo(id: "wifi", title: "wifi", address: "10.0.0.1", enabled: enabled, port: offer ? 1234 : 0)
         let peer = PeerInfo(id: "a", name: "Ramo Test", links: [link.id], available: true, compatible: true)
         return Snapshot(alias: "Ramo Local", fingerprint: ourKey, persistent: persistent, browse: browse,
-                        offer: offer, limit: limit, connecting: connecting, links: [link] + extra, peers: [peer],
-                        known: known, notice: "", incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 },
+                        offer: offer, limit: limit, connecting: connecting, links: [link] + extra, peers: discovered ?? [peer],
+                        known: known, notice: notice, incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 },
                         budget: budget, configID: configID)
+    }
+
+    @MainActor static func discoveryTests() throws {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent)
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let json = """
+        [
+          {"id":"a","name":"Ramo Test","links":["wifi"],"available":true,"compatible":true,
+           "appVersion":"1.0.2","os":"macOS","osVersion":"15.3","protocolVersion":"3"},
+          {"id":"b","name":"Older","links":["wifi"],"available":true,"compatible":true,"protocolVersion":"3"},
+          {"id":"c","name":"Unknown","links":["wifi"],"available":true,"compatible":true},
+          {"id":"a","name":"Newer","links":["wifi"],"available":true,"compatible":false,
+           "os":"Linux","protocolVersion":"4"},
+          {"id":"e","name":"Offline","links":[],"available":false,"compatible":true}
+        ]
+        """
+        let rows = try JSONDecoder().decode([PeerInfo].self, from: Data(json.utf8))
+        precondition(rows[0].softwareSummary == "Ramo 1.0.2 · macOS 15.3" &&
+                     rows[0].protocolStatus == "Protocol v3 · Compatible")
+        precondition(rows[1].softwareSummary == "App version unknown · OS unknown" &&
+                     rows[1].protocolStatus == rows[0].protocolStatus)
+        precondition(rows[2].protocolVersion == nil && rows[2].protocolStatus.contains("unknown"))
+        precondition(rows[3].softwareSummary == "App version unknown · Linux" &&
+                     rows[3].protocolStatus == "Protocol v4 · Incompatible")
+        agent.receive?(screen(browse: true, discovered: Array(rows.prefix(3))))
+        precondition(model.peers.allSatisfy { model.canRequest($0) })
+        // A request sheet may still hold the previous entry when a route changes.
+        agent.receive?(screen(browse: true, discovered: Array(rows.suffix(2))))
+        precondition(!model.canRequest(rows[3]) && !model.canRequest(rows[4]))
+        model.request(rows[0].id, link: "wifi", mib: 10, seconds: 10)
+        precondition(agent.commands.isEmpty)
+    }
+
+    @MainActor static func settingsTests() {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent)
+        model.start(makeEvents: { nil }, canRestore: { true })
+        model.start(makeEvents: { nil }, canRestore: { true })
+        let restore = agent.take("restore")
+        precondition(restore.configID == nil && restore.saveSettings == nil)
+        let update = agent.receive!
+        update(screen(enabled: false, offer: false))
+        update(screen(limit: 512, persistent: true, browse: true))
+        precondition(model.remembersSettings && model.browsing && model.offering && model.sharingLimit == 512 && model.enabled.count == 1)
+        model.setBrowsing(false)
+        let browse = agent.take("configure")
+        precondition(browse.saveSettings == true && browse.browse == false && browse.offer == true)
+        model.setOffering(false)
+        precondition(agent.take("configure").saveSettings == true)
+        model.setLimit(128)
+        precondition(agent.take("configure").saveSettings == true)
+        model.setEnabled("wifi", false)
+        precondition(agent.take("configure").saveSettings == true)
+        model.reset("Safety stop")
+        precondition(agent.take("reset").saveSettings == nil)
+        update(screen(enabled: false, offer: false))
+        precondition(model.notice == "Safety stop")
+        model.reset(saveSettings: true)
+        precondition(agent.take("reset").saveSettings == true)
+        update(screen(enabled: false, offer: false, notice: "Could not save network settings"))
+        precondition(model.notice == "Could not save network settings")
+        model.stop()
+        precondition(agent.commands.isEmpty)
+
+        for scenario in ["diagnostic", "locked", "pressure", "unmonitored"] {
+            let other = FakeAgent()
+            let model = DiscoveryModel(agent: other)
+            if scenario == "pressure" { model.setPressure(true) }
+            model.start(wifiTest: scenario == "diagnostic", monitorSystem: scenario != "unmonitored",
+                        makeEvents: { nil }, canRestore: { scenario != "locked" })
+            precondition(other.commands.isEmpty)
+            if scenario == "diagnostic" {
+                other.receive?(screen(persistent: true))
+                precondition(!model.remembersSettings)
+                model.setBrowsing(true)
+                precondition(other.take("configure").saveSettings == nil)
+                model.reset(saveSettings: true)
+                precondition(other.take("reset").saveSettings == nil)
+            }
+            model.stop()
+        }
     }
 
     @MainActor static func modelTests() throws {
@@ -178,7 +262,7 @@ struct ModelTests {
         model.block(peerKey)
         precondition(agent.take("block").fingerprint == peerKey)
         model.setPressure(true)
-        _ = agent.take("reset")
+        precondition(agent.take("reset").saveSettings == nil)
         update(screen(known))
         model.allow(known, mib: 1, seconds: 1, compared: true)
         precondition(agent.commands.isEmpty && !model.ready && model.pending == nil)
@@ -808,6 +892,83 @@ struct ModelTests {
         }
     }
 
+    @MainActor static func reconnectTests() {
+        let agent = FakeAgent()
+        var foreground = true
+        let model = DiscoveryModel(agent: agent, canApprove: { foreground }, availableMiB: { 3072 })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let device = DeviceInfo(fingerprint: peerKey, blocked: false)
+        let cpu = ComputeConsent(cpu: true, model: true, adaptive: true)
+        var ids = Set<String>()
+        for scenario in ["nearby", "manual", "legacy", "unknown", "changed", "blocked", "expired",
+                         "missing", "stale", "background", "temporary", "no link", "no browse",
+                         "no pairing", "local run", "changed terms", "access error", "retry"] {
+            update(screen(known: [device], persistent: true, browse: true))
+            let manual = scenario == "manual"
+            if manual {
+                model.manual("10.2.3.4", port: 12, on: "wifi", mib: 64, seconds: 600, unlimited: true)
+            } else {
+                model.request("a", link: "", mib: 64, seconds: 600, workload: .moe, permissions: cpu, unlimited: true)
+            }
+            let command = agent.take(manual ? "manual" : "request")
+            precondition(UUID(uuidString: command.id!) != nil && ids.insert(command.id!).inserted)
+            var verify = session("job", "verify", key: scenario == "changed" ? newKey : peerKey,
+                                 known: scenario != "unknown", mib: scenario == "changed terms" ? 32 : 64,
+                                 remaining: scenario == "expired" ? 0 : 60, workload: manual ? .memory : .moe,
+                                 adaptive: !manual)
+            verify.requestedUnlimited = true
+            verify.reconnect = scenario == "legacy" ? nil : true
+            verify.requestID = scenario == "missing" ? nil : (scenario == "stale" ? "another" : command.id)
+            let paired = DeviceInfo(fingerprint: peerKey, blocked: scenario == "blocked")
+            var response = screen(nil, verify, enabled: scenario != "no link",
+                                  known: scenario == "no pairing" ? [] : [paired],
+                                  persistent: scenario != "temporary", browse: !manual && scenario != "no browse")
+            if scenario == "access error" { response.accessError = "Automatic access paused" }
+            if scenario == "retry" { response.retryAccess = true }
+            foreground = scenario != "background"
+            model.setLocalRunActive(scenario == "local run")
+            update(response)
+            if scenario == "nearby" || manual {
+                let confirmed = agent.take("confirm")
+                precondition(model.submitted(verify) && !model.canConfirm(verify))
+                precondition(confirmed.id == verify.id && confirmed.workload == verify.workload &&
+                             confirmed.cpu == !manual && confirmed.model == !manual && confirmed.adaptive == !manual)
+            }
+            // Replaying a snapshot, even after unlocking, cannot submit a second request.
+            foreground = true
+            model.setLocalRunActive(false)
+            update(response)
+            precondition(agent.commands.isEmpty, scenario)
+            if scenario == "nearby" {
+                var reduced = session("job", "offer", known: true, mib: 32, workload: .moe, adaptive: true)
+                reduced.requestedUnlimited = true
+                reduced.trusted = true
+                update(screen(nil, reduced, known: [device], persistent: true, browse: true))
+                precondition(model.canAccept(reduced) && agent.commands.isEmpty)
+            } else if scenario == "legacy" {
+                model.confirm(verify, compared: false)
+                precondition(agent.take("confirm").id == verify.id)
+            }
+        }
+        var pending = session("incoming", "pending", known: true, mib: 32)
+        for caller in [nil, "desktop", "sdk", "temporary", "unknown"] as [String?] {
+            pending.caller = caller
+            update(screen(pending, known: [device], persistent: true))
+            let durable = caller != "temporary" && caller != "unknown"
+            precondition(model.canRemember(pending) == durable && (pending.callerDescription == nil) == (caller == nil))
+            model.allow(pending, mib: 32, seconds: 600, compared: false, remember: true, trust: true)
+            if durable {
+                precondition(agent.take("allow").trust == true)
+            } else {
+                precondition(agent.commands.isEmpty)
+                model.allow(pending, mib: 32, seconds: 600, compared: false)
+                precondition(agent.take("allow").remember == false)
+            }
+        }
+    }
+
     @MainActor static func providersTest() {
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent, canApprove: { true })
@@ -1370,6 +1531,8 @@ struct ModelTests {
     @MainActor static func main() async throws {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         if CommandLine.arguments.count > 1 { try fakeLocalWorker(); return }
+        try discoveryTests()
+        settingsTests()
         try modelTests()
         configurationTests()
         try workloadTests()
@@ -1378,6 +1541,7 @@ struct ModelTests {
         budgetTests()
         try accessTests()
         try trustTests()
+        reconnectTests()
         try dashboardTests()
         try hardwareTests()
         try localModelTests()
@@ -1398,6 +1562,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, live cluster, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

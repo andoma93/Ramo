@@ -62,6 +62,7 @@ class Agent:
         self.updates = queue.Queue(maxsize=32)
         self.commands = queue.Queue(maxsize=32)
         self.closed = threading.Event()
+        self.closing = threading.Event()
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._write, daemon=True).start()
 
@@ -75,7 +76,8 @@ class Agent:
                     data = json.loads(line.decode("utf-8"))
                     if not isinstance(data, dict):
                         break
-                    self.updates.put(data, timeout=2)
+                    if not self.closing.is_set():
+                        self.updates.put(data, timeout=2)
         except (ValueError, OSError, queue.Full):
             pass
         finally:
@@ -85,6 +87,8 @@ class Agent:
         try:
             with self.child.stdin as stream:
                 while not self.closed.is_set():
+                    if self.closing.is_set() and self.commands.empty():
+                        break
                     command = self.commands.get()
                     if command is None:
                         return
@@ -94,7 +98,7 @@ class Agent:
             self.closed.set()
 
     def send(self, command):
-        if self.closed.is_set():
+        if self.closing.is_set() or self.closed.is_set():
             raise BrokenPipeError
         try:
             self.commands.put_nowait(command)
@@ -103,16 +107,27 @@ class Agent:
             raise BrokenPipeError from None
 
     def close(self):
-        self.closed.set()
+        if self.closing.is_set():
+            return
+        # Stop accepting new commands, then flush earlier Apply or Stop all
+        # commands in order before closing stdin. Keep draining stdout to EOF.
+        self.closing.set()
+        try:
+            while True:
+                self.updates.get_nowait()
+        except queue.Empty:
+            pass
         try:
             self.commands.put_nowait(None)
         except queue.Full:
-            pass
+            pass  # The writer checks for an empty queue while closing.
         try:
             self.child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self.child.kill()
             self.child.wait()
+        finally:
+            self.closed.set()
 
 
 def number(value, maximum):
@@ -142,6 +157,8 @@ def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False
             raise ValueError("Trust requires explicit ongoing approval.")
         command["trust"] = True
     if remember:
+        if session.get("caller") == "temporary":
+            raise ValueError("A temporary requester can only use Allow once.")
         if op != "allow" or persistent is not True or not session.get("route"):
             raise ValueError("Ongoing access needs a saved local identity and a verified link.")
         command["remember"] = True
@@ -164,3 +181,42 @@ def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False
     elif model or cpu or adaptive or session.get("adaptive"):
         raise ValueError("Memory grants cannot include computation.")
     return command
+
+
+def reconnect_confirmation(request, session, state):
+    """Only repeat the exact action just requested for an agent-verified trusted peer."""
+    if (not request or not request.get("id") or request["id"] != session.get("requestID")
+            or session.get("state") != "verify" or session.get("reconnect") is not True
+            or session.get("known") is not True or state.get("persistent") is not True
+            or state.get("accessError") or state.get("retryAccess") or session.get("unlimited")
+            or state.get("fingerprint") == session.get("fingerprint")):
+        return None
+    if not any(person["fingerprint"] == session["fingerprint"] and person.get("blocked") is False
+               for person in state.get("known") or []):
+        return None
+    route = session.get("route")
+    if not route or not any(link["id"] == route and link["enabled"] is True for link in state.get("links") or []):
+        return None
+    if request["op"] == "manual":
+        if request.get("link") != route:
+            return None
+    elif request["op"] == "request":
+        if (state.get("browse") is not True or not request.get("peer") or request["peer"] != session.get("peer")
+                or request.get("link") not in ("", route)):
+            return None
+        if not any(peer["id"] == request["peer"] and peer.get("available") is True
+                   and peer.get("compatible") is True and route in (peer.get("links") or [])
+                   for peer in state.get("peers") or []):
+            return None
+    else:
+        return None
+    if (request["mib"] != session.get("mib") or request["seconds"] != session.get("seconds")
+            or request.get("workload", "") != session.get("workload", "")
+            or request.get("adaptive", False) is not session.get("adaptive", False)
+            or request.get("unlimited", False) is not session.get("requestedUnlimited", False)):
+        return None
+    try:
+        return decision("confirm", session, checked=False, limit=0, model=request.get("model", False),
+                        cpu=request.get("cpu", False), adaptive=request.get("adaptive", False))
+    except ValueError:
+        return None

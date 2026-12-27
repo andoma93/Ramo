@@ -73,7 +73,7 @@ func (s *session) allowsLink(link string) bool {
 func (a *agent) savedApprovalLocked(s *session) (command, bool) {
 	r, found := a.me.access[s.Fingerprint]
 	blocked, paired := a.known[s.Fingerprint]
-	if !found || !paired || blocked || a.accessError != "" || !a.offer || !a.enabled[s.controlLink] || a.me.path == "" ||
+	if s.Caller == "temporary" || !found || !paired || blocked || a.accessError != "" || !a.offer || !a.enabled[s.controlLink] || a.me.path == "" ||
 		!r.valid() || !a.me.current() {
 		return command{}, false
 	}
@@ -108,7 +108,7 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 		}
 		rule = trustedRule()
 	}
-	if c.Remember && (a.accessError != "" || a.me.path == "" || !rule.valid() || !a.me.current()) {
+	if c.Remember && (s.Caller == "temporary" || a.accessError != "" || a.me.path == "" || !rule.valid() || !a.me.current()) {
 		a.notice = "Saving access requires a persistent identity and current local decisions."
 		return
 	}

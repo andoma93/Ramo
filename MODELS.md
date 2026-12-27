@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.21.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.22.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.21.0/ramo_sdk-0.21.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.22.0/ramo_sdk-0.22.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.21.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.22.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.21.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.21.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.22.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -113,7 +113,7 @@ for policy in fixed-10 sync-3240 async-3240; do
 done
 ```
 
-For a control without read hints use `plain-3240` on 0.21.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
+For a control without read hints use `plain-3240` on 0.22.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
 
 The schedule includes first use in a fresh worker, immediate repeats, changes of subject, returns after intervening prompts, code, narrative and a final longer prompt. It does not flush the OS file cache. Compare `token_sha256` at each prompt and output length across runs. A mismatch invalidates a timing comparison. The script stops if a repeated input changes its generated IDs within a worker.
 
@@ -186,7 +186,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.21.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+1. Install Ramo 0.22.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 
@@ -210,7 +210,7 @@ ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID"
   --cpu --gpu --share-weights --share-activations --repetitions 10
 ```
 
-Choose a provider and verify its full fingerprint before approval. Allow this request only on a trusted network. Optionally add `--report trial.json` to create a new local file without prompts, identities or network addresses. Use a fresh file for each interface. The report includes both per-run and median values. Keep trial files outside the source tree.
+The trial uses a stable SDK identity and requests no time limit if trusted. Choose `--temporary` for one-time access or `--timed` to limit the session to 600 seconds. Verify the provider fingerprint on first contact. To repeat the trial without another approval, choose **Trusted** on the provider and keep **Offer memory** enabled. Allow this request only on a trusted network. Optionally add `--report trial.json` to create a new local file without prompts, identities or network addresses. Use a fresh file for each interface. The report includes both per-run and median values. Keep trial files outside the source tree.
 
 A paired trial temporarily holds the same bank on both sides. The requester needs enough memory for the local configuration throughout the comparison. The app alternates which worker goes first across an even number of pairs. Any output mismatch, missing peer execution, peer work during a local control, or failed release invalidates the run. At the end it discards the original bank and repeats the delegated generation to measure requester memory. Normal `remote_experts` calls drop the local bank immediately after upload.
 

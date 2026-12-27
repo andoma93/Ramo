@@ -1,8 +1,18 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.21.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.22.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
-The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
+The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window ends every session.
+
+**Browse nearby** and **Offer memory** start off on first launch. With a saved local identity, **Apply** saves your choices, links and sharing limit for the next launch. Ramo checks the local session and memory before restoring selected links that still match. If an adapter or network has changed, review the links again. To keep sharing off across launches, turn off **Offer memory** and click **Apply**, or choose **Stop all** to turn off both roles. Existing trust decisions survive either action.
+
+The same adapter can see the same private subnet on different networks. Use **Stop all** before moving to an untrusted network.
+
+## Read the Nearby list
+
+When offering memory, Ramo advertises a temporary alias, the app version, the OS family and a short OS release when available, and the protocol version. Anyone on the selected local link can see these details. The **Ramo** and **System** columns show a dash when an older computer omits the corresponding information.
+
+**Protocol** shows the advertised version and whether this client can use it. Computers with the same protocol can have different app versions. Select an online, compatible computer to enable **Request memory**. An incompatible record remains visible so you can check which computer needs an update. Discovery details are unverified. Ramo checks the actual protocol and certificate on the direct connection.
 
 ## Follow a cluster
 
@@ -32,7 +42,7 @@ The packaged Linux and Windows apps can store Qwen3 expert weights under an **SD
 
 1. Keep the entire extracted **Ramo** directory together, including `_internal`. Open **Ramo** on Linux or **Ramo.exe** on Windows as an ordinary desktop user.
 2. On each computer, choose a trusted link under **Trusted links**, then click **Toggle selected link**. On the lender, enable **Offer memory** and set a limit in MiB. On the requester, enable **Browse nearby**. Click **Apply** on each. Either machine can do both jobs. Applying changed settings ends all sessions in the app.
-3. In **Nearby**, select the other computer, choose the amount and duration, leave the CPU and adaptive options off, then click **Request memory**. If discovery is unavailable, choose an enabled link instead of **Automatic**. Enter the other computer's local IP address and port and click **Review**. Select the corresponding link on the other computer to see its address.
+3. In **Nearby**, select the other computer, choose the amount and duration, leave the CPU and adaptive options off, then click **Request memory**. If discovery is unavailable, choose an enabled link instead of **Automatic**. Enter the other computer's local IP address and port and click **Request**. Select the corresponding link on the other computer to see its address.
 4. In **Borrowing**, compare the entire remote fingerprint with **This computer's fingerprint** on the other screen. Verify the reverse direction as well. If the values differ, cancel. The requester chooses **Confirm and request**. The lender opens **Pending**, verifies the identity and chooses **Allow once** or **Decline**. Reduced limits require **Accept offer** on the requester.
 5. On the requester, use **Test memory** to test the grant. Use synthetic data only. On the lender, use **Sharing → Stop sharing** to end one grant. **Stop all** also turns off discovery and offering. In **Devices**, select a saved record to see the full fingerprint before blocking or forgetting it.
 
@@ -55,12 +65,15 @@ The host reserve is the larger of 512 MiB and one eighth of total RAM. The curre
 - **Save limits…** allows repeat requests for the same workload and adaptive setting on the same link. Each request must fit the approved MiB and seconds. Repeated grants can extend use beyond one grant.
 - **Trust computer…** lets this identity use all supported workloads on every link you enable, including RAM, SDK storage, Mini MoE CPU and adaptive expert placement, without another prompt. It also permits sessions with no time limit when requested. A smaller offer for the current request does not cap future requests. If the requester asked to stay connected, trusting it removes the countdown even on a reduced offer. You can also select an unblocked paired computer in **Devices** and choose **Trust computer…**.
 
+On subsequent requests, the requester can skip **Confirm and request** for a paired computer when Ramo verifies trust on either side of the connection. This applies only to the exact request you just started on an enabled link. The provider independently checks permission and capacity. To allow both directions automatically, trust the other identity on each provider. A changed offer still requires **Accept offer**.
+
+**Pending** distinguishes the saved app identity, a separate saved identity for Ramo tools, and a temporary identity when the requester supplies this information. A temporary identity can use **Allow once**. For repeat access from the SDK, use a persistent identity and verify its own fingerprint when prompted. If a previously trusted computer needs approval again, compare its full fingerprint with the **Trusted** record in **Devices**. The app and SDK can have different fingerprints on the same computer.
+
 ## Review or revoke access
 
 - **Sharing** identifies a request approved by a saved permission. **Stop sharing** ends only that grant. **Stop all** also turns off offering and browsing. Saved permissions remain available when you choose to offer again.
 - In **Devices**, select a **Trusted** or **Saved limits** record to inspect its scope. **Revoke access** removes the permission and ends that device's incoming grant. Other providers and outgoing grants stay active. **Block** or **Forget** also ends outgoing sessions with that computer.
 - If changing a saved decision fails, the last saved records remain visible. Automatic approvals pause and **Devices** marks affected permissions **Suspended**. When **Retry saving** is available, use it before quitting to retry pending revocations, blocks and removals. Check that the warning clears and review the records again. Earlier permissions can return after restart if the change was never saved.
-- SDK clients use temporary certificates by default. A saved permission can match only while that same identity is in use. An application can explicitly request a persistent SDK identity.
 
 ## Use several providers
 
@@ -83,7 +96,7 @@ The [synthetic model](../agent/inference/) uses generated weights, eight experts
 - **Linux** targets a local graphical session with systemd-logind and a screen locker that updates [LockedHint](https://www.freedesktop.org/software/systemd/man/252/org.freedesktop.login1.html). The app checks `loginctl` for an active, unlocked, local session. An unavailable session check prevents sharing. A desktop that fails to report its lock state may give an inaccurate result. Verify lock behavior on the target desktop before relying on it. Saved identity requires a working Secret Service keyring.
 - **Windows** targets a 64-bit Windows 11 session. The client checks the [Windows session state and lock flag](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) and the smaller of available physical and commit memory from [GlobalMemoryStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex). Job Object memory limits are outside this check.
 - **Memory** must cover the amount plus the host reserve at approval. The agent rechecks the budget for both manual and automatic grants. The Linux window additionally checks `MemAvailable` and the smaller remaining budget across accessible [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html) ancestors under the standard mount, using `memory.high`, `memory.max` and `memory.current`. It does not evaluate cgroup v1.
-- **Reset** occurs on detected session lock, sleep, a long pause, or less than 256 MiB free. The UI polls about once per second and rechecks before manual approval. Short changes between polls can be missed. Sustained memory pressure can stop an incoming grant earlier. The window waits for the agent to acknowledge **Apply** or **Stop all** before enabling settings again. After a reset, select links and apply settings again. Existing sessions never resume automatically.
+- **Reset** occurs on detected session lock, sleep, a long pause, or less than 256 MiB free. The UI polls about once per second and rechecks before manual approval. Short changes between polls can be missed. Sustained memory pressure can stop an incoming grant earlier. The window waits for the agent to acknowledge **Apply** or **Stop all** before enabling settings again. After a safety reset, select links and apply settings again to resume in this window. Your saved launch choices stay unchanged. Existing sessions never resume automatically.
 
 ## Run from source
 
@@ -132,4 +145,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths, header mark, memory controls, cluster readings, timed and unlimited requests, one-time approval, saved limits, trust, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, header mark, memory controls, discovery columns, protocol compatibility, cluster readings, timed and unlimited requests, temporary callers, trusted reconnection, saved limits, safety resets and explicit stop with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

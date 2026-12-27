@@ -130,7 +130,8 @@ func (a *agent) refreshLocked() {
 func (a *agent) reconcileLocked(next map[string]*network) {
 	for id := range a.enabled {
 		old, n := a.links[id], next[id]
-		if old != nil && n != nil && old.iface.Index == n.iface.Index && slices.Equal(old.prefixes, n.prefixes) {
+		if old != nil && n != nil && old.iface.Index == n.iface.Index &&
+			slices.Equal(old.iface.HardwareAddr, n.iface.HardwareAddr) && slices.Equal(old.prefixes, n.prefixes) {
 			next[id] = old
 			continue
 		}
@@ -245,7 +246,7 @@ func (a *agent) discoveryError(ctx context.Context) {
 	}
 }
 func (a *agent) announce(ctx context.Context, n network, ips []string) {
-	srv, e := mdns.RegisterProxy(alias(a.run), serviceType, "local", n.port, "ramo-"+strings.ToLower(a.run), ips, []string{"v=3", "run=" + a.run}, []net.Interface{n.iface}, mdns.TTL(12))
+	srv, e := mdns.RegisterProxy(alias(a.run), serviceType, "local", n.port, "ramo-"+strings.ToLower(a.run), ips, discoveryText(a.run), []net.Interface{n.iface}, mdns.TTL(12))
 	if e != nil {
 		a.discoveryError(ctx)
 		return
@@ -289,18 +290,11 @@ func (a *agent) browseOn(ctx context.Context, n network, family mdns.IPType) {
 }
 
 func (a *agent) recordLocked(n network, v *mdns.ServiceEntry) {
-	var run, version string
-	for _, s := range v.Text {
-		if strings.HasPrefix(s, "run=") {
-			run = strings.TrimPrefix(s, "run=")
-		}
-		if strings.HasPrefix(s, "v=") {
-			version = strings.TrimPrefix(s, "v=")
-		}
-	}
-	if run == a.run || !validID(run, 32) || version != "3" {
+	peer, ok := discoveryPeer(v.Text)
+	if !ok || peer.Id == a.run {
 		return
 	}
+	run := peer.Id
 	for _, ip := range append(slices.Clone(v.AddrIPv4), v.AddrIPv6...) {
 		address, err := netip.ParseAddr(ip.String())
 		if err != nil {
@@ -315,12 +309,17 @@ func (a *agent) recordLocked(n network, v *mdns.ServiceEntry) {
 			if len(a.candidates) >= 64 {
 				return
 			}
-			p = &candidate{peerView: peerView{Id: run, Name: alias(run), Compatible: true}, routes: make(map[route]time.Time)}
+			p = &candidate{routes: make(map[route]time.Time)}
 			a.candidates[run] = p
+		} else if p.ProtocolVersion != peer.ProtocolVersion {
+			// A run should only speak one revision. Never promote routes
+			// learned from an incompatible announcement to eligible routes.
+			clear(p.routes)
 		}
 		if _, ok := p.routes[r]; !ok && len(p.routes) >= 16 {
 			continue
 		}
+		p.peerView = peer
 		p.last = time.Now()
 		p.routes[r] = p.last.Add(13 * time.Second)
 		a.changed()
@@ -347,7 +346,7 @@ func (a *agent) routesLocked(c command) []route {
 		return []route{r}
 	}
 	p := a.candidates[c.Peer]
-	if !a.browse || p == nil {
+	if !a.browse || p == nil || !p.Compatible {
 		return nil
 	}
 	var list []route

@@ -2,17 +2,17 @@
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.21.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.22.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Run a trial
 
-For local Qwen3 streaming on Apple silicon, [measure decode stability](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#measure-decode-stability). The default cached path groups reads for selected experts on supported Macs and keeps CPU and Metal access local.
+For local Qwen3 streaming on Apple silicon, [measure decode stability](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#measure-decode-stability). The default cached path groups reads for selected experts on supported Macs and keeps CPU and Metal access local.
 
-- [Local API](https://github.com/andoma93/Ramo/blob/v0.21.0/sdk/API.md) serves a single checkpoint at `http://127.0.0.1:8080/v1` for OpenAI-compatible clients. Use `ramo serve --help`. It starts without peer access by default.
-- [Automatic placement](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#choose-a-stage-automatically) checks available memory, measured latency and an approved grant before uploading any layers.
-- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.21.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
-- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
-- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.21.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
+- [Local API](https://github.com/andoma93/Ramo/blob/v0.22.0/sdk/API.md) serves a single checkpoint at `http://127.0.0.1:8080/v1` for OpenAI-compatible clients. Use `ramo serve --help`. It starts without peer access by default.
+- [Automatic placement](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#choose-a-stage-automatically) checks available memory, measured latency and an approved grant before uploading any layers.
+- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.22.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
+- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
+- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.22.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
 
 ## Generate locally
 
@@ -45,7 +45,7 @@ For the full 4-bit Qwen3-30B-A3B checkpoint on Apple silicon, choose the local e
 | `LocalModel` option | `generate` or `serve` flag | Behavior |
 | --- | --- | --- |
 | `adaptive_metal=True` | `--adaptive-metal` | Selects Metal optimizations automatically and adjusts which experts the cache retains as the topic changes. The model can verify a bounded number of proposed tokens from repeated sequences in the current request. |
-| `experimental_metal=True` | `--experimental-metal` | Enables the [device router, predictive reads and fused kernel](https://github.com/andoma93/Ramo/blob/v0.21.0/METAL.md) together. |
+| `experimental_metal=True` | `--experimental-metal` | Enables the [device router, predictive reads and fused kernel](https://github.com/andoma93/Ramo/blob/v0.22.0/METAL.md) together. |
 | `mapped_layers=N` | `--mapped-layers N` | Maps 1–47 layers. Budget at least 324 MiB per mapped layer plus 32 MiB for the shared pool. Zero disables mapping. |
 | `native_metal=True` | `--native-metal` | Selects the native Metal path. It can run with mapped layers. |
 | `reserve_round=True` | `--reserve-round` | Limits the protected part of the cache so new experts have room for one decode pass when the budget allows. |
@@ -95,7 +95,7 @@ ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
 
 Calibration counts selected experts across a separate set of public inputs. In each layer the `--hot` most frequent experts (1–127) still use the original 4-bit weights. The remaining experts are requantized to 2 or 3 bits with groups of 64. Startup checks the source and sidecar digests, which can add load time. Treat the sidecar as model weights and use it only with its original checkpoint. Evaluate accuracy and speed against ordinary cached generation on different inputs.
 
-To let the worker adjust the cache budget between prompts, use `adaptive_cache=True` or add `--adaptive-cache` to `generate` or `serve`. This setting is independent of the Metal mode. The configured ceiling remains `capacity_bytes`. Adaptive cache reports also include `active_bytes` and `resizes`. A smaller pool after a resize may have a lower capacity than the lifetime peak. See the [admission rules](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#adapt-the-cache-to-available-memory). Always check that your local workload fits.
+To let the worker adjust the cache budget between prompts, use `adaptive_cache=True` or add `--adaptive-cache` to `generate` or `serve`. This setting is independent of the Metal mode. The configured ceiling remains `capacity_bytes`. Adaptive cache reports also include `active_bytes` and `resizes`. A smaller pool after a resize may have a lower capacity than the lifetime peak. See the [admission rules](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#adapt-the-cache-to-available-memory). Always check that your local workload fits.
 
 ```python
 with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, expert_cache_mib=1024) as model:
@@ -104,7 +104,7 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, expert_cache_
         print(model.expert_cache_stats())
 ```
 
-The counters cover the open model's lifetime. Cached layers count unique expert IDs per forward pass, including prefill. Directly mapped layers count every route as a hit and charge their entire size against the budget, even if macOS must fault pages in. Oversized selections use ordinary mapped reads and count as `bypassed`. `resident_bytes` includes occupied slots and `peak_bytes` includes reservations. The full pool can be allocated before all slots have been used. Allow additional RAM for attention, generation and mapped pages. See the [reproducible comparison](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#share-a-local-expert-cache-across-layers).
+The counters cover the open model's lifetime. Cached layers count unique expert IDs per forward pass, including prefill. Directly mapped layers count every route as a hit and charge their entire size against the budget, even if macOS must fault pages in. Oversized selections use ordinary mapped reads and count as `bypassed`. `resident_bytes` includes occupied slots and `peak_bytes` includes reservations. The full pool can be allocated before all slots have been used. Allow additional RAM for attention, generation and mapped pages. See the [reproducible comparison](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#share-a-local-expert-cache-across-layers).
 
 For incremental text, pass `on_text=callback` to `model.generate`. The callback receives decoded fragments on the owning thread. Let it return promptly and avoid reentering the model. A context overflow before prefill leaves the worker available for a shorter prompt.
 
@@ -133,6 +133,12 @@ if lease is not None:
 
 ### Stay connected to a trusted provider
 
+`demo`, peer-backed `generate` and `serve`, and `python -m ramo.expert_trial` reuse the stable Ramo tools identity by default. This is separate from the desktop app. Anyone operating as the same OS user may use that SDK identity. For a one-time caller use `python -m ramo --temporary demo` or `python -m ramo.expert_trial --temporary`. An unavailable credential store stops a persistent request without silently generating a replacement.
+
+Verify both full fingerprints on first contact. On the provider choose **Trusted** and confirm **Trust & allow** to cover future requests. The requester remembers the public provider fingerprint after a trusted grant. With matching agents, the next request checks the same certificate and current provider trust automatically. **Once** has no effect on future requests. **Limited** covers only a saved scope. To end ongoing permission, choose **Revoke trust** on the provider. To pause all incoming access there, switch off **Offer memory**.
+
+Python applications retain their existing defaults. `Client()` uses a temporary identity, and `Client(persistent=True)` always invokes your verification callback. Use `Client(persistent=True, reconnect=True)` to opt into the CLI's verified reconnection behavior. Keep the verification callback for first contact, older agents and changes of identity. Reduced offers still need explicit acceptance.
+
 The lender can save limits for one workload or mark the verified SDK identity as a **Trusted computer**. Only the lender can do this. Trust automatically permits all current Ramo workloads supported on that provider, including CPU and Metal work, on the links the provider enables. The owner must still offer memory and have enough capacity. Use a stable SDK identity only on a private account that you trust with this access.
 
 ```sh
@@ -141,11 +147,11 @@ python -m ramo --persistent demo --unlimited --mib 64 --seconds 60 --hold
 
 In Python, request `Terms(mib=64, seconds=60, unlimited=True)`. Check `lease.terms.unlimited` for the negotiated result. With trust and matching agents, the grant remains active until either side stops, access changes or the connection is lost. Otherwise the ordinary time limit applies. A caller that omits `unlimited=True` always gets a timed grant. The SDK still verifies the provider on each request. The desktop and the SDK have separate fingerprints.
 
-Both `generate` and `demo` accept `--unlimited` after the subcommand. For `python -m ramo.expert_trial`, add `--persistent --unlimited` directly to the trial. A new session always starts empty. Operation timeouts, memory pressure checks and revocation still apply.
+Both `generate` and `demo` accept `--unlimited` after the subcommand. `python -m ramo.expert_trial` requests an open-ended grant when trusted by default. Use `--timed` for a 600-second ceiling. A new session always starts empty. Operation timeouts, memory pressure checks and revocation still apply.
 
 Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
 
-To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.21.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.22.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -210,7 +216,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 ## Run complete decoder layers on a peer
 
-Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
+Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
 
 For the Python API, request `Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)` after consent. With the approved lease and a streamed MLX model open, use the following.
 
@@ -234,7 +240,7 @@ The minimum grants for one through four layers are 448, 768, 1120 and 1440 MiB. 
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.21.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.22.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 
@@ -248,7 +254,7 @@ python3 sample.py
 ```
 
 - `info` lists the caller fingerprint, local hardware, sharing budget and link IDs. It neither browses nor starts inference.
-- `discover` prompts for a trusted interface and browses there. Use `--link` more than once for multiple trusted interfaces. Names are discovery hints. A different CLI invocation has a fresh fingerprint.
+- `discover` prompts for a trusted interface and browses there. Use `--link` more than once for multiple trusted interfaces. Names, Ramo versions, OS releases and protocol compatibility are unverified hints. Incompatible providers are listed for diagnosis only.
 - [sample.py](sample.py) asks for a trusted interface, numeric address and port from a provider's Ramo window. It requests 1 MiB for 60 seconds, verifies 4 KiB of generated bytes and releases the block. It declines reduced terms.
 
 For a separate Python environment, run `python3 -m pip install .` inside this directory. Installation adds the `ramo` command. The source checkout works without installation.
@@ -294,7 +300,7 @@ Use `with Client() as client` to close pending requests and grants even after ex
 | `client.hardware` | Read a local hardware dictionary without starting discovery. |
 | `client.links` | Read current local interfaces. No interface is trusted by default. |
 | `client.select([link_id], browse=True)` | Enable the selected links. Browsing defaults to off. Close existing leases before changing links. |
-| `client.discover(seconds=2)` | Wait up to the configured interval and list compatible, available targets. |
+| `client.discover(seconds=2)` | List compatible, available targets with `app_version`, `os`, `os_version`, `protocol_version` and `compatible`. Missing details are empty strings. Add `include_incompatible=True` to show other versions without enabling requests. |
 | `client.manual(link_id, address, port)` | Prepare a direct target on a selected link. The agent checks local reachability. |
 | `client.request(target, terms, verify=compare, accept=review)` | Return one approved lease. Optional `link=` restricts discovery routes. |
 | `client.request_many(targets, terms, verify=compare, accept=review, partial=True)` | Request one lease at a time and hold the successful grants together. Pass shared terms or a sequence of terms in target order. |

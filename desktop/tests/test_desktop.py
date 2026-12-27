@@ -92,12 +92,73 @@ class ConsentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine.decision(op, dict(row, state=state), True, 64, remember=True, persistent=True)
 
+    def test_temporary_caller_cannot_ask_for_saved_access(self):
+        row = dict(self.row, route="wired", caller="temporary")
+        for trust in (False, True):
+            with self.assertRaises(ValueError):
+                engine.decision("allow", row, True, 128, 64, 90, remember=True, persistent=True, trust=trust)
+        self.assertNotIn("remember", engine.decision("allow", row, True, 128, 64, 90))
+        for caller in ("sdk", "desktop", ""):
+            cmd = engine.decision("allow", dict(row, caller=caller), True, 128, 64, 90,
+                                  remember=True, persistent=True, trust=True)
+            self.assertTrue(cmd["trust"])
+
     def test_live_and_protocol_limits(self):
         row = dict(self.row, mib=99999, seconds=1000)
         self.assertEqual(engine.decision("allow", row, True, 65536, 65536, 600)["mib"], 65536)
         for limit, mib, seconds in [(0, 1, 60), (99999, 65537, 60), (64, 64, 601)]:
             with self.assertRaises(ValueError):
                 engine.decision("allow", row, True, limit, mib, seconds)
+
+
+class ReconnectTests(unittest.TestCase):
+    def setUp(self):
+        self.request = dict(op="request", id="click", peer="peer", link="", mib=16, seconds=100,
+                            workload="moe", model=True, cpu=True, adaptive=True, unlimited=True)
+        self.session = dict(id="session", peer="peer", requestID="click", fingerprint="ab01" * 16,
+                            state="verify", route="wired", known=True, reconnect=True, mib=16, seconds=100,
+                            workload="moe", adaptive=True, requestedUnlimited=True)
+        self.state = dict(persistent=True, browse=True, links=[dict(id="wired", enabled=True)],
+                          peers=[dict(id="peer", available=True, compatible=True, links=["wired"])],
+                          known=[dict(fingerprint=self.session["fingerprint"], blocked=False)])
+
+    def test_only_exact_requested_workload_permissions_follow_the_verified_session(self):
+        self.assertEqual(engine.reconnect_confirmation(self.request, self.session, self.state),
+                         dict(op="confirm", id="session", workload="moe", model=True, cpu=True, adaptive=True))
+        for change in (dict(id="stale"), dict(peer="other"), dict(link="other"), dict(model=False),
+                       dict(cpu=False), dict(op="unknown"), dict(unlimited=False), dict(adaptive=False)):
+            with self.subTest(change=change):
+                self.assertIsNone(engine.reconnect_confirmation(dict(self.request, **change), self.session, self.state))
+
+    def test_manual_requires_exact_link_and_request_id_even_when_browsing_is_off(self):
+        request = dict(op="manual", id="click", link="wired", mib=16, seconds=100)
+        session = dict(self.session, workload="", adaptive=False, requestedUnlimited=False)
+        state = dict(self.state, browse=False)
+        self.assertEqual(engine.reconnect_confirmation(request, session, state), dict(op="confirm", id="session"))
+        for change in (dict(link="other"), dict(link=""), dict(id="")):
+            self.assertIsNone(engine.reconnect_confirmation(dict(request, **change), session, state))
+
+    def test_changed_review_and_missing_agent_confirmation_require_manual_review(self):
+        for change in (dict(reconnect=False), dict(reconnect=1), dict(known=False), dict(mib=32),
+                       dict(seconds=1), dict(workload="blocks"), dict(adaptive=False), dict(route="other"),
+                       dict(state="offer"), dict(fingerprint="ab02" * 16), dict(requestedUnlimited=False),
+                       dict(unlimited=True)):
+            with self.subTest(change=change):
+                self.assertIsNone(engine.reconnect_confirmation(self.request, dict(self.session, **change), self.state))
+        for key in ("reconnect", "requestID", "known", "peer"):
+            session = self.session.copy()
+            del session[key]
+            self.assertIsNone(engine.reconnect_confirmation(self.request, session, self.state))
+
+    def test_current_saved_identity_enabled_link_and_healthy_permissions_required(self):
+        for change in (dict(persistent=False), dict(accessError="Paused"), dict(browse=False),
+                       dict(retryAccess=True), dict(fingerprint=self.session["fingerprint"]), dict(peers=[]),
+                       dict(peers=[dict(self.state["peers"][0], compatible=False)]),
+                       dict(peers=[dict(self.state["peers"][0], links=["other"])]),
+                       dict(known=[]), dict(known=[dict(self.state["known"][0], blocked=True)]),
+                       dict(links=[]), dict(links=[dict(id="wired", enabled=False)])):
+            with self.subTest(change=change):
+                self.assertIsNone(engine.reconnect_confirmation(self.request, self.session, dict(self.state, **change)))
 
 
 class BudgetTests(unittest.TestCase):
@@ -180,6 +241,25 @@ class GuardTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_immediate_close_delivers_settings_and_eof(self):
+        popen = engine.subprocess.Popen
+        read = ("import json, sys; commands = [json.loads(row) for row in sys.stdin.buffer]; "
+                "sys.exit(0 if [row['configID'] for row in commands if row.get('saveSettings')] "
+                "== list(range(32)) and commands[-1]['op'] == 'reset' else 1)")
+        with patch.object(engine, "binaries", return_value=(Path(sys.executable), Path(sys.executable))), \
+                patch.object(engine.subprocess, "Popen", side_effect=lambda _, **kw: popen(
+                    [sys.executable, "-B", "-c", read], **kw)):
+            agent = engine.Agent()
+        try:
+            for i in range(32):
+                agent.send(dict(op="reset" if i == 31 else "configure", saveSettings=True, configID=i))
+        finally:
+            agent.close()
+        self.assertEqual(agent.child.returncode, 0)
+        agent.close()
+        with self.assertRaises(BrokenPipeError):
+            agent.send(dict(op="restore"))
+
     def test_child_round_trip_and_clean_eof(self):
         # Substitute a local echo process for the engine. A real agent is never launched.
         popen = engine.subprocess.Popen

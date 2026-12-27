@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.21.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.22.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -30,11 +30,31 @@ The [trained model client](../MODELS.md) supports three ways to share Qwen3 weig
 - `LocalModel.remote_experts` uses `qwen`. The requester must explicitly enable sharing both weights and activations. It uploads the bank once, keeps routing local and sends the selected IDs, routing scores and activations for each evaluation. The provider returns the weighted layer output. The SDK keeps prompt text local, but the derived inputs can reveal private information.
 - `LocalModel.remote_stage` uses `stage`. The requester shares complete layers and their input activations. The provider can inspect these weights, activations and the resulting attention cache. It performs routing inside the uploaded layers and returns the final hidden states. Treat the derived data as sensitive.
 
+## Discovery
+
+On each selected link a provider publishes `_ramo._tcp` with a temporary alias, a service port and these DNS-SD TXT fields. They are visible to other computers on the link before pairing. The agent sends no fingerprint, account name, trust decision, memory amount or model list.
+
+| TXT field | Local peer JSON | Example | Meaning |
+| --- | --- | --- | --- |
+| `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
+| `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
+| `app` | `appVersion` | `0.22.0` | Ramo release bundled with the provider agent |
+| `os` | `os` | `macOS` | macOS, Linux or Windows |
+| `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
+
+These are unverified display hints. Missing or invalid optional fields stay absent in the snapshot. Earlier providers advertising only `run` and `v=3` remain eligible. The agent drops records with a missing, invalid or ambiguous run ID or protocol number. A different valid protocol number remains visible with `compatible=false`. The app version has no bearing on protocol compatibility. Support for a particular workload is negotiated separately.
+
+`available` means the agent still has a route. Each announcement expires locally after 13 seconds with another 20 seconds of offline visibility. A discovered request requires both `available` and `compatible`. Manual entry on a selected private or link-local subnet skips DNS-SD. TLS always verifies the protocol and identity before access.
+
+## Network settings on relaunch
+
+Only an ordinary desktop launch may request `restore` once, before any configuration or reset. User actions send `saveSettings=true` with `configure` or an explicit `reset`. The private [settings file](preferences.go) binds the two roles, limit and selected network digests to the local desktop identity. It contains no peer addresses, SSIDs, private keys or sessions. The digest includes the adapter name, hardware address and masked private subnets. Link-local host addresses do not affect it. This is a coarse change check. A different LAN can use the same subnet. During a five-second startup window only matching links can resume. New user settings and safety resets cancel pending restoration. Quitting ends all leases. The SDK cannot restore or change desktop choices.
+
 ## Identity and approval
 
 The desktop agent creates a local Ed25519 key and a self-issued certificate. [go-keyring](https://github.com/zalando/go-keyring) uses Keychain, Secret Service or Windows Credential Manager. If protected storage fails, the desktop identity is temporary and pairing decisions apply only until exit. A new key requires another comparison. Blocking cannot stop a device from generating a new identity.
 
-1. Opt in to browse or offer on selected interfaces. DNS-SD advertises `_ramo._tcp` with a temporary alias, run ID and `v=3`. Candidate IDs group untrusted hints. Announcements expire locally after 13 seconds with another 20 seconds of offline visibility. Only v3 announcements are eligible. Numeric manual entry stays on a selected private or link-local subnet.
+1. Opt in to browse or offer on selected interfaces. Choose a compatible [discovered peer](#discovery) or enter an address manually.
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
 4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A timed lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Only trusted computers can negotiate an open-ended session. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
@@ -46,7 +66,7 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 Pairing alone never grants access. On a desktop with a persistent identity the owner can set `remember=true` on a local `allow` decision. The [rule](policy.go) takes effect after both owners accept the final terms and the worker starts successfully. There is one rule per requester certificate for the local identity. Saving another replaces it. A one-time approval leaves an existing rule unchanged.
 
 - A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review.
-- The provider must still be offering on that interface. Startup always leaves sharing off. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
+- The provider must still be offering on that interface. First launch leaves sharing off. Later launches can restore an explicit selection. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
 - The provider sees `automatic=true` on a session approved by a saved rule. The local `known[].access` view exposes only workload, adaptive flag, MiB, seconds and link. Closing the current session retains the rule. A peer can request another bounded session while sharing remains enabled. There is no cumulative time or byte allowance.
 - `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice stay local.
 
@@ -61,6 +81,10 @@ For broad trust, `known[].access.trusted=true`. The remaining access fields are 
 ### Open-ended sessions
 
 Set `unlimited=true` on a local `request` or `manual` command to prefer an open-ended lease. Always supply `seconds` from 1 to 600 as the timed fallback. The review shows `requestedUnlimited`. A one-time or limited approval always uses a time limit. A trusted approval can omit clock expiry only when the requester opted in.
+
+New agents additionally negotiate `caller-v1` in the existing `revision` field on `identify` and `identity`. Only a successful echo enables the optional `request.caller` hint. A `temporary` identity is restricted to one-time approval. The `desktop` and `sdk` labels describe the requester and confer no authority. The provider can report existing trust inside this authenticated exchange. A local desktop reconnect also requires the same paired certificate and a fresh user request with matching local request ID and terms. A trusted request over budget returns `capacity` to a supporting client without opening a new approval prompt. Older clients receive `busy`.
+
+Ramo peer commands use a persistent SDK identity unless the operator selects `--temporary`. An SDK client can opt in to `reconnect` only with that identity. After verification and a trusted grant it saves the public certificate fingerprint under that SDK identity. Subsequent requests skip interactive fingerprint comparison only for this exact pin with current provider trust. The provider rechecks access for every request. Neither saved pins nor desktop trust can grant access to the other identity.
 
 The requester probes support by sending `trust-v1` in the existing `identify.id` field. A supporting provider echoes it in `identity.id`. Without the echo the requester sends the ordinary timed v3 request. With the echo it sets `trustV1=true` on the request and includes `unlimited=true` only when requested. The provider chooses the `trusted` and `unlimited` flags in the offer. The requester echoes them on acceptance and the provider confirms them on readiness. A change to either flag after the offer ends negotiation. Older callers receive timed packets without extension fields.
 

@@ -4,7 +4,7 @@ Only the maintainer signs and publishes official builds. A normal build needs no
 
 ## Before publishing
 
-- Build on Apple silicon. Keep the bundle identifier stable. Increase both the short version and the integer build number in [Info.plist](Info.plist). Sparkle compares build numbers.
+- Build on Apple silicon. Keep the bundle identifier stable. Increase both the short version and the integer build number in [Info.plist](Info.plist). Sparkle compares build numbers. Match `appVersion` in [discovery.go](../agent/discovery.go) and the [SDK version](../sdk/pyproject.toml) to the short version.
 - Use the dedicated Sparkle signing identity in the macOS login Keychain. Keep a secure backup outside this repository. Only the public verification key belongs in the app. A lost signing key can strand existing installations.
 - Forks must replace the bundle identifier, keychain account, public verification key, feed URL and GitHub download prefix before distribution. A separate fork should never subscribe to the official update channel.
 - An ad hoc build is a developer preview. Public production distribution requires a separate Developer ID signing and notarization process. Sparkle verification covers subsequent updates.

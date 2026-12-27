@@ -93,6 +93,17 @@ class PairTests(unittest.TestCase):
         self.assertFalse(self.placements)
 
     @patch("ramo.expert_trial.trial")
+    def test_benchmark_reuses_identity_and_prefers_trusted_duration(self, run):
+        run.return_value = {}
+        flags = ["--link", "test", "--model", "test", "--cpu", "--gpu", "--share-weights", "--share-activations"]
+        for extra, expected in (([], True), (["--temporary", "--timed"], False)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(flags + extra), 0)
+            args = run.call_args.args[0]
+            self.assertIs(args.persistent, expected)
+            self.assertIs(args.unlimited, expected)
+
+    @patch("ramo.expert_trial.trial")
     def test_permissions_required_before_trial(self, run):
         flags = ["--cpu", "--gpu", "--share-weights", "--share-activations"]
         for missing in flags:

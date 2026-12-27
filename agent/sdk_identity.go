@@ -3,9 +3,28 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 
 	"github.com/zalando/go-keyring"
 )
+
+// The SDK remembers only public, verified provider pins under its own
+// outbound identity. These records are never read as desktop access rules.
+func (a *agent) hasProviderPin(pin string) bool {
+	if !a.sdkPersistent || a.sdkPins == "" || !validID(pin, 64) {
+		return false
+	}
+	raw, err := privateFile(filepath.Join(a.sdkPins, pin+".peer"), 129)
+	return err == nil && string(raw) == a.me.fingerprint+" "+pin
+}
+
+func (a *agent) saveProviderPin(pin string) bool {
+	if !a.sdkPersistent || a.sdkPins == "" || !validID(pin, 64) || os.MkdirAll(a.sdkPins, 0700) != nil {
+		return false
+	}
+	return a.hasProviderPin(pin) || replacePrivate(filepath.Join(a.sdkPins, pin+".peer"), []byte(a.me.fingerprint+" "+pin))
+}
 
 // An SDK process cannot use the desktop's identity or lend memory.
 // A durable caller is an explicit opt-in shared by local SDK programs

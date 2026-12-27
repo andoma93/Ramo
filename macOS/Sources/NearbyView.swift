@@ -84,6 +84,7 @@ struct NearbyView: View {
     private var ink: Color { scheme == .dark ? .primary : RamoStyle.pine }
     @ObservedObject var model: DiscoveryModel
     @State private var panel: Panel?
+    @State private var queuedRequest: (@MainActor () -> Void)?
     @State private var showingHardware = false
     @State private var workspace = Workspace.nearby
     @State private var targetSession: String?
@@ -235,7 +236,7 @@ struct NearbyView: View {
                     .foregroundStyle(.secondary).font(.callout)
                     .padding(.horizontal, 22).padding(.vertical, 14)
                 }
-                .onChange(of: model.providers.map(\.reviewKey)) { old, current in
+                .onChange(of: model.providers.filter { !model.submitted($0) }.map(\.reviewKey)) { old, current in
                     guard model.pending == nil, let review = current.first(where: {
                         ["verify", "offer"].contains($0.state) && !old.contains($0)
                     }) else { return }
@@ -256,12 +257,18 @@ struct NearbyView: View {
         .frame(minWidth: 790, idealWidth: 940, minHeight: 570, idealHeight: 670)
         .tint(accent)
         .navigationTitle("Ramo")
-        .sheet(item: $panel) { item in
+        .sheet(item: $panel, onDismiss: {
+            // Return focus to the main window before a fast TLS response can
+            // reach the foreground check for a trusted reconnection.
+            let request = queuedRequest
+            queuedRequest = nil
+            request?()
+        }) { item in
             switch item {
             case .devices: DevicesSheet(model: model)
             case .quota: QuotaSheet(model: model)
             case .local: LocalModelSheet(model: model)
-            case .request(let peer): RequestSheet(model: model, peer: peer)
+            case .request(let peer): RequestSheet(model: model, peer: peer, queuedRequest: $queuedRequest)
             }
         }
         .onChange(of: model.ready) { _, ready in if !ready { panel = nil } }
@@ -350,9 +357,14 @@ struct NearbyView: View {
                 Toggle(isOn: Binding(get: { model.offering }, set: { model.setOffering($0) })) {
                     Text("Offer memory").frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .help("Share this Mac’s temporary alias, Ramo version, macOS version and protocol version on selected networks.")
             }
             .toggleStyle(.switch).controlSize(.small)
             .disabled(!model.ready || model.enabled.isEmpty)
+            if model.remembersSettings {
+                Text("Ramo restores these switches, networks and the sharing limit on launch. Leave Offer memory on to resume sharing.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Button { panel = .quota } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -388,9 +400,14 @@ struct NearbyView: View {
                          model.budget.pauseLabel)
                         .monospacedDigit()
                 }
-                Text(model.hasSessions ? "Changing network settings or the limit ends every session." :
-                        (model.savedPermissions.isEmpty || model.accessError != nil ? "Offering makes this Mac visible on selected networks." :
-                            "Offering makes this Mac visible and enables saved permissions."))
+                if model.hasSessions {
+                    Text("Changing network settings or the limit ends every session.")
+                } else {
+                    Text("Offering announces this Mac’s alias, Ramo, macOS and protocol versions on selected networks.")
+                    if !model.savedPermissions.isEmpty && model.accessError == nil {
+                        Text("Offering enables saved permissions.")
+                    }
+                }
             }
             .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
             if model.offering && model.notificationWarning {
@@ -425,7 +442,7 @@ struct NearbyView: View {
             }
             .padding(3).frame(maxWidth: .infinity, alignment: .leading)
             if model.hasSessions || model.browsing || model.offering {
-                Button("Stop all & disconnect", role: .destructive) { model.reset() }
+                Button("Stop all & disconnect", role: .destructive) { model.reset(saveSettings: true) }
                     .frame(maxWidth: .infinity)
                     .help("End all sessions and deselect every network")
             } else {
@@ -475,15 +492,23 @@ struct NearbyView: View {
                 .frame(width: 46, height: 46).background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: peer.name).font(.system(.headline, design: .rounded))
-                    .foregroundStyle(ink).textSelection(.enabled)
-                Text(!peer.available ? "Unavailable" : (peer.compatible ? routes : "Incompatible version"))
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: peer.name).font(.system(.headline, design: .rounded))
+                        .foregroundStyle(ink).textSelection(.enabled)
+                    Text("Unverified listing").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(verbatim: peer.softwareSummary).font(.callout).monospacedDigit()
+                Label(peer.protocolStatus, systemImage: peer.compatible ? "arrow.left.arrow.right" : "exclamationmark.triangle")
+                    .font(.callout.weight(.medium)).foregroundStyle(peer.compatible ? accent : Color.primary)
+                Text(verbatim: peer.available ? routes : "Unavailable")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
             Spacer()
             Button("Request…") { panel = .request(peer) }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!model.canRequest(peer))
+                .help(peer.compatible ? "Review this connection" : "Use compatible Ramo versions on both computers.")
         }
         .padding(16).background(accent.opacity(0.035), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(accent.opacity(0.18)))

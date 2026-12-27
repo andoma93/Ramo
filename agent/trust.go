@@ -6,6 +6,31 @@ import (
 	"time"
 )
 
+func validCaller(kind string) bool {
+	return kind == "temporary" || kind == "sdk" || kind == "desktop"
+}
+
+func (a *agent) trustsLocked(pin string) bool {
+	blocked, paired := a.known[pin]
+	return paired && !blocked && a.me.path != "" && a.accessError == "" && len(a.pendingAccess) == 0 &&
+		a.me.access[pin] == trustedRule() && a.me.current()
+}
+
+// Only a previously verified certificate can skip the second requester
+// click. This hint never authorizes incoming work. Both the actual request
+// and its final grant still pass through the normal permission checks.
+func (a *agent) reconnectLocked(s *session, trustedThere bool) bool {
+	if a.caller == "desktop" {
+		return s.Known && !a.deniedLocked(s.Fingerprint) && a.me.path != "" && a.accessError == "" &&
+			len(a.pendingAccess) == 0 && (trustedThere || a.me.access[s.Fingerprint] == trustedRule()) && a.me.current()
+	}
+	if s.savePin && trustedThere && a.hasProviderPin(s.Fingerprint) {
+		s.Known = true
+		return true
+	}
+	return false
+}
+
 // Broad consent is bound to this exact workload catalog. New workloads
 // must never inherit an existing trust decision by default.
 func trustedRule() accessRule {

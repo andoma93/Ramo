@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.21.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.22.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -42,10 +42,11 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.21.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.21.0/Ramo-0.21.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.22.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.22.0/Ramo-0.22.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
-4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
+4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all & disconnect** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
+5. Follow the [desktop demo](#desktop-demo). Quitting ends current grants while keeping your choices for next time. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
 
 If discovery is empty, check both switches, selected interfaces and **System Settings → Privacy & Security → Local Network**. A firewall, guest isolation or filtered multicast can interfere. **Enter address** accepts a private or link-local IP and port on the selected interface. Use the details shown by the lender. A link-local IPv6 zone, if supplied, must name the requester's selected interface. A manual connection follows the same identity and approval flow.
 
@@ -101,8 +102,8 @@ The simulator trusts its in-process endpoints. Identifiers are local to one simu
 ## Desktop demo
 
 1. Open Ramo on both computers. Set the lender's **Sharing limit** to at least 256 MiB. Choose the same trusted network on both computers and enable the roles above. No internet connection is needed after installation.
-2. On the requester, select the lender in **Nearby**, choose **Request…**, and review a request for 256 MiB and 600 seconds. Select **Memory test** and choose **Review connection**.
-3. On first contact, open **Fingerprint & devices** on the lender. Compare the entire lender fingerprint with the one displayed by the requester. Cancel if they differ. Choose **Confirm & request**.
+2. On the requester, select the lender in **Nearby**, choose **Request…**, and review a request for 256 MiB and 600 seconds. Select **Memory test** and choose **Connect**.
+3. On first contact, open **Fingerprint & devices** on the lender. Compare the entire lender fingerprint with the one displayed by the requester. Cancel if they differ. Choose **Confirm & request**. Later requests to a verified trusted peer can proceed directly.
 4. On the lender, open **Pending** or use **Review** in the notification. Compare the requester's entire fingerprint with the one on the requesting screen. Choose **Allow once**. If the lender reduces the amount or duration, the requester must accept the new terms.
 5. On the requester, choose **Test memory**. Ramo probes verified routes, writes generated bytes, reads them back, compares them and releases the block. The permission stays active until stopped or expired.
 6. On the lender, choose **Stop sharing** during another test. The opposite grant, if any, stays active. A matching saved permission can approve a future request. Use **Revoke access** to withdraw the permission itself. Losing a local interface ends sessions using it. Explicitly changing the network settings or quota ends every session in that app.
@@ -188,7 +189,7 @@ Coordinator  <------ local discovery ------>  Provider agent
 
 Only offering peers open a listener for incoming requests. The desktop app owns the consent UI. Disabling offers withdraws the announcement. Applying changed settings stops all sessions in that app. Either owner can end an individual grant at any time.
 
-Each Python client starts an outbound-only agent with private pipes and a temporary identity by default. An opt-in stable SDK identity uses a separate OS credential store entry. It can neither attach to an existing desktop grant nor approve incoming requests. No private device keys cross the SDK boundary. The provider verifies a fingerprint and workload. The protocol does not attest the calling application's identity.
+Each Python client starts an outbound-only agent with private pipes and a temporary identity by default. Ramo peer commands use a separate stable SDK identity by default. Use `--temporary` for a one-time caller. It can neither attach to an existing desktop grant nor approve incoming requests. No private device keys cross the SDK boundary. The provider verifies a fingerprint and workload. The protocol does not attest the calling application's identity.
 
 ### Platform choices
 
@@ -205,7 +206,7 @@ The following sections include design goals beyond the current build. The [imple
 Use [DNS-based Service Discovery](https://www.rfc-editor.org/rfc/rfc6763.html) over [Multicast DNS](https://www.rfc-editor.org/rfc/rfc6762.html) on each allowed local link. Bonjour is the Apple implementation of this approach. No central directory is required.
 
 1. **Ask first.** Publishing is off by default. Let the owner choose trusted networks and explain what nearby devices can see. On macOS, declare the service type and usage description, then handle [local network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) separately from notification permission.
-2. **Advertise little.** Use `_ramo._tcp` as a provisional development service type. Publish a temporary display alias, protocol version, and service port through DNS-SD. Keep personal names, permanent identifiers, hardware inventory, model names, memory totals, and credentials out of announcements. Explain that OS network records may still expose a host name.
+2. **Advertise little.** Use `_ramo._tcp` as a provisional development service type. Publish a temporary display alias, run ID, app version, platform, coarse OS release, protocol version and service port through DNS-SD. See [the TXT fields](agent/README.md#discovery). Nearby shows version compatibility before selection. Older v3 announcements remain eligible with unknown details. Other versions are listed but cannot be selected. Keep personal names, permanent identifiers, hardware inventory, model names, memory totals, and credentials out of announcements. Explain that OS network records may still expose a host name.
 3. **Keep every route.** Track service instance, local interface index, address family, scoped address, port, and expiry. Preserve the zone for link-local IPv6. Remove stale routes on withdrawal, expiry, sleep, and interface changes.
 4. **Verify identity.** Treat announcements as hints. Group tentative matches visually, then merge confirmed routes only when the remote device proves the same identity. Two computers with the same display name must stay distinct. Never copy trust from an address or alias.
 5. **Choose a path.** After approval, measure round-trip time, variation, and useful throughput with bounded probes. Bind each trial to its intended interface and check the actual route. For compute, prefer the lowest sum of median and p95 round-trip time. For storage, prefer high throughput. Allow a manual override.
@@ -250,7 +251,7 @@ The provider enforces the agreed duration. A lost session cannot be resumed. A s
 ### Trust and privacy
 
 - Use a maintained [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) implementation. Keep the first contact restricted to pairing and review. For the prototype, compare the full certificate fingerprints on the two screens in both directions. Store verified public identities locally and require mutual authentication for data transfers. Have the pairing design reviewed before release.
-- Generate each desktop identity locally. Store private material in the OS credential store. SDK identities are temporary unless the caller explicitly opts into persistence. If protected storage is unavailable, disable remembered pairing. Forgetting a device revokes its active leases and removes the saved identity.
+- Generate each desktop identity locally. Store private material in the OS credential store. Python `Client()` defaults to a temporary identity. Commands that request peer resources reuse the OS account’s separate SDK identity unless the operator chooses `--temporary`. If protected storage is unavailable, disable remembered pairing. Forgetting a device revokes its active leases and removes the saved identity.
 - Treat providers as trusted with the data they receive. Transport encryption protects traffic in transit. A provider with control of its machine may inspect data in use. Explain this before sending model data or prompts. Revocation cannot retract bytes already delivered.
 - Keep diagnostics local and opt-in. Exclude prompts, payloads, keys, device names, network addresses, and file locations from exported logs. Use synthetic data for public reports.
 
@@ -427,7 +428,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 ### Step 18 — Authorize a peer until revoked
 
 - [x] Keep one-time approval as the default. Save a separate local rule for a verified identity, interface, workload, permissions, memory and maximum session duration. Support a separate stable SDK identity.
-- [x] Stop active access on revocation and test a fresh request after restarting the provider. Keep offering off after launch and recheck memory before every new session.
+- [x] Stop active access on revocation and test a fresh request after restarting the provider. Keep offering off on first launch and recheck memory before every new session.
 
 ### Step 19 — Support larger grants under pressure
 
@@ -599,6 +600,13 @@ The [decode guide](DECODE.md) covers the optional dynamic reserve and direct gro
 - [ ] Sustain 35 decode tokens/s on **every** changed prompt with the reference output.
 
 On the [M5 test host](DECODE.md#m5-measurements), dynamic reservation raised the minimum from 15.54 to 16.17 tokens/s on 24 short answers at 6,000 MiB. Aggregate decode moved from 23.40 to 23.45. No configuration reached 35 on any of the 228 changing-prompt replies. Six of 12 immediate repeats did so in a separate profiling run.
+
+### Discovery and trust before the next physical test
+
+- [x] Display the Ramo version, platform, OS release, protocol and compatibility on discovered routes. Keep trust out of DNS-SD.
+- [x] Reuse verified trust across desktop restarts and repeated SDK trials. Distinguish temporary callers and enforce revocation.
+- [x] Restore selected interfaces, browsing, offering and quota on relaunch. Save disabled states and keep safety pauses separate.
+- [ ] Repeat on two updated physical Macs after each app restarts, then disable sharing and check revocation.
 
 ### Step 35.7 — Reduce time spent waiting for cold rows
 

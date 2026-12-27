@@ -30,6 +30,10 @@ type agent struct {
 	hardware        hardware.Profile
 	pressureSamples int
 	sdkPersistent   bool
+	caller          string
+	sdkPins         string
+	restorable      bool
+	restoring       *networkPreferences
 	configID        int
 	accessError     string
 	pendingAccess   map[string]string // Unsaved revocations, blocks and forget decisions only.
@@ -63,8 +67,10 @@ type session struct {
 	deadline    time.Time
 	leaseEnd    time.Time // Requester starts its clock when it accepts the final offer.
 	wireTrust   bool      // Peer supports the optional v3 trust negotiation.
-	wire        string    // Local notification IDs are independent of peer-chosen IDs.
-	controlLink string    // The data channel may later choose another link.
+	wireCaller  bool
+	savePin     bool
+	wire        string // Local notification IDs are independent of peer-chosen IDs.
+	controlLink string // The data channel may later choose another link.
 	routes      []route
 	send        chan packet
 	worker      *worker
@@ -137,6 +143,15 @@ func (a *agent) end(s *session, reason string) {
 }
 
 func (a *agent) rememberLocked(s *session) {
+	if s == a.in && s.Caller == "temporary" {
+		return
+	}
+	if a.sdkPersistent {
+		if s.savePin && s.Trusted && !a.saveProviderPin(s.Fingerprint) {
+			a.notice = "Could not remember this provider. Check the fingerprint next time."
+		}
+		return
+	}
 	if (s.Known && s.remember == nil) || a.accessError != "" {
 		return
 	}
@@ -162,8 +177,12 @@ func (a *agent) snapshot() screen {
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
 	v.Hardware.AvailableMiB = v.Budget.AvailableMiB
 	v.ConfigID = a.configID
+	v.SupportsReconnect = a.sdkPersistent && a.sdkPins != ""
 	v.AccessError, v.RetryAccess = a.accessError, len(a.pendingAccess) > 0
 	if v.AccessError != "" {
+		if strings.HasPrefix(a.notice, "Network settings could not be saved.") {
+			v.AccessError += " " + a.notice
+		}
 		v.Notice = v.AccessError
 	}
 	for id, n := range a.links {
@@ -235,6 +254,7 @@ func (a *agent) tick() {
 		a.disableAccessLocked("Saved decisions changed. Automatic access stopped. Reopen Ramo to review.")
 	}
 	a.refreshLocked()
+	a.resumeNetworksLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
 			a.endLocked(s, "Time expired. Request again.")
@@ -250,14 +270,30 @@ func (a *agent) action(c command) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	defer a.changed()
+	if c.Op == "restore" {
+		if a.restorable {
+			a.restorable = false
+			a.restoreSettingsLocked()
+		}
+		return
+	}
+	if c.Op == "configure" || c.Op == "reset" {
+		a.restorable, a.restoring = false, nil
+	}
 	if (c.Op == "reset" || c.Op == "configure") && c.ConfigID > 0 {
 		a.configID = c.ConfigID
 	}
 	if c.Op == "reset" {
 		a.resetLocked("Sharing stopped. Select a trusted link again.")
+		if c.SaveSettings {
+			a.saveSettingsLocked()
+		}
 		return
 	}
 	if a.known == nil {
+		if c.Op == "configure" && c.SaveSettings {
+			a.saveSettingsLocked()
+		}
 		return
 	}
 	switch c.Op {
@@ -266,6 +302,9 @@ func (a *agent) action(c command) {
 		return
 	case "configure":
 		a.configureLocked(c)
+		if c.SaveSettings {
+			a.saveSettingsLocked()
+		}
 		return
 	case "forget", "block", "revokeAccess":
 		if !validID(c.Fingerprint, 64) {
@@ -306,7 +345,11 @@ func (a *agent) action(c command) {
 		}
 		routes := a.routesLocked(c)
 		if len(routes) == 0 {
-			a.notice = "Select an available private address and port on an enabled local link."
+			if p := a.candidates[c.Peer]; c.Op == "request" && p != nil && !p.Compatible {
+				a.notice = "Incompatible Ramo protocol. Both computers must use v" + protocolVersion + "."
+			} else {
+				a.notice = "Select an available private address and port on an enabled local link."
+			}
 			return
 		}
 		a.startReviewLocked(routes, c)
@@ -414,7 +457,9 @@ func main() {
 			if len(os.Args) != 2 {
 				os.Exit(2)
 			}
-			newAgent(loadRecord(generate()), workerPath).runSDK(os.Stdin, os.Stdout)
+			a := newAgent(loadRecord(generate()), workerPath)
+			a.caller = "temporary"
+			a.runSDK(os.Stdin, os.Stdout)
 		case "--sdk-device":
 			if len(os.Args) != 2 {
 				os.Exit(2)
@@ -425,6 +470,10 @@ func main() {
 			}
 			a := newAgent(d, workerPath)
 			a.sdkPersistent = true
+			a.caller = "sdk"
+			if dir, err := os.UserConfigDir(); err == nil {
+				a.sdkPins = filepath.Join(dir, "Ramo", "sdk", d.fingerprint)
+			}
 			a.runSDK(os.Stdin, os.Stdout)
 		case "--inference-worker":
 			os.Exit(childMain(os.Args[2:]))
@@ -434,6 +483,11 @@ func main() {
 		return
 	}
 	a := newAgent(device(), workerPath)
+	a.restorable = true
+	a.caller = "desktop"
+	if a.me.path == "" {
+		a.caller = "temporary"
+	}
 	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)
 }

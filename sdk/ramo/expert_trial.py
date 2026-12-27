@@ -95,13 +95,13 @@ def _terms(stage_layers):
 
 
 def _request(client, link, terms, *, adaptive=False):
-    from .__main__ import accept, verify, _safe
+    from .__main__ import accept, verify, _peer_label
     client.select([link], browse=True)
     nearby = client.discover(4)
     if not nearby:
         raise RamoError("No compatible provider on this link.")
     for i, peer in enumerate(nearby, 1):
-        print(f"{i}. {_safe(peer.name)} (unverified)")
+        print(f"{i}. {_peer_label(peer)}")
     n = _integer(int(input("Provider number: ")), 1, len(nearby))
     return client.request(nearby[n - 1], terms, link=link, verify=verify, accept=accept if adaptive else None)
 
@@ -138,7 +138,7 @@ def _choose(args, lease):
 
 def trial(args):
     terms = replace(_terms(args.stage_layers or args.auto_stage), unlimited=args.unlimited)
-    with Client(args.agent, persistent=args.persistent) as client:
+    with Client(args.agent, persistent=args.persistent, reconnect=args.persistent) as client:
         if not client.budget["maximumMiB"]:
             raise RamoError("No available memory headroom.")
         with LocalModel("mlx", args.model, cpu=True, gpu=True, stream=True,
@@ -184,8 +184,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     _auto_options(parser)
     parser.add_argument("--agent")
-    parser.add_argument("--persistent", action="store_true", help="Use the stable SDK identity in the OS key store")
-    parser.add_argument("--unlimited", action="store_true", help="Request no time limit if trusted, otherwise 600 s")
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument("--persistent", action="store_true", default=True,
+                          help="Use the stable SDK identity shared by this OS account (default)")
+    identity.add_argument("--temporary", action="store_false", dest="persistent",
+                          help="Use a one-time identity without saved trust")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--unlimited", action="store_true", default=True,
+                          help="Request no time limit if trusted, otherwise 600 s (default)")
+    duration.add_argument("--timed", action="store_false", dest="unlimited", help="Always request 600 s")
     parser.add_argument("--model", required=True, help="Local MLX Qwen3 MoE directory")
     parser.add_argument("--link", required=True, help="One trusted interface ID")
     parser.add_argument("--layer", type=int, default=0)
@@ -213,6 +220,8 @@ def main(argv=None):
         if args.report and args.report.exists():
             raise ValueError("Choose a new report file.")
         count = args.stage_layers or args.auto_stage
+        if args.persistent:
+            print("Using the stable Ramo tools identity shared by this OS account. Use --temporary for one-time access.")
         if count:
             print(f"Sharing up to {count} full decoder layers and hidden states with a trusted provider. "
                   f"Inputs can reveal tokens. The provider holds KV state. Requesting {_terms(count).mib} MiB.")

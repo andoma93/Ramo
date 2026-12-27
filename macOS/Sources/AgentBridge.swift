@@ -11,6 +11,20 @@ struct PeerInfo: Decodable, Identifiable {
     let id, name: String
     let links: [String]
     let available, compatible: Bool
+    // The agent filters discovery metadata and determines protocol compatibility.
+    // These optional hints never identify the computer or authorize a session.
+    var appVersion, os, osVersion, protocolVersion: String?
+
+    var softwareSummary: String {
+        let app = appVersion.map { "Ramo \($0)" } ?? "App version unknown"
+        let system = os.map { $0 + (osVersion.map { " \($0)" } ?? "") } ?? "OS unknown"
+        return "\(app) · \(system)"
+    }
+
+    var protocolStatus: String {
+        let version = protocolVersion.map { "Protocol v\($0)" } ?? "Protocol version unknown"
+        return "\(version) · \(compatible ? "Compatible" : "Incompatible")"
+    }
 }
 
 struct DeviceInfo: Decodable, Identifiable, Equatable {
@@ -225,6 +239,25 @@ struct Session: Decodable, Identifiable {
     var requestedUnlimited: Bool?
     var trusted: Bool?
     var unlimited: Bool?
+    var caller: String?
+    var reconnect: Bool?
+    var requestID: String?
+
+    // Older agents omit the caller hint. The authenticated fingerprint always
+    // determines which permission applies, including for SDK requests.
+    var canSaveCaller: Bool { caller == nil || caller == "desktop" || caller == "sdk" }
+
+    var callerDescription: String? {
+        switch caller {
+        case "temporary":
+            "Temporary identity · One-time approval only. Request again with a persistent Ramo identity to save access."
+        case "sdk":
+            "Ramo tools · Programs on the requester’s account can share this saved identity. The desktop app uses a separate fingerprint."
+        case "desktop": "Ramo desktop · Saved app identity"
+        case nil: nil
+        default: "Unknown identity type · One-time approval only"
+        }
+    }
 
     var workerMemory: String? {
         guard granted, let bytes = workerRSSBytes, bytes > 0 else { return nil }
@@ -240,6 +273,8 @@ struct Session: Decodable, Identifiable {
     // also replaces the SwiftUI card, clearing its identity and permission checks.
     struct ReviewKey: Hashable {
         let id, state, fingerprint, peer, route: String
+        let caller, requestID: String?
+        let reconnect: Bool
         let mib, seconds: Int
         let known, adaptive, automatic, requestedUnlimited, trusted, unlimited: Bool
         let workload: Workload
@@ -247,6 +282,7 @@ struct Session: Decodable, Identifiable {
 
     var reviewKey: ReviewKey {
         ReviewKey(id: id, state: state, fingerprint: fingerprint, peer: peer, route: route,
+                  caller: caller, requestID: requestID, reconnect: reconnect == true,
                   mib: mib, seconds: seconds, known: known, adaptive: adaptive,
                   automatic: automatic == true, requestedUnlimited: requestedUnlimited == true,
                   trusted: trusted == true, unlimited: unlimited == true, workload: workload)
@@ -317,6 +353,7 @@ struct AgentCommand: Encodable {
     var trust: Bool?
     var unlimited: Bool?
     var configID: Int?
+    var saveSettings: Bool?
 }
 
 @MainActor

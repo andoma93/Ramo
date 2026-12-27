@@ -3,53 +3,56 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
-	ConfigID    int      `json:"configID,omitempty"`
-	Remember    bool     `json:"remember,omitempty"` // Local approval only.
-	Trust       bool     `json:"trust,omitempty"`    // Local approval only.
-	Unlimited   bool     `json:"unlimited,omitempty"`
-	Goal        string   `json:"goal,omitempty"`
-	Workload    string   `json:"workload"`
-	Adaptive    bool     `json:"adaptive"`
-	Model       bool     `json:"model"`
-	Cpu         bool     `json:"cpu"`
-	Gpu         bool     `json:"gpu"`
-	Repetitions int      `json:"repetitions"`
-	Op          string   `json:"op"`
-	Id          string   `json:"id"`
-	Peer        string   `json:"peer"`
-	Link        string   `json:"link"`
-	Address     string   `json:"address"`
-	Port        int      `json:"port"`
-	Links       []string `json:"links,omitempty"`
-	Browse      bool     `json:"browse"`
-	Offer       bool     `json:"offer"`
-	Limit       int      `json:"limit"`
-	Mib         int      `json:"mib"`
-	Seconds     int      `json:"seconds"`
-	Fingerprint string   `json:"fingerprint"`
+	SaveSettings bool     `json:"saveSettings,omitempty"`
+	Reconnect    bool     `json:"reconnect,omitempty"` // SDK only. Remember a verified, trusted provider.
+	ConfigID     int      `json:"configID,omitempty"`
+	Remember     bool     `json:"remember,omitempty"` // Local approval only.
+	Trust        bool     `json:"trust,omitempty"`    // Local approval only.
+	Unlimited    bool     `json:"unlimited,omitempty"`
+	Goal         string   `json:"goal,omitempty"`
+	Workload     string   `json:"workload"`
+	Adaptive     bool     `json:"adaptive"`
+	Model        bool     `json:"model"`
+	Cpu          bool     `json:"cpu"`
+	Gpu          bool     `json:"gpu"`
+	Repetitions  int      `json:"repetitions"`
+	Op           string   `json:"op"`
+	Id           string   `json:"id"`
+	Peer         string   `json:"peer"`
+	Link         string   `json:"link"`
+	Address      string   `json:"address"`
+	Port         int      `json:"port"`
+	Links        []string `json:"links,omitempty"`
+	Browse       bool     `json:"browse"`
+	Offer        bool     `json:"offer"`
+	Limit        int      `json:"limit"`
+	Mib          int      `json:"mib"`
+	Seconds      int      `json:"seconds"`
+	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
-	ConfigID         int               `json:"configID,omitempty"`
-	AccessError      string            `json:"accessError,omitempty"`
-	RetryAccess      bool              `json:"retryAccess,omitempty"`
-	CallerPersistent bool              `json:"callerPersistent,omitempty"`
-	Budget           memoryBudget      `json:"budget"`
-	Hardware         hardware.Profile  `json:"hardware"`
-	Outgoings        []sessionView     `json:"outgoings"`
-	Ended            map[string]string `json:"ended"`
-	Connecting       bool              `json:"connecting"`
-	Alias            string            `json:"alias"`
-	Fingerprint      string            `json:"fingerprint"`
-	Persistent       bool              `json:"persistent"`
-	Browse           bool              `json:"browse"`
-	Offer            bool              `json:"offer"`
-	Limit            int               `json:"limit"`
-	Links            []linkView        `json:"links"`
-	Peers            []peerView        `json:"peers"`
-	Known            []person          `json:"known"`
-	Notice           string            `json:"notice"`
-	Incoming         *sessionView      `json:"incoming"`
-	Outgoing         *sessionView      `json:"outgoing"`
+	SupportsReconnect bool              `json:"supportsReconnect,omitempty"`
+	ConfigID          int               `json:"configID,omitempty"`
+	AccessError       string            `json:"accessError,omitempty"`
+	RetryAccess       bool              `json:"retryAccess,omitempty"`
+	CallerPersistent  bool              `json:"callerPersistent,omitempty"`
+	Budget            memoryBudget      `json:"budget"`
+	Hardware          hardware.Profile  `json:"hardware"`
+	Outgoings         []sessionView     `json:"outgoings"`
+	Ended             map[string]string `json:"ended"`
+	Connecting        bool              `json:"connecting"`
+	Alias             string            `json:"alias"`
+	Fingerprint       string            `json:"fingerprint"`
+	Persistent        bool              `json:"persistent"`
+	Browse            bool              `json:"browse"`
+	Offer             bool              `json:"offer"`
+	Limit             int               `json:"limit"`
+	Links             []linkView        `json:"links"`
+	Peers             []peerView        `json:"peers"`
+	Known             []person          `json:"known"`
+	Notice            string            `json:"notice"`
+	Incoming          *sessionView      `json:"incoming"`
+	Outgoing          *sessionView      `json:"outgoing"`
 }
 type linkView struct {
 	Id      string `json:"id"`
@@ -59,11 +62,15 @@ type linkView struct {
 	Port    int    `json:"port"`
 }
 type peerView struct {
-	Id         string   `json:"id"`
-	Name       string   `json:"name"`
-	Links      []string `json:"links"`
-	Available  bool     `json:"available"`
-	Compatible bool     `json:"compatible"`
+	AppVersion      string   `json:"appVersion,omitempty"`
+	OS              string   `json:"os,omitempty"`
+	OSVersion       string   `json:"osVersion,omitempty"`
+	ProtocolVersion string   `json:"protocolVersion,omitempty"`
+	Id              string   `json:"id"`
+	Name            string   `json:"name"`
+	Links           []string `json:"links"`
+	Available       bool     `json:"available"`
+	Compatible      bool     `json:"compatible"`
 }
 type person struct {
 	Fingerprint string      `json:"fingerprint"`
@@ -71,6 +78,9 @@ type person struct {
 	Access      *accessView `json:"access,omitempty"`
 }
 type sessionView struct {
+	RequestID string `json:"requestID,omitempty"`
+	Reconnect bool   `json:"reconnect,omitempty"`
+	Caller    string `json:"caller,omitempty"`
 	// Provider desktop only. Zero means no current measurement.
 	WorkerRSSBytes int64 `json:"workerRSSBytes,omitempty"`
 
@@ -97,6 +107,7 @@ type sessionView struct {
 	Result             string        `json:"result"`
 }
 type packet struct {
+	Caller    string        `json:"caller,omitempty"`
 	TrustV1   bool          `json:"trustV1,omitempty"`
 	Trusted   bool          `json:"trusted,omitempty"`
 	Unlimited bool          `json:"unlimited,omitempty"`

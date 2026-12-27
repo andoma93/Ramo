@@ -55,6 +55,7 @@ def run(root, desktop):
     app.render(state)
     root.update_idletasks()
     check(not stub.commands)
+    check("unavailable" in app.preference_hint.cget("text"))
     check("8 GiB" in app.hardware.cget("text"))
     check("High risk" in app.sharing.risk.cget("text"))
     check("Host reserve 1024" in app.sharing.details.cget("text"))
@@ -84,7 +85,8 @@ def run(root, desktop):
     app.browse.set(True)
     app.offer.set(True)
     app.configure()
-    check(stub.commands[-1] == dict(op="configure", configID=1, browse=True, offer=True, limit=1024, links=["demo"]))
+    check(stub.commands[-1] == dict(op="configure", configID=1, saveSettings=True, browse=True, offer=True,
+                                    limit=1024, links=["demo"]))
     app.render(state)
     app.configure()
     check(app.awaiting == "configure" and all(c.instate(["disabled"]) for c in app.settings))
@@ -99,7 +101,18 @@ def run(root, desktop):
     ])
     app.render(state)
     check(not app.awaiting and all(c.instate(["!disabled"]) for c in app.settings))
+    check(app.request_button.instate(["disabled"]) and app.peers.set("peer", "Ramo") == "—")
     app.peers.selection_set("peer")
+    current = dict(state["peers"][0], appVersion="0.22.0", os="Linux", osVersion="6.8", protocolVersion="3")
+    app.render(dict(state, peers=[dict(current, protocolVersion="2", compatible=False)]))
+    check(app.peers.set("peer", "Protocol") == "v2 · Incompatible")
+    check(app.request_button.instate(["disabled"]))
+    app.request_button.invoke()
+    check(len(stub.commands) == 1)
+    state["peers"] = [current]
+    app.render(state)
+    check(app.peers.set("peer", "System") == "Linux 6.8" and app.peers.set("peer", "Ramo") == "0.22.0")
+    check(app.peers.set("peer", "Protocol") == "v3 · Compatible" and app.request_button.instate(["!disabled"]))
     app.request_amount.slider.set(65536)
     app.request(False)
     check(stub.commands[-1]["op"] == "request" and stub.commands[-1]["mib"] == 65536)
@@ -142,6 +155,13 @@ def run(root, desktop):
             check(stub.latest_check == (16, 1024))
     check(len(stub.commands) == 5)
     state["persistent"] = True
+    app.render(dict(state, incoming=dict(state["incoming"], caller="temporary")))
+    check("Offer memory" in app.preference_hint.cget("text"))
+    check(action(app.pages[1], "Save limits…").instate(["disabled"]))
+    check(action(app.pages[1], "Trust computer…").instate(["disabled"]))
+    check(action(app.pages[1], "Allow once").instate(["!disabled"]))
+    check("No time limit" not in app.incoming.status.cget("text"))
+    state["incoming"]["caller"] = "sdk"
     app.render(state)
     app.incoming.amount.value.set("12")
     app.incoming.amount.seconds.set("50")
@@ -283,6 +303,29 @@ def run(root, desktop):
                   if isinstance(w, ttk.Button)))
     diagnostics.destroy()
     state["outgoings"] = []
+    app.render(state)
+    # A single fresh user request can automatically confirm its own trusted review once.
+    app.request(False)
+    pending = stub.commands[-1]
+    check(pending["op"] == "request" and len(pending["id"]) == 32)
+    review = dict(session, id="review", known=True, requestID=pending["id"], peer="peer",
+                  reconnect=True, mib=pending["mib"], seconds=pending["seconds"])
+    count = len(stub.commands)
+    app.render(dict(state, outgoings=[review]))
+    app.render(dict(state, outgoings=[review]))
+    check(len(stub.commands) == count + 1 and stub.commands[-1] == dict(op="confirm", id="review"))
+    check(not any(w.cget("text") == "Confirm and request" for w in widgets(app.pages[2])
+                  if isinstance(w, ttk.Button)))
+    app.render(state)
+    app.request(True)
+    pending = stub.commands[-1]
+    check(pending["op"] == "manual" and pending["id"] != review["requestID"])
+    changed = dict(review, id="changed", requestID=pending["id"], mib=pending["mib"] - 1)
+    app.render(dict(state, outgoings=[changed]))
+    app.render(dict(state, outgoings=[dict(changed, mib=pending["mib"])]))
+    check(stub.commands[-1] == pending)
+    check(action(app.pages[2], "Confirm and request").instate(["!disabled"]))
+    app.render(state)
     stub.check = lambda grant=0: "Locked"
     check(not app.send(dict(op="test", id="one")))
     check(stub.commands[-1] == dict(op="reset", configID=2))
@@ -303,6 +346,10 @@ def run(root, desktop):
     check("0 active grants" in cluster.connections.cget("text"))
     check(all(c.instate(["!disabled"]) for c in app.settings))
 
+    action(root, "Stop all").invoke()
+    check(stub.commands[-1] == dict(op="reset", configID=3, saveSettings=True))
+    app.render(dict(off, configID=3))
+
     def broken(_):
         raise BrokenPipeError
 
@@ -311,7 +358,7 @@ def run(root, desktop):
     app.toggle()
     app.offer.set(True)
     app.configure()
-    app.render(dict(state, configID=3))
+    app.render(dict(state, configID=4))
     check(app.ended and stub.closed and not app.offer.get())
     check(cluster.connections.cget("text") == "Agent stopped" and not cluster.sessions.get_children())
     cluster.destroy()

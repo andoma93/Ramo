@@ -20,6 +20,15 @@ enum MacSafety {
         return unlocked
     }
 
+    // A pressure event may arrive after launch. Check the current level before
+    // resuming the user's saved network choices, even if the app opened idle.
+    static var canRestore: Bool {
+        var level: UInt32 = 0
+        var size = MemoryLayout.size(ofValue: level)
+        return unlocked && sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 &&
+            size == MemoryLayout.size(ofValue: level) && level == 1
+    }
+
     // Promoting a paired device happens in the foreground devices sheet.
     // All incoming grant approvals still require the main window itself.
     @MainActor static var canApproveFromSheet: Bool {
@@ -125,6 +134,19 @@ final class DesktopEvents: NSObject, UNUserNotificationCenterDelegate {
             }
         }
         observers.append((center, token))
+    }
+
+    // Restoring an existing offer must never open a permissions prompt.
+    func checkNotificationAccess() {
+        center.getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                guard let self, !self.requestingPermission, let model = self.model else { return }
+                self.canNotify = allowed
+                model.notificationWarning = !allowed
+                self.updatePending(model.pending)
+            }
+        }
     }
 
     func requestPermission() {

@@ -259,6 +259,11 @@ class Target:
     _peer: str = field(default="", repr=False)
     _address: str = field(default="", repr=False)
     _port: int = field(default=0, repr=False)
+    app_version: str = ""
+    os: str = ""
+    os_version: str = ""
+    protocol_version: str = ""
+    compatible: bool | None = None  # Manual addresses have no announcement.
 
 
 @dataclass(frozen=True)
@@ -282,9 +287,12 @@ class Grants:
 class Client:
     """Create one outbound-only private agent. Use as a context manager."""
 
-    def __init__(self, agent=None, *, persistent=False):
+    def __init__(self, agent=None, *, persistent=False, reconnect=False):
         if type(persistent) is not bool:
             raise ValueError("Choose a temporary or persistent SDK identity.")
+        if type(reconnect) is not bool or (reconnect and not persistent):
+            raise ValueError("Reconnecting to verified providers requires a persistent SDK identity.")
+        self._reconnect = reconnect
         self._persistent = persistent
         self._owner = (os.getpid(), threading.current_thread())
         self._pipe = Pipe(agent, persistent=True) if persistent else Pipe(agent)
@@ -336,7 +344,7 @@ class Client:
             if screen.get("callerPersistent", False) is not self._persistent:
                 raise ProtocolError("The agent could not establish the requested SDK identity.")
             if screen.get("persistent") or screen.get("offer") or screen.get("incoming"):
-                raise ProtocolError("Expected a temporary, outbound-only agent.")
+                raise ProtocolError("Expected an outbound-only agent.")
             if self._seq > 1 and screen.get("fingerprint") != self.fingerprint:
                 raise ProtocolError("The local identity changed during the session.")
             sessions = screen["outgoings"] or []
@@ -417,15 +425,21 @@ class Client:
         if set(links) != set(self._selected):
             raise Unavailable("One or more links are unavailable.")
 
-    def discover(self, seconds=2):
-        """Return available compatible peers. Names are unverified display hints."""
+    def discover(self, seconds=2, *, include_incompatible=False):
+        """Return available peers. Version and OS fields are unverified hints."""
+        if type(include_incompatible) is not bool:
+            raise ValueError("Choose whether to include incompatible providers.")
         if not self._screen.get("browse"):
             raise RamoError("Select trusted links with browse=True first.")
         _integer(seconds, 0, 30)
         time.sleep(seconds)
         self.refresh()
-        return tuple(Target(p["name"], tuple(p["links"]), self._scope, p["id"])
-                     for p in self._screen["peers"] or [] if p["available"] and p["compatible"])
+        return tuple(Target(p["name"], tuple(p["links"]), self._scope, p["id"],
+                            app_version=p.get("appVersion", ""), os=p.get("os", ""),
+                            os_version=p.get("osVersion", ""), protocol_version=p.get("protocolVersion", ""),
+                            compatible=p.get("compatible") is True)
+                     for p in self._screen["peers"] or []
+                     if p["available"] and (include_incompatible or p.get("compatible") is True))
 
     def manual(self, link, address, port):
         self._check()
@@ -499,10 +513,12 @@ class Client:
             self.refresh()
 
     def request(self, target, terms, *, verify, accept=None, link=""):
-        """Request one provider. Callbacks must explicitly return True to proceed."""
+        """Verify the certificate, reusing a matching trusted pin only with reconnect=True."""
         self._check()
         if not isinstance(target, Target) or target._scope is not self._scope:
             raise ValueError("This target belongs to another client or link selection.")
+        if target.compatible is False:
+            raise RamoError("This provider uses an incompatible Ramo protocol.")
         if not isinstance(terms, Terms) or not callable(verify):
             raise ValueError("Supply Terms and a fingerprint verification callback.")
         if self._requesting or (link and link not in target.links):
@@ -513,11 +529,15 @@ class Client:
         self._requesting = True
         key = None
         try:
+            reuse = self._reconnect and self._screen.get("supportsReconnect") is True
+            fields = terms._fields()
+            if reuse:
+                fields["reconnect"] = True
             if target._peer:
-                self._send("request", peer=target._peer, link=link, **terms._fields())
+                self._send("request", peer=target._peer, link=link, **fields)
             else:
                 self._send("manual", address=target._address, port=target._port,
-                           link=target.links[0], **terms._fields())
+                           link=target.links[0], **fields)
             self._wait(lambda: not self._screen["connecting"])
             fresh = set(self._rows) - before
             if len(fresh) != 1:
@@ -529,7 +549,10 @@ class Client:
                 raise ProtocolError("Invalid initial review.")
             if any(l.fingerprint == pin for l in self._leases.values()):
                 raise RamoError("This provider is already active.")
-            if verify(self.fingerprint, pin) is not True:
+            verified = (reuse and row.get("reconnect") is True and row.get("known") is True
+                        and row.get("caller") == "sdk" and row.get("route") in target.links
+                        and (not link or row["route"] == link) and (not target._peer or row.get("peer") == target._peer))
+            if not verified and verify(self.fingerprint, pin) is not True:
                 raise Declined("Identity comparison declined.")
             self._send("confirm", id=key, **terms._fields())
             while True:

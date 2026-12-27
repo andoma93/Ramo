@@ -15,6 +15,14 @@ def _safe(text):
     return "".join(c for c in str(text) if c.isprintable())[:256]
 
 
+def _peer_label(peer):
+    system = " ".join(filter(None, (peer.os, peer.os_version))) or "Unknown OS"
+    status = "Compatible" if peer.compatible else "Incompatible"
+    protocol = f"v{peer.protocol_version}" if peer.protocol_version else "unknown"
+    return _safe(f"{peer.name}  •  Ramo {peer.app_version or 'unknown'}  •  {system}  •  "
+                 f"Protocol {protocol}  •  {status}  •  {', '.join(peer.links)}  •  unverified")
+
+
 def _yes(question):
     return input(question + " [yes/no] ").strip().lower() == "yes"
 
@@ -54,11 +62,11 @@ def _targets(client, args):
     client.select(links, browse=not manual)
     if manual:
         return [client.manual(link, address, int(port)) for link, address, port in manual]
-    nearby = client.discover(args.wait)
+    nearby = client.discover(args.wait, include_incompatible=args.command == "discover")
     for index, peer in enumerate(nearby, 1):
-        print(f"{index}. {_safe(peer.name)}  •  {_safe(', '.join(peer.links))}  •  unverified")
+        print(f"{index}. {_peer_label(peer)}")
     if args.command == "discover":
-        print(f"Found {len(nearby)} compatible providers.")
+        print(f"Found {sum(p.compatible is True for p in nearby)} compatible providers.")
         return []
     wanted = args.providers or 1
     if len(nearby) < wanted:
@@ -258,7 +266,7 @@ def _generate(args):
         if terms is None:
             return 0
         _approve_experts(args, terms)
-        with Client(args.agent, persistent=args.persistent) as client:
+        with Client(args.agent, persistent=args.persistent, reconnect=args.persistent) as client:
             for link in client.links:
                 print(f"{_safe(link.id)}  •  {_safe(link.title)}")
             target, = _targets(client, args)
@@ -321,8 +329,11 @@ def _hardware_test(args):
 
 def main():
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
-    parser.add_argument("--persistent", action="store_true",
-                        help="Use the OS key store for a stable, outbound-only SDK identity")
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument("--persistent", action="store_true", default=None,
+                          help="Use the stable SDK identity shared by this OS account (default for peer requests)")
+    identity.add_argument("--temporary", action="store_false", dest="persistent",
+                          help="Use a one-time identity without saved trust")
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
     commands = parser.add_subparsers(dest="command", required=True)
     configure(commands.add_parser("serve", allow_abbrev=False, help="Serve one local model on loopback"))
@@ -362,7 +373,7 @@ def main():
     commands.add_parser("info", help="Show local hardware and links without browsing")
     local = commands.add_parser("local", help="Run the fixed model locally after consent")
     local.add_argument("tokens", type=int, nargs="+")
-    discover = commands.add_parser("discover", help="List compatible peers on chosen links")
+    discover = commands.add_parser("discover", help="List nearby versions and protocol compatibility")
     demo = commands.add_parser("demo", help="Request one or more simultaneous grants")
     for sub in (demo, generate):
         sub.add_argument("--unlimited", action="store_true", help="Request no time limit if trusted by the provider")
@@ -385,6 +396,12 @@ def main():
         sub.add_argument("--jobs", type=int, choices=range(1, 65), metavar="N",
                          help="CPU jobs using the supplied IDs, 1 to 64, default 8 with --goal")
     args = parser.parse_args()
+    remote = (args.command == "demo" or args.command == "generate" and args.expert_layer is not None
+              or args.command == "serve" and args.auto_stage is not None)
+    if args.persistent is None:
+        args.persistent = remote
+    if remote and args.persistent:
+        print("Using the stable Ramo tools identity shared by this OS account. Use --temporary for one-time access.")
     try:
         if args.command == "serve":
             return serve(args)
@@ -392,7 +409,7 @@ def main():
             return _hardware_test(args)
         if args.command == "generate":
             return _generate(args)
-        with Client(args.agent, persistent=args.persistent) as client:
+        with Client(args.agent, persistent=args.persistent, reconnect=args.persistent) as client:
             if args.command == "local":
                 if args.jobs and not args.goal:
                     raise ValueError("--jobs requires --goal.")

@@ -1,4 +1,4 @@
-"""Guided, operator-verified Ramo 0.21.0 memory trial on a trusted local link."""
+"""Guided, operator-verified Ramo 0.22.0 memory trial on a trusted local link."""
 
 import argparse
 import json
@@ -52,7 +52,7 @@ class Trial:
         self.client, self.args = client, args
         self.primary = None
         self.link = args.link
-        self.report = dict(version="0.21.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
+        self.report = dict(version="0.22.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
                            measurements=[], operatorConfirmed=[])
 
     def witness(self, key, question):
@@ -189,8 +189,8 @@ class Trial:
                 pass
             time.sleep(3.1)  # The provider spaces incoming review requests.
         print("\nQuit and reopen the main provider app. Keep this requester running.")
-        print("Check its saved rule, select the same trusted link and enable offering again.")
-        self.witness("providerRestarted", "Did the provider restart with offering off and retain the rule?")
+        print("Check the saved rule, the restored link and Offer memory on the provider.")
+        self.witness("providerRestarted", "Did the provider restore the same link, offering and the saved rule?")
         self.client.select([self.link], browse=not self.args.manual)  # Discard stale discovery entries.
         with ExitStack() as stack:
             if self.args.survivor:
@@ -211,10 +211,11 @@ class Trial:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m ramo.peer_trial", description=__doc__)
-    parser.add_argument("--agent", help="Path to a trusted Ramo 0.21.0 agent")
+    parser.add_argument("--agent", help="Path to a trusted Ramo 0.22.0 agent")
     parser.add_argument("--link", help="One trusted requester interface ID")
     parser.add_argument("--manual", action="store_true", help="Prompt for each endpoint instead of discovery")
-    parser.add_argument("--persistent", action="store_true", help="Ask to use the OS account's saved SDK identity")
+    parser.add_argument("--persistent", action="store_true", default=True,
+                        help="Use the OS account's saved SDK identity (required for the saved permission trial)")
     parser.add_argument("--survivor", action="store_true", help="Check a second independent provider after revocation")
     parser.add_argument("--report", type=Path, help="Create a new local JSON file after a completed trial")
     args = parser.parse_args(argv)

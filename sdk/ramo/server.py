@@ -388,7 +388,7 @@ def serve(args):
                     raise ValueError("Select the supported Qwen3 MoE checkpoint.")
             stack.enter_context(model)
             if args.auto_stage:
-                client = stack.enter_context(Client(args.agent, persistent=args.persistent))
+                client = stack.enter_context(Client(args.agent, persistent=args.persistent, reconnect=args.persistent))
                 terms = replace(_terms(args.auto_stage), unlimited=args.unlimited)
                 print(f"Requesting {terms.mib} MiB. This peer can see weights and sensitive hidden states "
                       "from every request to this runtime.", flush=True)
