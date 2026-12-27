@@ -1,8 +1,20 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.12.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.13.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
+
+## Follow a cluster
+
+Choose **Cluster** in the top bar to open a live, read-only view of this Ramo window's connections. Leave it open during a transfer or benchmark. It uses existing agent updates and sends no extra requests or probes.
+
+- **Active grants** includes sessions that are ready or testing. Two grants in opposite directions with the same verified identity count as two grants and one peer. Requests in review are counted separately. Nearby computers without active grants are excluded.
+- **Local RAM estimate** uses the share of local RAM outside the current available-memory estimate. If the estimate is missing or there is no measurable headroom, the reading is **Unknown**. **Worker RSS** shows the local provider process's resident memory when measured.
+- **Borrowed storage** and **Shared storage** compare the allocated bytes in each direction with the corresponding granted capacity. The totals cover RAM tests and SDK storage. CPU grants appear separately in the table. Grant sizes, allocated bytes and resident memory measure different things and should never be added together.
+- **This computer** shows local CPU threads and the OS display label. CPU and GPU utilization and peer-wide RAM load are unavailable. The workload counts show approved sessions, including idle grants.
+- **Borrow #** matches the provider number in **Borrowing**. **Sharing** is an incoming grant. The peer prefix helps distinguish sessions. Always use the full fingerprint for approval. **RTT ms** and **MiB/s** come from the selected route's median round trip and aggregate two-way throughput test. These measurements stay fixed during a grant. A dash indicates no measurement.
+
+Use the main window for approvals, revocation and tests. The cluster view clears its readings while the agent applies settings or stops. Press Esc to close the view.
 
 ## Hardware, routes and scheduling
 
@@ -120,4 +132,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths, header mark, memory controls, timed and unlimited requests, one-time approval, saved limits, trust, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, header mark, memory controls, cluster readings, timed and unlimited requests, one-time approval, saved limits, trust, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

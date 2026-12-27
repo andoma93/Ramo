@@ -233,6 +233,8 @@ struct Session: Decodable, Identifiable {
 
     var granted: Bool { state == "active" || state == "testing" }
     var noTimeLimit: Bool { granted && unlimited == true }
+    // An offer can propose an open-ended grant while its review still expires.
+    var offersNoTimeLimit: Bool { state == "offer" && unlimited == true }
 
     // Consent survives progress and countdown updates. Any change to the terms
     // also replaces the SwiftUI card, clearing its identity and permission checks.

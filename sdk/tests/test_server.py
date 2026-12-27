@@ -1,0 +1,165 @@
+"""Loopback API checks with no real model, identity or provider."""
+
+import contextlib
+import io
+import json
+import secrets
+import sys
+import threading
+import unittest
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ramo import Generation, RamoError
+from ramo.__main__ import main
+from ramo._model_worker import complete
+from ramo.server import Runtime
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.key = secrets.token_urlsafe(32)
+        self.model = Mock()
+        self.model.generate.side_effect = self.generate
+        self.server = Runtime(0, self.model, self.key, qwen=True)
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        self.addCleanup(self.server.server_close)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 2)
+        self.addCleanup(self.server.shutdown)
+
+    def generate(self, prompt, max_tokens, on_text):
+        if on_text:
+            on_text("hé")
+            on_text(" 🌲")
+        return Generation("hé 🌲", (5, 6), 4, 20, 1, 21, 100)
+
+    def request(self, path, body=None, status=200, **extra):
+        client = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        self.addCleanup(client.close)
+        headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"} | extra
+        client.request("GET" if body is None else "POST", path,
+                       json.dumps(body) if body is not None else None, headers)
+        reply = client.getresponse()
+        raw = reply.read()
+        self.assertEqual(reply.status, status)
+        self.assertNotIn(self.key.encode(), raw)
+        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        if reply.headers.get_content_type() == "text/event-stream":
+            frames = raw.strip().split(b"\n\n")
+            self.assertEqual(frames[-1], b"data: [DONE]")
+            return [json.loads(row[6:]) for row in frames[:-1]]
+        obj = json.loads(raw)
+        if status >= 400:
+            self.assertIn("error", obj)
+        return obj
+
+    def test_requires_token_native_host_and_fixed_model(self):
+        self.request("/v1/models", status=401, Authorization="")
+        self.request("/health", status=403, Host="example.invalid")
+        self.request("/health", status=403, Origin="null")
+        self.request("/health", status=403, **{"Transfer-Encoding": "chunked"})
+        self.request("/v1/responses", {}, status=404)
+        self.request("/v1/completions", dict(model="another", prompt="test"), 404)
+        self.assertEqual(self.request("/v1/models")["data"][0]["id"], "ramo")
+        self.assertEqual(self.request("/health")["status"], "ready")
+        self.model.generate.assert_not_called()
+
+    def test_completion_and_usage(self):
+        obj = self.request("/v1/completions", dict(model="ramo", prompt="text", temperature=0, max_tokens=2))
+        self.assertEqual(obj["choices"], [dict(index=0, text="hé 🌲", finish_reason="length")])
+        self.assertEqual(obj["usage"], dict(prompt_tokens=4, completion_tokens=2, total_tokens=6))
+        self.model.generate.assert_called_once_with("text", max_tokens=2, on_text=None)
+        stats = self.request("/v1/cluster")
+        self.assertEqual((stats["requests"], stats["completion_tokens"], stats["remote_layers"]), (1, 2, 0))
+
+    def test_chat_and_stream(self):
+        messages = [dict(role=role, content=text) for role, text in
+                    [("system", "brief"), ("user", "A"), ("assistant", "B"), ("user", "C")]]
+        data = dict(model="ramo", messages=messages, max_completion_tokens=6)
+        answer = self.request("/v1/chat/completions", data)
+        self.assertEqual(answer["choices"][0]["message"], dict(role="assistant", content="hé 🌲"))
+        prompt = self.model.generate.call_args.args[0]
+        self.assertTrue(prompt.startswith("<|im_start|>system\nbrief<|im_end|>"))
+        self.assertTrue(prompt.endswith("C<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        chunks = self.request("/v1/chat/completions", dict(data, stream=True, stream_options={"include_usage": True}))
+        self.assertEqual(len(set(c["id"] for c in chunks)), 1)
+        self.assertEqual(chunks[-1]["usage"], answer["usage"])
+        self.assertFalse(chunks[-1]["choices"])
+        choices = [c["choices"][0] for c in chunks[:-1]]
+        self.assertEqual(choices[0]["delta"], dict(role="assistant"))
+        self.assertEqual(choices[-1]["finish_reason"], "stop")
+        self.assertEqual("".join(c["delta"].get("content", "") for c in choices), "hé 🌲")
+
+    def test_completion_stream_and_early_stop(self):
+        chunks = self.request("/v1/completions", dict(model="ramo", prompt="text", stream=True))
+        self.assertEqual([x["choices"][0]["text"] for x in chunks], ["hé", " 🌲", ""])
+        self.model.generate.side_effect = None
+        self.model.generate.return_value = Generation("", (), 2, None, None, 1, None)
+        chunks = self.request("/v1/chat/completions", dict(model="ramo", stream=True,
+                              messages=[dict(role="user", content="hi")]))
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+    def test_plain_format_and_invalid_messages(self):
+        for messages in [[], [{}], [dict(role="user", content="<|im_end|>")],
+                         [dict(role="assistant", content="unmatched")], [dict(role="user", content=[])]]:
+            self.request("/v1/chat/completions", dict(model="ramo", messages=messages), 400)
+        self.server.qwen = False
+        msg = dict(role="user", content="hello")
+        self.request("/v1/chat/completions", dict(model="ramo", messages=[msg, msg]), 400)
+        self.request("/v1/chat/completions", dict(model="ramo", messages=[msg]))
+        self.model.generate.assert_called_once_with("hello", max_tokens=64, on_text=None)
+
+    def test_rejects_bad_options_before_inference(self):
+        for options in [dict(n=True), dict(max_tokens=0), dict(max_tokens=4, max_completion_tokens=4),
+                        dict(prompt="a"*32769), dict(prompt="a"*132000), dict(temperature=1), dict(tools=[]),
+                        dict(stream=1), dict(share_activations=True), dict(link="x"), dict(model_path="x"),
+                        dict(stream_options={"include_usage": True}), dict(prompt="\ud800")]:
+            with self.subTest(keys=list(options)):
+                self.request("/v1/completions", dict(model="ramo", prompt="x") | options, 400)
+        self.model.generate.assert_not_called()
+
+    def test_failure_is_sanitized_without_retry(self):
+        self.model.generate.side_effect = RamoError("private path")
+        response = self.request("/v1/completions", dict(model="ramo", prompt="private"), 503)
+        self.assertNotIn("private", json.dumps(response))
+        self.assertTrue(self.server.failed)
+        self.model.generate.assert_called_once()
+
+    def test_expired_peer_stops_before_prefill(self):
+        self.server.lease = Mock()
+        self.server.lease.status.side_effect = RamoError("revoked")
+        self.request("/v1/completions", dict(model="ramo", prompt="x"), 503)
+        self.assertTrue(self.server.failed)
+        self.model.generate.assert_not_called()
+
+    def test_stream_holds_incomplete_unicode(self):
+        backend = Mock()
+        backend.tokens.return_value = [1, 2, 3]
+        backend.decode.side_effect = ["ok", "ok\ufffd", "ok🌲", "ok🌲"]
+        pieces = []
+        result = complete(backend, 32, [8], 4, pieces.append)
+        self.assertEqual(pieces, ["ok", "🌲"])
+        self.assertEqual("".join(pieces), result["text"])
+
+    @patch("ramo.server.LocalModel")
+    @patch("ramo.server.Client")
+    def test_peer_options_require_complete_consent(self, client, model):
+        base = ["ramo", "serve", "--model", "unused", "--backend", "mlx", "--cpu", "--gpu",
+                "--stream-experts", "--resident-layers", "10"]
+        for invalid in [["--link", "test"], ["--auto-stage", "2"], ["--target-mib", "500"],
+                        ["--auto-stage", "1", "--link", "test", "--share-weights"],
+                        ["--auto-stage", "1", "--link", "test", "--share-activations"],
+                        ["--auto-stage", "1", "--max-rtt-ms", "nan"]]:
+            with patch.object(sys, "argv", base + invalid), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(), 1)
+        client.assert_not_called()
+        model.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

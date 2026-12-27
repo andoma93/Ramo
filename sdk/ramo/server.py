@@ -1,0 +1,330 @@
+"""One serial, loopback-only runtime. Only the operator can select peers."""
+
+import hmac
+import json
+import os
+import re
+import time
+import uuid
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from .client import Client, RamoError
+from .expert_trial import _auto_options, _check_auto, _choose, _request, _terms
+from .model import LocalModel
+
+
+def _json(obj):
+    return json.dumps(obj, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _chat(messages, qwen):
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 128:
+        raise ValueError
+    parts = []
+    expected = "user"
+    for index, row in enumerate(messages):
+        if not isinstance(row, dict) or set(row) != {"role", "content"}:
+            raise ValueError
+        text, role = row["content"], row["role"]
+        if not isinstance(text, str) or not text:
+            raise ValueError
+        if not qwen:
+            if len(messages) == 1 and role == "user":
+                return text
+            raise ValueError
+        if "<|" in text or "|>" in text:
+            raise ValueError
+        if not (index == 0 and role == "system"):
+            if role != expected:
+                raise ValueError
+            expected = "user" if role == "assistant" else "assistant"
+        parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+    if expected != "assistant":
+        raise ValueError
+    return "".join(parts) + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def _input(data, chat, qwen):
+    field = "messages" if chat else "prompt"
+    allowed = {field, "model", "stream", "stream_options", "n", "temperature",
+               "max_tokens", "max_completion_tokens"}
+    if (set(data) - allowed or type(data.get("n", 1)) is not int or data.get("n", 1) != 1
+            or type(data.get("temperature", 0)) not in (int, float) or data.get("temperature", 0) != 0
+            or "max_tokens" in data and "max_completion_tokens" in data):
+        raise ValueError
+    limit = data.get("max_completion_tokens", data.get("max_tokens", 64))
+    stream = data.get("stream", False)
+    options = data.get("stream_options", {})
+    if (type(limit) is not int or not 1 <= limit <= 1024 or type(stream) is not bool
+            or not isinstance(options, dict) or set(options) - {"include_usage"}
+            or type(options.get("include_usage", False)) is not bool or options and not stream):
+        raise ValueError
+    prompt = _chat(data.get(field), qwen) if chat else data.get(field)
+    if not isinstance(prompt, str) or not 0 < len(prompt.encode()) <= 32768:
+        raise ValueError
+    return prompt, limit, stream, options.get("include_usage", False)
+
+
+class Runtime(HTTPServer):
+    """Call handle_request on the same thread that owns the model and lease."""
+
+    allow_reuse_address = False
+    request_queue_size = 4
+    timeout = 1
+
+    def __init__(self, port, model, key, *, name="ramo", qwen=False, plan=None, lease=None):
+        if not isinstance(key, str) or not re.fullmatch(r"[!-~]{16,256}", key):
+            raise ValueError("Set RAMO_API_KEY to a private 16 to 256 character ASCII token.")
+        if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name):
+            raise ValueError("Use a short public model alias without paths.")
+        self.model, self.name, self.qwen, self.plan, self.lease = model, name, qwen, plan, lease
+        self.authorization = b"Bearer " + key.encode()
+        self.created = int(time.time())
+        self.failed = False
+        self.requests_served = self.tokens = 0
+        super().__init__(("127.0.0.1", port), _Handler)
+
+    def check(self):
+        if self.lease is not None:
+            self.lease.status()
+
+    def handle_error(self, request, client_address):
+        # A dropped socket can fail while sending headers or a JSON reply.
+        # Unexpected faults stop the runtime without dumping request details.
+        import sys
+        if not isinstance(sys.exc_info()[1], OSError):
+            self.failed = True
+
+    def run(self):
+        while not self.failed:
+            self.check()
+            self.handle_request()
+        raise RamoError("Generation stopped. Check local resources and any active grant before restarting.")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    # A connection serves exactly one request. The model owner never changes.
+    timeout = 10
+    server_version = "Ramo"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def _headers(self, status, size=None):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json" if size is not None else "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if size is not None:
+            self.send_header("Content-Length", str(size))
+        self.end_headers()
+
+    def _json(self, value, status=200):
+        body = _json(value)
+        self._headers(status, len(body))
+        self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        # Never echo an HTTP request line, personal path or native backend error.
+        self._error(code, "Invalid HTTP request.")
+
+    def _error(self, status, message):
+        kind = {401: "authentication_error", 503: "server_error"}.get(status, "invalid_request_error")
+        self._json(dict(error=dict(message=message, type=kind, param=None, code=None)), status)
+
+    def _authorized(self):
+        port = self.server.server_port
+        if (self.headers.get_all("Host") not in ([f"127.0.0.1:{port}"], [f"localhost:{port}"])
+                or "Origin" in self.headers or "Transfer-Encoding" in self.headers):
+            self._error(403, "Use a native loopback client.")
+            return False
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), self.server.authorization):
+            self._error(401, "A local bearer token is required.")
+            return False
+        try:
+            self.server.check()
+        except RamoError:
+            self.server.failed = True
+            self._error(503, "The grant ended.")
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._authorized():
+            return
+        s = self.server
+        if self.path == "/v1/models":
+            self._json(dict(object="list", data=[dict(id=s.name, object="model", created=s.created, owned_by="ramo")]))
+        elif self.path == "/v1/cluster":
+            self._json(dict(model=s.name, requests=s.requests_served, completion_tokens=s.tokens,
+                            remote_layers=s.plan.layers if s.plan else 0,
+                            placement=asdict(s.plan) if s.plan else None))
+        elif self.path == "/health":
+            self._json(dict(status="ready"))
+        else:
+            self._error(404, "Unknown endpoint.")
+
+    def do_POST(self):
+        if not self._authorized():
+            return
+        chat = self.path == "/v1/chat/completions"
+        if not chat and self.path != "/v1/completions":
+            return self._error(404, "Unknown endpoint.")
+        lengths = self.headers.get_all("Content-Length", [])
+        if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0])
+                or not 1 <= int(lengths[0]) <= 131072 or self.headers.get_content_type() != "application/json"):
+            return self._error(400, "Send up to 128 KiB of JSON with Content-Length.")
+        try:
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError
+            data = json.loads(body.decode())
+            if not isinstance(data, dict):
+                raise ValueError
+            if data.get("model") != self.server.name:
+                return self._error(404, "Select the loaded model from /v1/models.")
+            prompt, limit, stream, usage = _input(data, chat, self.server.qwen)
+        except (ValueError, RecursionError):
+            return self._error(400, "Use plain text, one greedy completion and supported parameters.")
+        self._complete(chat, prompt, limit, stream, usage)
+
+    def _complete(self, chat, prompt, limit, stream, include_usage):
+        s = self.server
+        base = dict(id=("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex,
+                    object=("chat.completion.chunk" if stream else "chat.completion") if chat else "text_completion",
+                    created=int(time.time()), model=s.name)
+        started = disconnected = False
+
+        def event(value):
+            nonlocal disconnected
+            if disconnected:
+                return
+            try:
+                self.wfile.write(b"data: " + (_json(value) if value is not None else b"[DONE]") + b"\n\n")
+            except OSError:
+                # Drain the bounded generation to keep the private worker in sync.
+                disconnected = True
+
+        def delta(text, finish=None):
+            begin()
+            part = dict(delta=dict(content=text) if text else {}) if chat else dict(text=text)
+            event(dict(base, choices=[dict(index=0, finish_reason=finish, **part)],
+                       **({"usage": None} if include_usage else {})))
+
+        def begin():
+            nonlocal started, disconnected
+            if not started:
+                try:
+                    self._headers(200)
+                except OSError:
+                    disconnected = True
+                started = True
+                if chat:
+                    event(dict(base, choices=[dict(index=0, finish_reason=None, delta=dict(role="assistant"))]))
+
+        try:
+            result = s.model.generate(prompt, max_tokens=limit, on_text=delta if stream else None)
+        except ValueError:
+            return self._error(400, "The input and output must fit the configured context.")
+        except RamoError:
+            s.failed = True
+            if started:
+                event(dict(error=dict(message="Generation interrupted.", type="server_error")))
+                return
+            return self._error(503, "Generation interrupted.")
+        count = len(result.token_ids)
+        finish = "length" if count == limit else "stop"
+        usage = dict(prompt_tokens=result.prompt_tokens, completion_tokens=count, total_tokens=result.prompt_tokens + count)
+        s.requests_served += 1
+        s.tokens += count
+        if stream:
+            begin()
+            delta("", finish)
+            if include_usage:
+                event(dict(base, choices=[], usage=usage))
+            event(None)
+        else:
+            part = dict(message=dict(role="assistant", content=result.text)) if chat else dict(text=result.text)
+            self._json(dict(base, choices=[dict(index=0, finish_reason=finish, **part)], usage=usage))
+
+
+def configure(parser):
+    parser.add_argument("--model", required=True, help="Trusted local checkpoint, never accepted over HTTP")
+    parser.add_argument("--name", default="ramo", help="Public model alias (default ramo)")
+    parser.add_argument("--backend", required=True, choices=("mlx", "llama"))
+    parser.add_argument("--port", type=int, default=8080, help="Loopback port (default 8080)")
+    parser.add_argument("--context", type=int, default=2048)
+    parser.add_argument("--timeout", type=int, default=240, help="Per model operation, in seconds")
+    parser.add_argument("--cpu", required=True, action="store_true")
+    parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--gpu-layers", type=int, default=0, help="GGUF GPU layer count")
+    parser.add_argument("--threads", type=int)
+    parser.add_argument("--stream-experts", action="store_true", help="Map later Qwen3 expert banks from disk")
+    parser.add_argument("--resident-layers", type=int)
+    _auto_options(parser)
+    parser.add_argument("--link", help="A single trusted interface for automatic placement")
+    parser.add_argument("--share-weights", action="store_true")
+    parser.add_argument("--share-activations", action="store_true",
+                        help="Allow the selected provider to see hidden states for every API request")
+    parser.add_argument("--unlimited", action="store_true", help="Request a trusted grant without a time limit")
+    parser.set_defaults(layer=0)
+
+
+def serve(args):
+    _check_auto(args)
+    if args.auto_stage:
+        if not (args.link and args.share_weights and args.share_activations and args.backend == "mlx"
+                and args.stream_experts and args.context <= 4096):
+            raise ValueError("Use MLX, streamed experts, a link, both sharing flags and a context up to 4096.")
+    elif args.share_weights or args.share_activations or args.link or args.unlimited or args.persistent or args.agent:
+        raise ValueError("Peer options require --auto-stage.")
+    if not 1024 <= args.port <= 65535:
+        raise ValueError("Choose a port from 1024 to 65535.")
+    # Keep the bearer credential out of both subprocess environments.
+    key = os.environ.pop("RAMO_API_KEY", "")
+    model = LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu, gpu_layers=args.gpu_layers,
+                       threads=args.threads, context=args.context, timeout=args.timeout,
+                       stream=args.stream_experts, resident_layers=args.resident_layers)
+    try:
+        with ExitStack() as stack:
+            server = stack.enter_context(Runtime(args.port, model, key, name=args.name))
+            if args.backend == "mlx":
+                try:
+                    config = json.loads((Path(args.model).expanduser() / "config.json").read_text(encoding="utf-8"))
+                    if not isinstance(config, dict):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    raise ValueError("Check the MLX model configuration.") from None
+                server.qwen = config.get("model_type") in ("qwen3", "qwen3_moe")
+                if args.auto_stage and config.get("model_type") != "qwen3_moe":
+                    raise ValueError("Select the supported Qwen3 MoE checkpoint.")
+            stack.enter_context(model)
+            if args.auto_stage:
+                client = stack.enter_context(Client(args.agent, persistent=args.persistent))
+                terms = replace(_terms(args.auto_stage), unlimited=args.unlimited)
+                print(f"Requesting {terms.mib} MiB. This peer can see weights and sensitive hidden states "
+                      "from every request to this runtime.", flush=True)
+                lease = _request(client, args.link, terms, adaptive=True)
+                stack.callback(lease.close)
+                plan = server.plan = _choose(args, lease)
+                if plan.remote:
+                    stack.enter_context(model.remote_stage(lease, layer=plan.layer, layers=plan.layers,
+                                                          share_weights=True, share_activations=True))
+                    server.lease = lease
+                else:
+                    lease.close()
+                    if not client.budget["maximumMiB"]:
+                        raise RamoError("No safe local memory headroom. Retry after freeing memory.")
+            print(f"Ramo ready at http://127.0.0.1:{args.port}/v1 with model {args.name}. "
+                  "Press Ctrl+C to stop.", flush=True)
+            server.run()
+    except KeyboardInterrupt:
+        return 0
+    except OSError:
+        raise RamoError("Could not start the runtime. Check the local port, checkpoint and worker.") from None
+    return 0

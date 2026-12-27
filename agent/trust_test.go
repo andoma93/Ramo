@@ -111,6 +111,27 @@ func TestTrustHandshake(t *testing.T) {
 	}
 }
 
+func TestTrustReducedOfferDuration(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		a := newAgent(loadRecord(generate()), "")
+		s := a.newSession("peer", "test", 4, 60)
+		defer s.cancel()
+		s.State, s.wireTrust, s.RequestedUnlimited = "waiting", true, true
+		s.routes = []route{{}}
+		a.out = []*session{s}
+		offer := s.terms("offer")
+		offer.Mib, offer.Trusted, offer.Unlimited = 2, true, open
+		if !a.transition(s, offer, false) {
+			t.Fatal("expected reduced offer")
+		}
+		v := a.snapshot().Outgoing
+		if v.State != "offer" || !v.RequestedUnlimited || !v.Trusted || v.Unlimited != open ||
+			v.Mib != 2 || v.Remaining < 1 || v.Remaining > int(reviewTime.Seconds()) {
+			t.Fatal("offer must show the negotiated duration and preserve the decision deadline")
+		}
+	}
+}
+
 func TestTrustRequiresExplicitApproval(t *testing.T) {
 	pin := loadRecord(generate()).fingerprint
 	d := policyOwner(t)

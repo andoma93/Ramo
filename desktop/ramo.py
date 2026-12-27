@@ -6,6 +6,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import font, ttk, messagebox
 
+from cluster import Meter, memory_size, overview, providers
 from engine import MAX_MIB, Agent, Budget, decision, fingerprint, number
 from guard import Guard, MIB, alert
 
@@ -176,12 +177,6 @@ def permission_prompt(session, command):
             "Choose Devices → Revoke access to remove this permission.")
 
 
-def providers(state):
-    if "outgoings" in state:
-        return state["outgoings"]
-    return [state["outgoing"]] if state.get("outgoing") else []
-
-
 GOALS = ("Speed", "Capacity", "Throughput")
 
 
@@ -191,14 +186,6 @@ def schedule_command(session, goal):
         raise ValueError("Select an active CPU grant and a scheduling goal.")
     return dict(op="schedule", id=session["id"], goal=goal.lower(), workload="moe",
                 cpu=True, model=True, adaptive=session["adaptive"])
-
-
-def memory_size(mib):
-    if not mib:
-        return "unknown"
-    if mib < 1024:
-        return f"{mib} MiB"
-    return f"{mib / 1024:.1f}".removesuffix(".0") + " GiB"
 
 
 def hardware_summary(profile):
@@ -218,6 +205,78 @@ def metric_rows(metrics):
                                       metric["samples"], f"{median:.2f}", f"{p95:.2f}",
                                       f"{p95 - median:.2f}", f"{metric['mibPerSec']:.1f}")))
     return rows
+
+
+class ClusterWindow(tk.Toplevel):
+    """Live view of the same snapshots as the main window, with no agent commands."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.transient(root)
+        self.title("Ramo cluster")
+        self.bind("<Escape>", lambda _: self.destroy())
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        head = ttk.Frame(body, padding=(14, 10), style="Header.TFrame")
+        head.pack(fill="x")
+        ttk.Label(head, text="Cluster", style="Brand.TLabel").pack(side="left")
+        self.connections = ttk.Label(head, style="Header.TLabel")
+        self.connections.pack(side="right")
+        band = ttk.Frame(body)
+        band.pack(fill="x", pady=10)
+        self.meters = []
+        for i, caption in enumerate(("Local RAM estimate", "Borrowed storage", "Shared storage")):
+            band.columnconfigure(i, weight=1, uniform="meters")
+            panel = ttk.Frame(band, style="Meter.TFrame", padding=(12, 8))
+            panel.grid(row=0, column=i, sticky="nsew", padx=5 if i == 1 else 0)
+            line(panel, caption, "Meter.TLabel")
+            value = line(panel, style="Figure.TLabel")
+            bar = ttk.Progressbar(panel, maximum=100, style="Usage.Horizontal.TProgressbar")
+            bar.pack(fill="x", pady=5)
+            note = line(panel, style="Meter.TLabel")
+            self.meters.append((value, bar, note))
+        line(body, "This computer", "Heading.TLabel")
+        self.compute = line(body, "\n\n", style="Quiet.TLabel", wraplength=870)
+        ttk.Separator(body).pack(fill="x", pady=6)
+        line(body, "Active grants", "Heading.TLabel")
+        self.workloads = line(body, style="Quiet.TLabel")
+        self.sessions = table(body, [("Direction", 106), ("Peer prefix", 110), ("Workload", 129),
+                                     ("State", 74), ("Grant MiB", 94), ("Used MiB", 94),
+                                     ("Route", 120), ("RTT ms", 83), ("MiB/s", 79)], 5)
+        self.sessions.master.pack_configure(fill="both", expand=True)
+        self.empty = ttk.Label(self.sessions, background="white", style="Quiet.TLabel")
+        self.rows = ()
+        line(body, "Used MiB shows allocated storage. Worker RSS is local resident memory. Peer RAM load is unavailable.",
+             "Quiet.TLabel", wraplength=870)
+        line(body, "Route tests measure median RTT and two-way throughput. A dash means no reading.",
+             "Quiet.TLabel", wraplength=870)
+        button(row(body), "Close", self.destroy)
+        self.update_idletasks()
+        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+
+    def render(self, snapshot, status=""):
+        view = overview(snapshot) if snapshot else None
+        self.connections.configure(text=view.connections if view else status)
+        self.compute.configure(text=view.compute if view else "Local measurements unavailable")
+        self.workloads.configure(text=view.workloads if view else "Session details unavailable")
+        readings = view.meters if view else (Meter("—", "Unavailable"),) * 3
+        for (value, bar, note), reading in zip(self.meters, readings):
+            value.configure(text=reading.value)
+            bar.configure(value=reading.percent or 0)
+            note.configure(text=reading.note)
+        rows = view.rows if view else ()
+        if rows != self.rows:
+            if self.sessions.get_children() != tuple(key for key, _ in rows):
+                replace_rows(self.sessions, rows)
+            else:
+                for key, cells in rows:
+                    self.sessions.item(key, values=cells)
+            self.rows = rows
+        if rows:
+            self.empty.place_forget()
+        else:
+            self.empty.configure(text="No active grants" if view else status)
+            self.empty.place(relx=.5, rely=.59, anchor="center")
 
 
 class Diagnostics(tk.Toplevel):
@@ -303,12 +362,12 @@ class SessionPane:
             resident = (f"   •   Worker resident {rss / MIB:.1f} MiB"
                         if self.incoming and session["state"] in ("active", "testing")
                         and type(rss) is int and 0 < rss < 2**63 else "")
-            if session.get("unlimited"):
+            if session.get("unlimited") and session["state"] == "offer":
+                duration = f"No time limit if accepted  •  {session['remaining']} s to review"
+            elif session.get("unlimited"):
                 duration = "No time limit"
             elif session.get("requestedUnlimited") and session["state"] in ("pending", "verify"):
                 duration = f"No time limit if trusted  •  Otherwise {session['seconds']} s"
-            elif session["state"] in ("pending", "verify", "waiting", "offer"):
-                duration = f"{session['seconds']} s duration"
             else:
                 duration = f"{session['seconds']} s duration  •  {session['remaining']} s left"
             self.status.configure(text=(
@@ -441,6 +500,7 @@ class Desktop:
         self.blocked = ""
         self.alert_id = None
         self.diagnostics = None
+        self.cluster = None
         self.clear_alert = lambda: None
         self.ended = False
 
@@ -469,6 +529,11 @@ class Desktop:
         style.configure("Header.TLabel", background=ink, foreground=pale)
         style.configure("Brand.TLabel", background=ink, foreground=mint, font=(family, 17, "bold"))
         style.configure("Heading.TLabel", font=(family, 14, "bold"))
+        style.configure("Meter.TFrame", background=pale)
+        style.configure("Meter.TLabel", background=pale)
+        style.configure("Figure.TLabel", background=pale, font=(family, 14, "bold"))
+        style.configure("Usage.Horizontal.TProgressbar", troughcolor="white", background=accent,
+                        lightcolor=accent, darkcolor=accent, thickness=8)
         style.configure("Quiet.TLabel", foreground="#44645D")
         style.configure("Low.TLabel", foreground=accent)
         style.configure("Moderate.TLabel", foreground="#815000")
@@ -499,6 +564,7 @@ class Desktop:
         self.alias.pack(side="left")
         ttk.Button(head, text="Stop all", command=self.reset).pack(side="right")
         ttk.Button(head, text="Diagnostics", command=self.show_diagnostics).pack(side="right", padx=8)
+        ttk.Button(head, text="Cluster", command=self.show_cluster).pack(side="right")
         self.summary = ttk.Label(head, text="Starting local agent…", style="Header.TLabel")
         self.summary.pack(side="left", padx=12)
         self.notice = ttk.Label(outer, text="", wraplength=820, padding=(0, 6), style="Quiet.TLabel")
@@ -669,6 +735,22 @@ class Desktop:
             self.diagnostics.deiconify()
             self.diagnostics.lift()
 
+    def show_cluster(self):
+        if self.cluster is None or not self.cluster.winfo_exists():
+            self.cluster = ClusterWindow(self.root)
+        self.refresh_cluster()
+        if self.root.state() != "withdrawn":
+            self.cluster.deiconify()
+            self.cluster.lift()
+
+    def refresh_cluster(self):
+        if self.cluster is None or not self.cluster.winfo_exists():
+            return
+        if self.ended or self.awaiting or not self.state:
+            self.cluster.render(None, "Agent stopped" if self.ended else "Waiting for agent…")
+        else:
+            self.cluster.render(self.state)
+
     def show_provider(self, _event=None):
         selected = self.selected_provider()
         self.outgoing.render(selected, self.state.get("limit", 0))
@@ -809,6 +891,7 @@ class Desktop:
             self.awaiting = op
             self.config = None
             self.update_settings()
+            self.refresh_cluster()
             self.summary.configure(text="Stopping sharing…" if op == "reset" else "Applying settings…")
             if op == "reset":
                 self.clear_selection()
@@ -881,6 +964,7 @@ class Desktop:
         self.show_identity()
         self.incoming.render(state["incoming"], state["limit"])
         self.render_providers()
+        self.refresh_cluster()
         incoming = state["incoming"]
         pending = incoming and incoming["state"] == "pending"
         self.tabs.tab(1, text="Pending (1)" if pending else "Sharing" if incoming else "Pending")
@@ -927,6 +1011,7 @@ class Desktop:
         self.retry.pack_forget()
         self.revoke.state(["disabled"])
         self.show_provider()
+        self.refresh_cluster()
 
     def exit(self):
         self.ended = True

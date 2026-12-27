@@ -1,7 +1,7 @@
 import Foundation
 
 @MainActor
-private final class FakeAgent: AgentConnection {
+final class FakeAgent: AgentConnection {
     var commands: [AgentCommand] = []
     var receive: (@MainActor (Snapshot?) -> Void)?
     var stopped = false
@@ -36,9 +36,9 @@ struct ModelTests {
 
     static func session(_ id: String, _ state: String, key: String = peerKey, known: Bool = false,
                         mib: Int = 256, remaining: Int = 60, workload: Workload = .memory,
-                        adaptive: Bool = false, peer: String = "a") -> Session {
+                        adaptive: Bool = false, peer: String = "a", used: Int = 0, progress: Int = 0) -> Session {
         Session(id: id, state: state, fingerprint: key, known: known, mib: mib, seconds: 600,
-                remaining: remaining, used: 0, progress: 0, route: "wifi", reason: "", result: "",
+                remaining: remaining, used: used, progress: progress, route: "wifi", reason: "", result: "",
                 workload: workload, adaptive: adaptive, peer: peer)
     }
 
@@ -761,13 +761,35 @@ struct ModelTests {
             update(screen(nil, verify))
             model.confirm(verify, compared: true)
             precondition(agent.take("confirm").unlimited == nil)
-            var job = session("job", "active", mib: 64, workload: .moe)
+            if wants {
+                var timed = session("job", "offer", mib: 32, workload: .moe)
+                timed.requestedUnlimited = true
+                timed.trusted = true
+                var open = timed
+                open.unlimited = true
+                precondition(open.offersNoTimeLimit && !open.noTimeLimit && !timed.offersNoTimeLimit)
+                update(screen(nil, timed))
+                precondition(!model.canAccept(open) && model.canAccept(timed))
+                update(screen(nil, open))
+                precondition(model.canAccept(open) && !model.canAccept(timed))
+                var expiredOffer = session("job", "offer", mib: 32, remaining: 0, workload: .moe)
+                expiredOffer.requestedUnlimited = true
+                expiredOffer.trusted = true
+                expiredOffer.unlimited = true
+                update(screen(nil, expiredOffer))
+                model.accept(open)
+                precondition(!model.canAccept(expiredOffer) && agent.commands.isEmpty)
+                update(screen(nil, open))
+                model.accept(open)
+                precondition(agent.take("accept").id == open.id)
+            }
+            var job = session("job", "active", mib: wants ? 32 : 64, workload: .moe)
             job.requestedUnlimited = wants
             job.trusted = true
             update(screen(nil, job))
             model.test(job)
             precondition(agent.take("test").id == job.id && !job.noTimeLimit)
-            var live = session("job", "active", mib: 64, remaining: 0, workload: .moe)
+            var live = session("job", "active", mib: wants ? 32 : 64, remaining: 0, workload: .moe)
             live.requestedUnlimited = wants
             live.trusted = true
             live.unlimited = true
@@ -932,6 +954,7 @@ struct ModelTests {
         budgetTests()
         try accessTests()
         try trustTests()
+        try dashboardTests()
         try hardwareTests()
         try localModelTests()
         providersTest()
@@ -950,6 +973,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, live cluster, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

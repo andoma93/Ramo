@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -79,9 +79,9 @@ def timing(result):
                 elapsed_ms=result.elapsed_ms, peak_bytes=result.peak_bytes)
 
 
-def attach(model, lease, plan):
+def attach(model, lease, plan, placement=None):
     if plan == "stage":
-        start, count = stage_range()
+        start, count = stage_range() if placement is None else (placement.layer, placement.layers)
         return model.remote_stage(lease, layer=start, layers=count, share_weights=True,
                                   share_activations=True, compare=True)
     if plan in ("remote", "paired"):
@@ -97,6 +97,46 @@ def counters(storage, plan):
         return dict(sent_bytes=storage.sent_bytes, received_bytes=storage.received_bytes,
                     calls=storage.calls, compute_ms=storage.compute_ms)
     return dict(bytes_read=storage.bytes_read, read_ms=storage.read_ms, stats=storage.stats())
+
+
+def check_runtime(model, storage, lease, placement, prompt):
+    """Keep the live model on its owner thread while a loopback client drives it."""
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPConnection
+    import secrets
+    from ramo.server import Runtime
+
+    key = secrets.token_urlsafe(32)
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    with Runtime(0, model, key, qwen=True, plan=placement, lease=lease) as server:
+        def request(stream):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=90)
+            try:
+                body = dict(model="ramo", messages=[dict(role="user", content=prompt)],
+                            max_tokens=8, stream=stream)
+                conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
+                response = conn.getresponse()
+                assert response.status == 200
+                raw = response.read()
+                if not stream:
+                    return json.loads(raw)["choices"][0]["message"]["content"]
+                frames = raw.strip().split(b"\n\n")
+                assert frames[-1] == b"data: [DONE]"
+                return "".join(json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+                               for line in frames[:-1])
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            results = []
+            for stream in (False, True):
+                before = storage.calls
+                job = pool.submit(request, stream)
+                server.timeout = 10
+                server.handle_request()
+                results.append(job.result())
+                assert storage.calls > before and not server.failed
+            assert results[0] and results[0] == results[1] and server.requests_served == 2
 
 
 def main(channel):
@@ -129,11 +169,23 @@ def main(channel):
         with Client(agent=os.environ["RAMO_SDK_AGENT"]) as client:
             lease = request_lease(client, link, channel, plan)
             try:
-                with attach(model, lease, plan) as storage:
+                placement = None
+                if os.environ.get("RAMO_TEST_AUTO") == "1":
+                    from ramo.placement import plan_stage
+                    assert plan == "stage"
+                    start, limit = stage_range()
+                    placement = plan_stage(lease, resident_layers=int(resident or 24),
+                                           layer=start, max_layers=limit, target_mib=600)
+                    assert placement.remote and placement.layer == start and 1 <= placement.layers <= limit
+                    assert lease.status()["used"] == 0 and client.refresh() == (lease,)
+                with attach(model, lease, plan, placement) as storage:
                     if plan in ("paired", "stage"):
                         paired = compare(model, storage, ids)
                         if plan == "stage":
                             start, count = stage_range()
+                            if placement is not None:
+                                paired["placement"] = asdict(placement)
+                                count = placement.layers
                             paired.update(layer=start, stage_layers=count, grant_mib=lease.terms.mib)
                             rows = paired["samples"]
                         else:
@@ -143,6 +195,9 @@ def main(channel):
                                          for mode in ("local", "remote"))
                         totals = dict(counters(storage, plan), paired=dict(paired, cold_local=cold))
                         unseen_count = paired["unseen_tokens"]
+                        if placement is not None:
+                            check_runtime(model, storage, lease, placement, prompt)
+                            totals["paired"]["api_stream_match"] = True
                     else:
                         _, remote = measure(model, prompt, ids)
                         # Freeze counters before the held-out input.

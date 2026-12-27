@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.12.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.13.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.12.0/ramo_sdk-0.12.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.13.0/ramo_sdk-0.13.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.12.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.13.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.12.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.12.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.13.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -60,7 +60,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.12.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+1. Install Ramo 0.13.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 
@@ -115,6 +115,24 @@ ramo-mlx/bin/python -m pip install --no-deps --force-reinstall ramo-mlx-wheels/*
 ```
 
 To compare links, run the trial again with the Thunderbolt Bridge selected on both Macs and a new report filename. Verify that the bridge is active first. Keep the checkpoint, prompts, placement and number of pairs unchanged. Compare each delegated median with the local median from its own session. Report startup cost separately from steady-state decode speed.
+
+### Choose a stage automatically
+
+Use the [same two-Mac setup](#move-consecutive-layers-together) with a 768 MiB grant. The requester needs enough RAM to open the model locally before it can move weights. Use a fresh grant for each run. Try the paired comparison first so you can check token IDs before using the [local API](sdk/API.md).
+
+```sh
+ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID" \
+  --model "$MODEL_DIR" --resident-layers 10 --layer 0 --auto-stage 2 \
+  --target-mib 600 --max-rtt-ms 15 --cpu --gpu --share-weights --share-activations \
+  --repetitions 10 --report auto-stage.json
+```
+
+1. `--auto-stage` caps the count from one to four. Ramo requests the corresponding maximum grant. You can review a smaller offer. A single stage covers consecutive resident layers on one approved provider.
+2. `--target-mib 600` asks to move at least 600 MiB of weights when possible. Omit it to aim for 1 GiB of safe local headroom above the reserve. If there is enough headroom Ramo can keep the model local. With no safe budget, pause and free memory first.
+3. Before uploading, Ramo checks the approved connection with 21 latency samples and a throughput test. It rejects a p95 above the chosen threshold, estimates upload cost including acknowledgements and reserves time to run. The defaults allow up to 180 seconds for upload and require 30 seconds for execution plus one second for rounding. See the [estimator](sdk/ramo/placement.py).
+4. The smallest eligible stage covering the target wins. A partial fit uses the largest feasible range and reports the constraint. If none fits, the trial reports zero pairs and sends no weights. A plan estimates memory placement. It does not predict a speedup.
+
+The [SDK](sdk/README.md#plan-a-decoder-stage) can select a provider from up to eight approved grants. The CLI uses the provider you select. Placement stays fixed for that session. There is no live KV migration or automatic replay after a failure.
 
 ## Measurements
 

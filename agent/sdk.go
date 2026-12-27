@@ -180,6 +180,29 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 		a.mu.Unlock()
 		return errUnavailable
 	}
+	if c.Op == "probeStage" {
+		// Reuse the normal authenticated, one-time data attachment. The
+		// request supplies no endpoint, sample bytes, tensors or weights.
+		if s.Workload != "stage" || s.Used != 0 || s.bank.size != 0 || len(q.Data) != 0 ||
+			q.Block != 0 || q.Offset != 0 || q.Size != 0 || len(q.Tokens) != 0 || len(q.Jobs) != 0 ||
+			len(q.Providers) != 0 || c.Address != "" || c.Port != 0 || c.Link != "" || c.Peer != "" {
+			a.mu.Unlock()
+			return errWorkload
+		}
+		a.mu.Unlock()
+		if err := a.ensureData(s); err != nil {
+			a.end(s, "Could not measure the approved stage connection.")
+			return errUnavailable
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.live(s) || s.State != "active" || s.Used != 0 || len(s.Metrics) == 0 {
+			return errUnavailable
+		}
+		// The usual SDK reply already includes the selected link, its
+		// measurements and all other eligible links in the lease snapshot.
+		return nil
+	}
 	a.mu.Unlock()
 	// Only one command at a time reaches the caller's data channels. Lease
 	// cancellation and control heartbeats remain independent of these writes.

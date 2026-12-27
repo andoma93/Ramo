@@ -9,9 +9,11 @@ from .client import (
 from .model import ExpertStorage, Generation, LocalModel, RemoteExperts, RemoteStage
 
 from .pool import BatchResult, GenerationPool
+from .placement import Placement, choose_stage, plan_stage
 
 __all__ = [
     "BatchResult", "GenerationPool",
+    "Placement", "choose_stage", "plan_stage",
     "ExpertStorage", "Generation", "LocalModel", "RemoteExperts", "RemoteStage",
     "CHUNK", "MIB", "MODEL", "BenchmarkReport", "Block", "Client", "Declined", "Grants", "Lease",
     "Hardware", "LeaseEnded", "Link", "LinkMetric", "ProtocolError", "RamoError", "ScheduleJob",

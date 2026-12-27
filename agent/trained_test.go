@@ -63,6 +63,10 @@ func TestTrainedExpertStorage(t *testing.T) {
 	if plan == "" {
 		plan = "storage"
 	}
+	auto := os.Getenv("RAMO_TEST_AUTO") == "1"
+	if auto && plan != "stage" {
+		t.Fatal("automatic placement requires RAMO_TEST_PLAN=stage")
+	}
 	approval := command{Op: "allow", Workload: "blocks", Mib: 384, Seconds: 600}
 	stageCount := 2
 	var expert string
@@ -207,12 +211,38 @@ func TestTrainedExpertStorage(t *testing.T) {
 	cacheKeys := []string{"hits", "misses", "evictions", "prefetched", "useful", "unused", "resident_bytes", "peak_bytes", "steps"}
 	if plan == "paired" || plan == "stage" {
 		var details struct {
-			IDs   bool `json:"same_ids"`
-			Pairs int  `json:"pairs"`
-			Bank  int  `json:"bank_bytes"`
+			IDs       bool `json:"same_ids"`
+			Stream    bool `json:"api_stream_match"`
+			Pairs     int  `json:"pairs"`
+			Bank      int  `json:"bank_bytes"`
+			Layer     int  `json:"layer"`
+			Layers    int  `json:"stage_layers"`
+			Placement *struct {
+				Layer     int     `json:"layer"`
+				Layers    int     `json:"layers"`
+				Remote    bool    `json:"remote"`
+				Target    int     `json:"target_mib"`
+				Bytes     int     `json:"weight_bytes"`
+				P95       float64 `json:"p95_ms"`
+				Speed     float64 `json:"mib_per_sec"`
+				Upload    float64 `json:"upload_s"`
+				Remaining *int    `json:"remaining_s"`
+				Reason    string  `json:"reason"`
+			} `json:"placement"`
 		}
 		if json.Unmarshal(report.Paired, &details) != nil || !details.IDs || details.Pairs != 10 || details.Bank != report.Used {
 			t.Fatal("unexpected paired trial")
+		}
+		if auto {
+			choice := details.Placement
+			if choice == nil || !details.Stream || !choice.Remote || choice.Layer != details.Layer || choice.Layers != details.Layers ||
+				choice.Layers < 1 || choice.Layers > min(stageCount, 2) || choice.Target != 600 || choice.Bytes != report.Used ||
+				choice.P95 <= 0 || choice.P95 > 15 || choice.Speed <= 0 || choice.Upload <= 0 || choice.Upload > 180 ||
+				choice.Reason == "" || (choice.Remaining == nil) != trusted ||
+				(!trusted && choice.Upload+30 > float64(*choice.Remaining)) {
+				t.Fatal("unexpected automatic stage placement")
+			}
+			stageCount = choice.Layers
 		}
 	}
 	if plan == "stage" && (report.Used != stageCount*stageLayerBytes || report.Sent != report.Received) {

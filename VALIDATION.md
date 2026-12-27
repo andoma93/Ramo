@@ -11,6 +11,25 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.13.0 results
+
+The local release build passed Swift controls and bridge checks, 86 Go tests with the race detector, 36 Rust tests, 191 Python SDK tests with Metal enabled, 31 portable desktop tests and the Tk smoke test. The [light](brand/Cluster-Light.png) and [dark](brand/Cluster-Dark.png) dashboard previews are synthetic snapshots. No real computer was granted trust for these tests.
+
+The Python OpenAI client 3.76.1 connected directly to the installed SDK on loopback. With Qwen3-30B-A3B-4bit, MLX, 10 resident expert banks and a context of 512, the client listed the model and received an error for an oversized prompt. The next four requests succeeded. Chat and text each returned identical text and token counts with streaming on and off. The runtime counted 30 output tokens. These tests cover the [documented subset](sdk/API.md).
+
+### Automatic stage and local API on one M5
+
+Two processes on a single Mac used the packaged agent, installed wheel and native Metal helper with the matching macOS 15 MLX build. Run `TestTrainedExpertStorage` with the [existing trained-model setup](MODELS.md#reproduce-the-storage-test), `RAMO_TEST_PLAN=stage`, `RAMO_TEST_RESIDENT_LAYERS=10`, `RAMO_TEST_STAGE_LAYERS=2`, `RAMO_TEST_TRUSTED=1` and `RAMO_TEST_AUTO=1`. The provider was an isolated test instance. The requester had enough RAM for local inference. An explicit 600 MiB target exercised delegation.
+
+The planner measured 0.091 ms p95 on the same host and chose layers 0 and 1 within 768 MiB. It estimated 7.83 seconds to upload. Moving 701,023,232 bytes took 4.50 seconds. Ten alternating pairs generated eight identical token IDs per pair. A second prompt also matched. Median timings exclude model load and upload.
+
+| Placement | First token | Decode | Wall time |
+| --- | ---: | ---: | ---: |
+| Local control | 380.10 ms | 17.31 tokens/s | 785.38 ms |
+| Two delegated layers | 388.51 ms | 16.46 tokens/s | 817.46 ms |
+
+Delegation took 4.08% longer and won zero pairs. After dropping the local control weights, one extra run lowered the requester's MLX peak by 669.55 MiB relative to the median control. This measurement excludes the provider and mapped files. Two chat requests with and without streaming then used the same remote stage and produced identical text. The provider released all measured bytes and revoked temporary trust. No physical Wi-Fi or Thunderbolt performance follows from this test.
+
 ## Version 0.12.0 results
 
 The Linux and Windows jobs in the [source build](https://github.com/andoma93/Ramo/actions/runs/52132055420) passed. Their archives matched the workflow digests and contained the platform icons and the in-app mark. The macOS CI job was still queued at publication. The local macOS app showed the trust confirmation and the default **Stay connected if trusted** option. The reviewer cancelled both screens without granting access to a real device.

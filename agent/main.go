@@ -204,10 +204,12 @@ func (a *agent) snapshot() screen {
 			return nil
 		}
 		u := s.sessionView
-		if u.State != "active" && u.State != "testing" {
+		if u.State != "active" && u.State != "testing" && u.State != "offer" {
 			u.Unlimited = false
 		}
-		if !u.Unlimited {
+		// In an offer, Unlimited describes the proposed lease. The
+		// decision itself always has a bounded review window.
+		if !u.Unlimited || u.State == "offer" {
 			u.Remaining = max(0, int(math.Ceil(time.Until(s.deadline).Seconds())))
 		}
 		return &u

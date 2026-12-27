@@ -171,6 +171,31 @@ func TestStageSDK(t *testing.T) {
 	if !expertSupported {
 		return
 	}
+	probe := query{command: command{Op: "probeStage", Id: id}}
+	if len(a.snapshot().Outgoing.Metrics) != 0 {
+		t.Fatal("measured the data channel before the SDK opted in")
+	}
+	invalid := probe
+	invalid.Data = []byte{5, 1}
+	if !errors.Is(a.handle(t.Context(), invalid, &reply{}), errWorkload) || len(a.snapshot().Outgoing.Metrics) != 0 {
+		t.Fatal("probe accepted a stage packet")
+	}
+	var selected linkMetric
+	for i := range 2 {
+		if len(invoke(t, a, probe).Data) != 0 {
+			t.Fatal("probe exposed payload bytes")
+		}
+		out := a.snapshot().Outgoing
+		if out.Used != 0 || b.snapshot().Incoming.Used != 0 || len(out.Metrics) != 1 {
+			t.Fatal("probe reserved or transferred a stage")
+		}
+		m := out.Metrics[0]
+		if !m.Selected || m.Link != out.Route || m.RTTMS <= 0 || m.P95MS < m.RTTMS || m.Speed <= 0 ||
+			m.Samples != 21 || i == 1 && m != selected {
+			t.Fatal("expected one stable measured route")
+		}
+		selected = m
+	}
 	q := query{command: command{Op: "expert", Id: id}}
 	send := func(body []byte) []byte {
 		t.Helper()
@@ -180,6 +205,9 @@ func TestStageSDK(t *testing.T) {
 	if !bytes.Equal(send([]byte{5, 1}), []byte{1}) || a.snapshot().Outgoing.Used != stageLayerBytes ||
 		b.snapshot().Incoming.Used != stageLayerBytes {
 		t.Fatal("wrong reserved bytes on the active lease")
+	}
+	if !errors.Is(a.handle(t.Context(), probe, &reply{}), errWorkload) {
+		t.Fatal("probe ran during a stage upload")
 	}
 	for _, op := range []string{"allocate", "predict", "benchmark"} {
 		if err := a.handle(t.Context(), query{command: command{Op: op, Id: id}}, &reply{}); !errors.Is(err, errWorkload) {
@@ -210,4 +238,27 @@ func TestStageSDK(t *testing.T) {
 		t.Fatal("a stage lease accepted an expert-only bank")
 	}
 	waitFor(t, b, func(v screen) bool { return v.Incoming == nil })
+}
+
+func TestStageProbeScope(t *testing.T) {
+	a := newAgent(loadRecord(generate()), "")
+	s := a.newSession("peer", "test", 448, 120)
+	defer s.cancel()
+	a.out = []*session{s}
+	q := query{command: command{Op: "probeStage", Id: s.Id}}
+	s.Workload, s.State = "stage", "waiting"
+	if !errors.Is(a.handle(t.Context(), q, &reply{}), errUnavailable) {
+		t.Fatal("probe preceded approval")
+	}
+	s.State = "active"
+	for _, work := range []string{"", "blocks", "moe", "qwen"} {
+		s.Workload = work
+		if !errors.Is(a.handle(t.Context(), q, &reply{}), errWorkload) || s.attached {
+			t.Fatal("another workload opened a stage connection")
+		}
+	}
+	s.Workload = "stage"
+	if !errors.Is(a.handle(t.Context(), q, &reply{}), errUnavailable) || len(a.out) != 0 || s.ctx.Err() == nil {
+		t.Fatal("failed probe left a usable lease")
+	}
 }

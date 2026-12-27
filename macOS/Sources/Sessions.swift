@@ -338,6 +338,8 @@ struct SessionCard: View {
                 Spacer()
                 if session.noTimeLimit {
                     Label("No time limit", systemImage: "infinity").fontWeight(.medium).foregroundStyle(.tint)
+                } else if session.state == "offer" {
+                    Text("\(session.remaining) sec to review").monospacedDigit().foregroundStyle(.secondary)
                 } else {
                     Text("\(session.remaining) sec left").monospacedDigit().foregroundStyle(.secondary)
                 }
@@ -519,9 +521,11 @@ struct SessionCard: View {
     @ViewBuilder private var terms: some View {
         let network = model.label(session.route)
         let memory = Hardware.memory(session.mib)
-        let openRequest = !granted && session.requestedUnlimited == true
+        let openRequest = !granted && session.state != "offer" && session.requestedUnlimited == true
         let trustedRequest = openRequest && (trustingUnlimited || session.trusted == true)
-        if session.noTimeLimit || trustedRequest {
+        if session.offersNoTimeLimit {
+            Text("\(memory) · No time limit · \(network)").fontWeight(.medium)
+        } else if session.noTimeLimit || trustedRequest {
             Text("\(memory) · \(network)").fontWeight(.medium)
         } else if openRequest {
             Text("\(memory) · \(session.seconds) seconds fallback · \(network)").fontWeight(.medium)

@@ -17,3 +17,5 @@ The [light](Nearby-Light.png) and [dark](Nearby-Dark.png) macOS previews and the
 On macOS use the rounded system design for the wordmark and headings, the standard system face for labels and monospaced digits for live numbers. Windows uses Segoe UI where available. Linux follows the desktop font. Keep native controls and give statuses a text label so color never carries the meaning alone.
 
 The repository includes ready-to-use artwork for all platforms. To regenerate from the SVG on a Mac, run `swift brand/render.swift` at the repository root. This produces the macOS icon set, the Windows icon, the full PNG and a 128-pixel mark for in-app use. No custom font files or network requests are needed.
+
+The [light](Cluster-Light.png) and [dark](Cluster-Dark.png) dashboard previews use synthetic local snapshots. To render them on macOS, set `RAMO_DASHBOARD_PREVIEWS` to an existing empty directory when running `sh macOS/test.sh`. The files are named `compact.png` and `regular.png`.

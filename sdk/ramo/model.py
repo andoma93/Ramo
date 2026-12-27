@@ -144,6 +144,7 @@ class LocalModel:
         self._context = _integer(context, 32, 8192)
         self._timeout = _integer(timeout, 1, 600)
         self._child = self._storage = self._owner = None
+        self._emitting = False
         self.load_ms = None
 
     def __enter__(self):
@@ -152,6 +153,7 @@ class LocalModel:
         worker = Path(__file__).with_name("_model_worker.py")
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    HF_HUB_DISABLE_TELEMETRY="1", TOKENIZERS_PARALLELISM="false")
+        env.pop("RAMO_API_KEY", None)
         started = time.perf_counter()
         self._owner = (os.getpid(), threading.get_ident())
         self._child = subprocess.Popen(
@@ -188,8 +190,14 @@ class LocalModel:
             except BrokenPipeError:
                 pass
 
-    def _run(self, op, **args):
+    def _run(self, op, *, on_text=None, **args):
         self._check()
+        if self._emitting:
+            raise RamoError("Wait for the current generation to finish.")
+        if on_text is not None:
+            if not callable(on_text):
+                raise ValueError("Use a callable for on_text.")
+            args["deltas"] = True
         child = self._child
         expired = threading.Event()
 
@@ -219,6 +227,17 @@ class LocalModel:
                     raise Unavailable("The local model operation timed out.")
                 if "error" in reply:
                     raise RamoError(reply["error"])
+                if op == "generate" and reply == {"context_limit": True}:
+                    return None
+                if op == "generate" and on_text is not None and "delta" in reply:
+                    if not isinstance(reply["delta"], str) or not reply["delta"]:
+                        raise ProtocolError("Invalid text fragment.")
+                    self._emitting = True
+                    try:
+                        on_text(reply["delta"])
+                    finally:
+                        self._emitting = False
+                    continue
                 if "done" in reply:
                     if op in ("load", "attach", "remote", "stage", "placement") and reply["done"] is not True:
                         raise ProtocolError("Missing local model acknowledgement.")
@@ -261,8 +280,8 @@ class LocalModel:
             timer.cancel()
             timer.join()
 
-    def generate(self, prompt: str | list[int] | tuple[int, ...], *, max_tokens=64) -> Generation:
-        """Generate a fresh completion from plain text or explicit model token IDs."""
+    def generate(self, prompt: str | list[int] | tuple[int, ...], *, max_tokens=64, on_text=None) -> Generation:
+        """Generate a fresh completion. Optional on_text receives decoded fragments in order."""
         limit = _integer(max_tokens, 1, min(1024, self._context - 1))
         if isinstance(prompt, str):
             if not prompt or len(prompt.encode("utf-8")) > 32768:
@@ -274,7 +293,9 @@ class LocalModel:
         self._check()
         if isinstance(self._storage, ExpertStorage):
             self._storage._cache.reset_sequence()
-        result = self._run("generate", prompt=prompt, limit=limit)
+        result = self._run("generate", prompt=prompt, limit=limit, on_text=on_text)
+        if result is None:
+            raise ValueError("Input and output exceed the selected context.")
         result["token_ids"] = tuple(result["token_ids"])
         return Generation(**result)
 

@@ -26,7 +26,9 @@ def verify(local, remote):
 
 
 def accept(old, new):
-    print(f"Requested {old.mib} MiB for {old.seconds} s. Offered {new.mib} MiB for {new.seconds} s.")
+    requested = f"no time limit if trusted, otherwise {old.seconds} s" if old.unlimited else f"{old.seconds} s"
+    offered = "no time limit" if new.unlimited else f"{new.seconds} s"
+    print(f"Requested {old.mib} MiB with {requested}. Offered {new.mib} MiB with {offered}.")
     return _yes("Accept the reduced limits?")
 
 
@@ -313,11 +315,13 @@ def _hardware_test(args):
 
 
 def main():
+    from .server import configure, serve
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
     parser.add_argument("--persistent", action="store_true",
                         help="Use the OS key store for a stable, outbound-only SDK identity")
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
     commands = parser.add_subparsers(dest="command", required=True)
+    configure(commands.add_parser("serve", allow_abbrev=False, help="Serve one local model on loopback"))
     generate = commands.add_parser("generate", allow_abbrev=False,
                                    help="Generate locally or compare one approved Qwen3 MoE layer on a peer")
     generate.add_argument("--backend", choices=("mlx", "llama"), required=True)
@@ -380,6 +384,8 @@ def main():
                          help="CPU jobs using the supplied IDs, 1 to 64, default 8 with --goal")
     args = parser.parse_args()
     try:
+        if args.command == "serve":
+            return serve(args)
         if args.command == "benchmark-hardware":
             return _hardware_test(args)
         if args.command == "generate":

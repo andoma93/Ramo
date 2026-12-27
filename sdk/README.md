@@ -2,13 +2,15 @@
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.12.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.13.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Run a trial
 
-- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.12.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
-- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
-- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.12.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
+- [Local API](https://github.com/andoma93/Ramo/blob/v0.13.0/sdk/API.md) serves a single checkpoint at `http://127.0.0.1:8080/v1` for OpenAI-compatible clients. Use `ramo serve --help`. It starts without peer access by default.
+- [Automatic placement](https://github.com/andoma93/Ramo/blob/v0.13.0/MODELS.md#choose-a-stage-automatically) checks available memory, measured latency and an approved grant before uploading any layers.
+- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.13.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
+- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.13.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
+- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.13.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
 
 ## Generate locally
 
@@ -34,6 +36,25 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_laye
 
 `LocalModel` runs in a private child. Keep each handle on its creating process and thread. Choose a context of 32–8192 tokens, default 2048, and a timeout of 1–600 seconds per load, attachment or generation. The Python default is 120 seconds and the CLI default is 180. An in-flight agent command may take additional time to unwind. Supply 1–32768 bytes of UTF-8 text or nonempty token IDs. Allow 1–1024 output tokens within context. Each run starts a fresh KV cache. The result excludes the end token. Decode speed is unavailable below two output tokens. MLX peak bytes exclude mapped files and the SDK cache. CPU peak bytes are unavailable.
 
+For incremental text, pass `on_text=callback` to `model.generate`. The callback receives decoded fragments on the owning thread. Let it return promptly and avoid reentering the model. A context overflow before prefill leaves the worker available for a shorter prompt.
+
+## Plan a decoder stage
+
+Use `plan_stage(lease, resident_layers=10, max_layers=2, target_mib=600)` with one approved `stage` lease. The SDK can also compare one to eight distinct grants from the same client. Supply only providers authorized to receive these weights and hidden states. Call the planner before attaching a stage to a freshly loaded model.
+
+```python
+from ramo import choose_stage
+
+lease, plan = choose_stage(grants.leases, resident_layers=10, max_layers=2, target_mib=600)
+print(plan.reason)
+if lease is not None:
+    with model.remote_stage(lease, layer=plan.layer, layers=plan.layers,
+                            share_weights=True, share_activations=True):
+        result = model.generate("The capital of Italy is", max_tokens=8)
+```
+
+`lease.probe()` establishes the approved data connection and returns the selected measurement without uploading a model. Ramo reuses that sample on this connection. The planner ranks eligible providers by the smallest gap to the target, lower p95 latency, shorter estimated upload and input order. It rechecks the winner before returning. It never requests, releases or transfers a grant. Close all leases yourself, including any you did not use. A local decision returns `(None, plan)`. Check the reason and available headroom before proceeding. Exiting `remote_stage` closes the model worker.
+
 ## Budget, access and hardware scheduling
 
 `client.budget` reports `totalMiB`, `availableMiB`, `reserveMiB`, `lowMiB`, `recommendedMiB` and `maximumMiB`. Values describe local headroom. The provider checks its own budget separately. Choose a lower amount if other apps need space.
@@ -54,7 +75,7 @@ Both `generate` and `demo` accept `--unlimited` after the subcommand. For `pytho
 
 Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
 
-To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.12.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.13.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -119,7 +140,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 ## Run complete decoder layers on a peer
 
-Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
+Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.13.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
 
 For the Python API, request `Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)` after consent. With the approved lease and a streamed MLX model open, use the following.
 
@@ -143,7 +164,7 @@ The minimum grants for one through four layers are 448, 768, 1120 and 1440 MiB. 
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.13.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 

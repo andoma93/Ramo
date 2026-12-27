@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.12.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.13.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -64,7 +64,7 @@ Set `unlimited=true` on a local `request` or `manual` command to prefer an open-
 
 The requester probes support by sending `trust-v1` in the existing `identify.id` field. A supporting provider echoes it in `identity.id`. Without the echo the requester sends the ordinary timed v3 request. With the echo it sets `trustV1=true` on the request and includes `unlimited=true` only when requested. The provider chooses the `trusted` and `unlimited` flags in the offer. The requester echoes them on acceptance and the provider confirms them on readiness. A change to either flag after the offer ends negotiation. Older callers receive timed packets without extension fields.
 
-On an active open-ended grant both sides report `unlimited=true`, `remaining=0` and the original or reduced fallback seconds. The provider starts the Rust storage worker with duration `session`. Its lifetime and that of the CPU and MLX workers remain tied to the grant. Reviews, startup, operations and control heartbeats retain finite timeouts. Revocation, stop, desktop safety resets, loss of a required link, memory pressure and worker failures still end access.
+When the provider reduces the requested limits, the requester sees an `offer`. Here `unlimited` describes the proposed grant and `remaining` counts down the review window. On an active open-ended grant both sides report `unlimited=true`, `remaining=0` and the original or reduced fallback seconds. The provider starts the Rust storage worker with duration `session`. Its lifetime and that of the CPU and MLX workers remain tied to the grant. Reviews, startup, operations and control heartbeats retain finite timeouts. Revocation, stop, desktop safety resets, loss of a required link, memory pressure and worker failures still end access.
 
 ### Persistence and recovery
 
@@ -170,6 +170,18 @@ The [layer layout](../sdk/ramo/_expert_wire.py) starts with four BF16 normalizat
 Evaluation and release require a complete upload. Each row holds 2,048 little-endian BF16 values in both directions. Position zero starts a new sequence and resets the attention history. Any nonzero position must equal the end of the last successful evaluation. Position plus row count cannot exceed 4,096. A release discards all layers and KV state, resets `used` to zero and permits another stage initialization. Both agents reject expert-only initialization and evaluation on this grant, and reject stage operations on an expert-only grant.
 
 ## Scheduling
+
+### Measuring an approved stage before upload
+
+The local SDK command `probeStage` accepts the ID of an active, empty `stage` lease. It opens the normal authenticated data connection on the selected route. `Lease.probe()` returns the selected metric from the session snapshot. This exchanges fixed test buffers without sending model data or reserving any layer bytes. The existing grant and provider worker remain active. Later calls on that connection reuse the original measurements. A failed connection attempt ends the affected grant.
+
+The [SDK planner](../sdk/ramo/placement.py) recommends a single contiguous stage or zero remote layers. It checks the current local memory budget and the approved grant before and after route setup. It requires the 21-sample probe, applies a p95 latency ceiling and estimates upload time using the measured two-way payload rate, one reply per frame and a safety margin. These estimates exclude inference time. The weight target describes tensor bytes. Actual memory savings depend on the caller releasing its local copies.
+
+`choose_stage` compares up to eight existing grants from one client. It favors target coverage, then lower p95 latency, shorter estimated upload time and input order. For partial fits it favors the smallest shortfall. It rechecks the winner before returning. The caller retains responsibility for all leases and for explicitly authorizing weight and activation sharing. Planning alone never asks for new permissions or starts a model upload.
+
+For the opt-in same-host MLX trial, combine `RAMO_TEST_PLAN=stage` and `RAMO_TEST_AUTO=1` to treat `RAMO_TEST_STAGE_LAYERS` as an upper bound and target 600 MiB. The test requires a remote placement to run its paired comparison. `RAMO_TEST_TRUSTED=1` also exercises an open-ended grant with isolated test identities. Use the [model test prerequisites](../MODELS.md) and a trusted link.
+
+### Storage and built-in CPU model
 
 The SDK operations `place` and `schedule` are local coordinator commands. They never add a remote command to send executable code or arbitrary files. Each carries an ordered list of distinct lease IDs belonging to the caller. The agent checks purpose, permissions, liveness and state before any work. The scheduler uses the existing block and fixed-model operations. The caller selects a single provider separately for each `qwen` or `stage` lease. A caller can explicitly exclude the local worker from scheduled jobs. See [schedule.go](schedule.go) for dispatch and [scheduler/planner.go](scheduler/planner.go) for policy.
 

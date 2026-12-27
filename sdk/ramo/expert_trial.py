@@ -5,7 +5,7 @@ import json
 import math
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
 
@@ -89,8 +89,8 @@ def _terms(stage_layers):
     return Terms(STAGE_GRANTS[count - 1], 600, "stage", model=True, cpu=True, gpu=True)
 
 
-def _request(client, link, terms):
-    from .__main__ import verify, _safe
+def _request(client, link, terms, *, adaptive=False):
+    from .__main__ import accept, verify, _safe
     client.select([link], browse=True)
     nearby = client.discover(4)
     if not nearby:
@@ -98,11 +98,41 @@ def _request(client, link, terms):
     for i, peer in enumerate(nearby, 1):
         print(f"{i}. {_safe(peer.name)} (unverified)")
     n = _integer(int(input("Provider number: ")), 1, len(nearby))
-    return client.request(nearby[n - 1], terms, link=link, verify=verify)
+    return client.request(nearby[n - 1], terms, link=link, verify=verify, accept=accept if adaptive else None)
+
+
+def _auto_options(parser):
+    parser.add_argument("--auto-stage", type=int, choices=range(1, len(STAGE_GRANTS) + 1),
+                        help="Measure the approved route and delegate up to this many consecutive layers")
+    parser.add_argument("--target-mib", type=int, help="Local weights to offload in MiB, default uses live memory")
+    parser.add_argument("--max-rtt-ms", type=float, help="Maximum p95 latency for automatic placement (default 15)")
+
+
+def _check_auto(args):
+    if args.auto_stage is None:
+        if args.target_mib is not None or args.max_rtt_ms is not None:
+            raise ValueError("Placement targets require --auto-stage.")
+        return
+    if not (args.resident_layers and 0 <= args.layer < args.resident_layers <= 48
+            and args.layer + args.auto_stage <= args.resident_layers):
+        raise ValueError("The maximum stage must fit in the resident Qwen3 layers.")
+    if args.target_mib is not None and not 0 <= args.target_mib <= 65536:
+        raise ValueError("Choose a target between 0 and 65536 MiB.")
+    if args.max_rtt_ms is not None and not 0 < args.max_rtt_ms <= 1000:
+        raise ValueError("Choose a positive p95 latency up to 1000 ms.")
+
+
+def _choose(args, lease):
+    from .placement import plan_stage
+    plan = plan_stage(lease, resident_layers=args.resident_layers, layer=args.layer,
+                      max_layers=args.auto_stage, target_mib=args.target_mib or 0,
+                      max_rtt_ms=args.max_rtt_ms or 15.0)
+    print(f"Selected {plan.layers} remote layers. {plan.reason}", flush=True)
+    return plan
 
 
 def trial(args):
-    terms = replace(_terms(args.stage_layers), unlimited=args.unlimited)
+    terms = replace(_terms(args.stage_layers or args.auto_stage), unlimited=args.unlimited)
     with Client(args.agent, persistent=args.persistent) as client:
         if not client.budget["maximumMiB"]:
             raise RamoError("No available memory headroom.")
@@ -110,19 +140,27 @@ def trial(args):
                         resident_layers=args.resident_layers, timeout=600) as model:
             reference, cold = _measure(model, PROMPT, args.max_tokens)
             print("Local baseline complete. Select a trusted provider.", flush=True)
-            lease = _request(client, args.link, terms)
+            lease = _request(client, args.link, terms, adaptive=bool(args.auto_stage))
             try:
+                plan = _choose(args, lease) if args.auto_stage else None
+                if plan and not plan.remote:
+                    if lease.status()["used"]:
+                        raise RamoError("Unexpected provider allocation.")
+                    return dict(placement=asdict(plan), stage_layers=0, cold_local=cold, pairs=0)
+                count = plan.layers if plan else args.stage_layers
                 options = dict(layer=args.layer, share_weights=True, share_activations=True, compare=True)
-                placement = (model.remote_stage(lease, layers=args.stage_layers, **options)
-                             if args.stage_layers else model.remote_experts(lease, **options))
+                placement = (model.remote_stage(lease, layers=count, **options)
+                             if count else model.remote_experts(lease, **options))
                 with placement as storage:
                     print("Weights uploaded. Comparing placements.", flush=True)
                     report = compare(model, storage, reference, limit=args.max_tokens,
                                      repetitions=args.repetitions)
                     report.update(cold_local=cold, local_start_ms=model.load_ms + cold["wall_ms"],
                                   layer=args.layer, resident_layers=args.resident_layers,
-                                  workload=terms.workload, stage_layers=args.stage_layers, grant_mib=terms.mib,
+                                  workload=terms.workload, stage_layers=count, grant_mib=lease.terms.mib,
                                   unlimited=lease.terms.unlimited)
+                    if plan:
+                        report["placement"] = asdict(plan)
                     if lease.status()["route"] != args.link or lease.status()["used"] != storage.bytes_written:
                         raise RamoError("Unexpected route or provider allocation.")
                     report["route_metrics"] = [{k: v for k, v in rec.items() if k != "link"}
@@ -138,7 +176,8 @@ def trial(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    _auto_options(parser)
     parser.add_argument("--agent")
     parser.add_argument("--persistent", action="store_true", help="Use the stable SDK identity in the OS key store")
     parser.add_argument("--unlimited", action="store_true", help="Request no time limit if trusted, otherwise 600 s")
@@ -154,6 +193,12 @@ def main(argv=None):
         parser.add_argument("--" + flag, action="store_true", required=True)
     parser.add_argument("--report", type=Path, help="New local JSON file without prompts or identities")
     args = parser.parse_args(argv)
+    try:
+        _check_auto(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.auto_stage and args.stage_layers:
+        parser.error("Choose either --auto-stage or --stage-layers.")
     if (not 0 <= args.layer < args.resident_layers <= 255 or not 2 <= args.max_tokens <= 128
             or args.repetitions % 2):
         parser.error("Choose a resident expert layer and 2 to 128 tokens.")
@@ -162,9 +207,10 @@ def main(argv=None):
     try:
         if args.report and args.report.exists():
             raise ValueError("Choose a new report file.")
-        if args.stage_layers:
-            print(f"Sharing {args.stage_layers} full decoder layers and hidden states with a trusted provider. "
-                  f"Inputs can reveal tokens. The provider holds KV state. Requesting {_terms(args.stage_layers).mib} MiB.")
+        count = args.stage_layers or args.auto_stage
+        if count:
+            print(f"Sharing up to {count} full decoder layers and hidden states with a trusted provider. "
+                  f"Inputs can reveal tokens. The provider holds KV state. Requesting {_terms(count).mib} MiB.")
         else:
             print("One bank and input activations will be shared. Use only a trusted provider and model.")
         data = json.dumps(trial(args), allow_nan=False)

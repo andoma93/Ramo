@@ -64,6 +64,14 @@ def run(root, desktop):
     check(app.limit.get() == "200" and "Low risk" in app.sharing.risk.cget("text"))
     app.limit.set("1024")
     check(app.sharing.slider.get() == 1024)
+    app.show_cluster()
+    cluster = app.cluster
+    app.show_cluster()
+    check(cluster is app.cluster and not stub.commands)
+    check("0 active grants" in cluster.connections.cget("text"))
+    check("No active grants" in cluster.empty.cget("text"))
+    check(cluster.meters[0][1].cget("value") == 75)
+    check("Demo GPU" in cluster.compute.cget("text") and "utilization unavailable" in cluster.compute.cget("text"))
     app.show_diagnostics()
     diagnostics = app.diagnostics
     check("Demo CPU" in diagnostics.labels.cget("text") and "Demo GPU" in diagnostics.labels.cget("text"))
@@ -182,9 +190,21 @@ def run(root, desktop):
     check("Trusted until revoked" in app.access.cget("text"))
     check("No time limit" in app.incoming.status.cget("text") and "s left" not in app.incoming.status.cget("text"))
     for phase in ("offer", "active"):
-        trusted = dict(session, state=phase, trusted=True, requestedUnlimited=True, unlimited=True, remaining=0)
+        trusted = dict(session, state=phase, trusted=True, requestedUnlimited=True,
+                       unlimited=True, remaining=30 if phase == "offer" else 0)
         app.render(dict(state, outgoing=trusted))
         check("No time limit" in app.outgoing.status.cget("text"))
+        if phase == "offer":
+            check("30 s to review" in app.outgoing.status.cget("text"))
+    check("2 active grants" in cluster.connections.cget("text") and "1 peer" in cluster.connections.cget("text"))
+    check(cluster.sessions.get_children() == ("out-one", "in-automatic"))
+    check(not cluster.empty.winfo_manager())
+    occupied = dict(trusted, used=8 * 1024 * 1024)
+    cluster.sessions.selection_set("out-one")
+    app.render(dict(state, outgoing=occupied))
+    check(cluster.sessions.selection() == ("out-one",))
+    check(cluster.meters[1][1].cget("value") == 50 and cluster.meters[2][1].cget("value") == 0)
+    check(cluster.sessions.set("out-one", "Used MiB") == "8")
     app.render(dict(state, outgoing=dict(trusted, requestedUnlimited=False, unlimited=False, remaining=21)))
     check("21 s left" in app.outgoing.status.cget("text"))
     app.revoke.invoke()
@@ -240,6 +260,10 @@ def run(root, desktop):
     check(diagnostics.routes.get_children() == ("demo", "other"))
     check(diagnostics.routes.set("demo", "Selected") == "Yes")
     check(diagnostics.routes.set("demo", "Jitter ms") == "1.00")
+    check(cluster.sessions.set("out-three", "RTT ms") == "0.50")
+    check(cluster.sessions.set("out-three", "MiB/s") == "300.0")
+    check(cluster.sessions.set("out-three", "Used MiB") == "—")
+    check("Mini MoE CPU  1" in cluster.workloads.cget("text"))
     app.outgoing.goal.set("Throughput")
     next(w for w in widgets(app.pages[2]) if isinstance(w, ttk.Button) and
          w.cget("text") == "Run scheduler").invoke()
@@ -252,6 +276,8 @@ def run(root, desktop):
     state["outgoings"] = [state["outgoings"][0]]
     app.render(state)
     check(app.selection.current() == 0)
+    check(cluster.sessions.get_children() == ("out-one",))
+    check(cluster.sessions.set("out-one", "RTT ms") == "—")
     check(not diagnostics.routes.get_children() and "arm64" not in diagnostics.remote.cget("text"))
     check(not any(w.cget("text") == "Run scheduler" for w in widgets(app.pages[2])
                   if isinstance(w, ttk.Button)))
@@ -260,6 +286,7 @@ def run(root, desktop):
     stub.check = lambda grant=0: "Locked"
     check(not app.send(dict(op="test", id="one")))
     check(stub.commands[-1] == dict(op="reset", configID=2))
+    check(not cluster.sessions.get_children() and "Waiting" in cluster.connections.cget("text"))
     check(not app.offer.get() and not app.browse.get() and not app.checked)
     stub.check = lambda grant=0: ""
     check(app.check())
@@ -273,6 +300,7 @@ def run(root, desktop):
     app.render(state)
     check(not app.awaiting and not app.offer.get() and not app.checked)
     check(app.tabs.tab(1, "text") == "Pending")
+    check("0 active grants" in cluster.connections.cget("text"))
     check(all(c.instate(["!disabled"]) for c in app.settings))
 
     def broken(_):
@@ -285,4 +313,6 @@ def run(root, desktop):
     app.configure()
     app.render(dict(state, configID=3))
     check(app.ended and stub.closed and not app.offer.get())
+    check(cluster.connections.cget("text") == "Agent stopped" and not cluster.sessions.get_children())
+    cluster.destroy()
     check(all(c.instate(["disabled"]) for c in app.settings))

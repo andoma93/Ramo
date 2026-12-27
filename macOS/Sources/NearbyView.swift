@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Keep the app's visual identity independent of the system's accent setting.
-private enum RamoStyle {
+enum RamoStyle {
     static let pine = Color(red: 16 / 255, green: 59 / 255, blue: 51 / 255)
     static let mint = Color(red: 129 / 255, green: 246 / 255, blue: 196 / 255)
     static let teal = Color(red: 8 / 255, green: 123 / 255, blue: 100 / 255)
@@ -73,6 +73,10 @@ private enum Panel: Identifiable {
     }
 }
 
+private enum Workspace {
+    case nearby, cluster
+}
+
 @MainActor
 struct NearbyView: View {
     @Environment(\.colorScheme) private var scheme
@@ -81,6 +85,32 @@ struct NearbyView: View {
     @ObservedObject var model: DiscoveryModel
     @State private var panel: Panel?
     @State private var showingHardware = false
+    @State private var workspace = Workspace.nearby
+    @State private var targetSession: String?
+
+    private var status: String {
+        if workspace == .nearby { return model.browsing ? "Browsing selected networks" : "Browsing off" }
+        guard model.ready else { return "Updates paused" }
+        let report = ClusterReport(snapshot: model.snapshot)
+        let count = report.connections.count
+        let sessions = count == 1 ? "1 session" : "\(count) sessions"
+        let peers = report.peerCount == 1 ? "1 peer" : "\(report.peerCount) peers"
+        return "Live · \(sessions) · \(peers)"
+    }
+
+    private func showNearby(_ session: Session? = nil) {
+        targetSession = session?.id
+        workspace = .nearby
+    }
+
+    private func jump(_ key: Session.ReviewKey, in proxy: ScrollViewProxy) {
+        if workspace == .cluster {
+            targetSession = key.id
+            workspace = .nearby
+        } else {
+            proxy.scrollTo(key, anchor: .top)
+        }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -96,12 +126,12 @@ struct NearbyView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Nearby").font(RamoStyle.heading).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
+                            Text(workspace == .nearby ? "Nearby" : "Cluster")
+                                .font(RamoStyle.heading).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
                             HStack(spacing: 6) {
-                                Circle().fill(model.browsing ? accent : Color.secondary)
+                                Circle().fill((workspace == .nearby ? model.browsing : model.ready) ? accent : Color.secondary)
                                     .frame(width: 7, height: 7).accessibilityHidden(true)
-                                Text(model.browsing ? "Browsing selected networks" : "Browsing off").font(.callout)
-                                    .foregroundStyle(.secondary)
+                                Text(status).font(.callout).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                         Spacer()
@@ -110,15 +140,21 @@ struct NearbyView: View {
                                 .monospacedDigit().buttonStyle(.borderedProminent)
                                 .help("Jump to the incoming request")
                         }
-                        Button { panel = .request(nil) } label: {
-                            Label("Enter address…", systemImage: "plus")
+                        if workspace == .nearby {
+                            Button { panel = .request(nil) } label: {
+                                Label("Enter address…", systemImage: "plus")
+                            }
+                            .disabled(!model.canRequest)
+                            .controlSize(.large)
+                            .help("Use an address and port on a selected network")
+                        } else {
+                            Button("Nearby") { showNearby() }
+                                .controlSize(.large)
+                                .help("Manage connections and requests")
                         }
-                        .disabled(!model.canRequest)
-                        .controlSize(.large)
-                        .help("Use an address and port on a selected network")
                     }
                     .padding(22)
-                    if !model.providers.isEmpty {
+                    if workspace == .nearby && !model.providers.isEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: "memorychip").foregroundStyle(accent)
                             Text("\(model.borrowedMiB == 0 ? "0 MiB" : Hardware.memory(model.borrowedMiB)) granted").fontWeight(.semibold)
@@ -137,7 +173,12 @@ struct NearbyView: View {
                             .padding(.horizontal, 22)
                             .padding(.bottom, 10)
                     }
-                    if !model.hasSessions && model.peers.isEmpty {
+                    if workspace == .cluster {
+                        ScrollView {
+                            ClusterDashboard(model: model, openSession: showNearby)
+                                .padding(.horizontal, 22).padding(.bottom, 20)
+                        }
+                    } else if !model.hasSessions && model.peers.isEmpty {
                         emptyState
                     } else {
                         ScrollView {
@@ -158,10 +199,19 @@ struct NearbyView: View {
                             .padding(.vertical, 8)
                         }
                         .scrollIndicators(model.pending == nil ? .automatic : .visible)
+                        .onAppear {
+                            guard let targetSession else { return }
+                            self.targetSession = nil
+                            if let incoming = model.snapshot?.incoming, incoming.id == targetSession {
+                                proxy.scrollTo(incoming.reviewKey, anchor: .top)
+                            } else if let other = model.providers.first(where: { $0.id == targetSession }) {
+                                proxy.scrollTo(other.reviewKey, anchor: .top)
+                            }
+                        }
                     }
                     Divider()
                     HStack {
-                        if let pending = model.pending, pending.workload == .stage, model.accessError == nil {
+                        if workspace == .nearby, let pending = model.pending, pending.workload == .stage, model.accessError == nil {
                             Text("Review the checks above, then scroll down.")
                             Spacer()
                             Button {
@@ -189,14 +239,14 @@ struct NearbyView: View {
                     guard model.pending == nil, let review = current.first(where: {
                         ["verify", "offer"].contains($0.state) && !old.contains($0)
                     }) else { return }
-                    proxy.scrollTo(review, anchor: .top)
+                    jump(review, in: proxy)
                 }
                 .onChange(of: model.review) { _, _ in
                     panel = nil
-                    if let s = model.pending { proxy.scrollTo(s.reviewKey, anchor: .top) }
+                    if let s = model.pending { jump(s.reviewKey, in: proxy) }
                 }
                 .onChange(of: model.pending?.reviewKey) { _, key in
-                    if let key, key.workload == .stage { proxy.scrollTo(key, anchor: .top) }
+                    if let key, key.workload == .stage { jump(key, in: proxy) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -227,6 +277,12 @@ struct NearbyView: View {
                         .textSelection(.enabled).accessibilityLabel("This Mac, \(model.alias)")
                 }
             }
+            Picker("Workspace", selection: $workspace) {
+                Text("Nearby").tag(Workspace.nearby)
+                Text("Cluster").tag(Workspace.cluster)
+            }
+            .pickerStyle(.segmented).labelsHidden().controlSize(.large)
+            .accessibilityLabel("Workspace")
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 if let hardware = model.snapshot?.hardware {

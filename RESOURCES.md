@@ -1,6 +1,21 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.12.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.13.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+
+## Read the cluster dashboard
+
+Open **Cluster** in Ramo on macOS, Linux or Windows. This view uses the desktop agent's current sessions. Opening it does not start discovery, request a grant or run a benchmark.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/Cluster-Dark.png">
+  <img src="brand/Cluster-Light.png" width="455" alt="Sample macOS dashboard with two borrowed grants, one shared grant and a pending request">
+</picture>
+
+The preview uses synthetic sessions. **Borrowed** capacity comes from other computers. **Shared** capacity comes from this computer. The occupancy bars use only grants with measured block allocations or reserved weights. A CPU grant has a quota and no allocation counter. Local worker resident memory includes runtime costs and can differ from weight size.
+
+The workload counts indicate active grants. Hardware labels show capabilities. Ramo does not infer a CPU or GPU utilization percentage from those counts. A route without measurements displays no speed until a supported data connection has been measured. A nearby computer contributes no capacity until it approves a request.
+
+An SDK caller owns its own agent and permissions. Its sessions appear on a participating desktop provider, outside the requester's desktop agent. To inspect the [local API](sdk/API.md) process use its authenticated `GET /v1/cluster` endpoint.
 
 ## Choose a limit
 

@@ -1,0 +1,73 @@
+# Run a local Ramo API
+
+Ramo serves one checkpoint on `127.0.0.1`. A local app can use the OpenAI client with a custom base URL. Inference uses your computer and any provider you explicitly select at startup. The API does not call a cloud model. The desktop app does not open an HTTP port.
+
+## Start locally
+
+1. [Install the SDK and a backend](../MODELS.md#set-up-one-backend). For this example use a local MLX Qwen3 MoE checkpoint and set `MODEL_DIR` to its directory.
+2. In your terminal create a temporary local key. Run your API client from the same environment or provide that value in the client's local key setting. Keep it private. Do not use a cloud API key.
+3. Start the server and wait for **Ramo ready**. Each request gets fresh conversation state. Stop with Control-C and unset the key when finished.
+
+```sh
+export RAMO_API_KEY="$(ramo-mlx/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+ramo-mlx/bin/python -m ramo serve --backend mlx --model "$MODEL_DIR" \
+  --cpu --gpu --stream-experts --resident-layers 10
+```
+
+For a local-only test in one terminal, append `&` to the server command, run the client in that shell, then use `fg` and Control-C to stop Ramo. Run `unset RAMO_API_KEY` when finished. A second terminal needs the same key, which you can supply using your own secret manager.
+
+For CPU inference with GGUF use `ramo-llama/bin/python -m ramo serve --backend llama --model "$GGUF_FILE" --cpu`. Optional `--gpu --gpu-layers -1` requires a working GPU backend. For dense MLX models omit both expert streaming options.
+
+| Client setting | Value |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8080/v1` |
+| API key | Value of `RAMO_API_KEY`, 16–256 printable ASCII characters without spaces |
+| Model | `ramo` unless started with `--name` |
+| Temperature | `0` or omitted |
+| Tools and automatic retries | Off |
+
+With the optional `openai` Python client installed in your client environment, try a public test prompt.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ["RAMO_API_KEY"], max_retries=0)
+for event in client.chat.completions.create(
+    model="ramo", messages=[{"role": "user", "content": "What is the capital of Italy?"}],
+    max_tokens=16, stream=True,
+):
+    if event.choices:
+        print(event.choices[0].delta.content or "", end="", flush=True)
+print()
+```
+
+## Add a provider
+
+Only the requester needs the checkpoint and Python. On the other Apple silicon Mac, enable a trusted link and offer at least 768 MiB. On the requester use `ramo info` to identify the interface. Use the same key setup as above. Run this command in the foreground so you can select the provider and compare fingerprints.
+
+```sh
+ramo-mlx/bin/python -m ramo serve --backend mlx --model "$MODEL_DIR" \
+  --cpu --gpu --stream-experts --resident-layers 10 --link "$LINK_ID" \
+  --auto-stage 2 --target-mib 600 --share-weights --share-activations
+```
+
+**Use only trusted clients, providers and public test prompts.** When a stage is attached the peer receives model weights and hidden states for every request. These states can reveal tokens. The provider retains the attention cache during generation. A provider can return incorrect results. The HTTP client cannot choose peers, paths, workloads or permissions.
+
+Ramo [sizes the stage](../MODELS.md#choose-a-stage-automatically) once before upload. A local decision closes the unused grant. A remote decision uses the same stage for all requests until shutdown, expiry or revocation. A failed transfer or interrupted model operation stops this runtime. Start a new session to replan. The default request is 600 seconds. To request an open-ended grant from a trusted provider, see [persistent SDK identities](README.md#stay-connected-to-a-trusted-provider). Each client holding the local bearer key can use this grant through the runtime.
+
+## Supported requests
+
+Send `Authorization: Bearer` followed by the local key on every endpoint. Use native clients with `Content-Type: application/json` and a known content length for POST. Browser origins are rejected. The server handles one request at a time. A disconnected stream can finish its bounded generation before the next request.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /health` | Readiness of the current runtime |
+| `GET /v1/models` | The configured public alias, without a model path |
+| `POST /v1/completions` | One text `prompt` |
+| `POST /v1/chat/completions` | Text `messages`. MLX Qwen3 accepts an optional system message and alternating user and assistant messages ending with a user. Thinking is disabled in the prompt template. Other models accept one user message as raw text. |
+| `GET /v1/cluster` | Runtime counters, remote layer count and the placement decision recorded at startup. No peer identities, prompts or output. |
+
+Both generation endpoints require `model` and support `stream`, `stream_options.include_usage`, `n=1`, `temperature=0` and either `max_tokens` or `max_completion_tokens`. The output limit defaults to 64 and can be set from 1 to 1024. The context defaults to 2048 tokens, configurable with `--context`. The prompt after formatting must fit in 32 KiB of UTF-8. Each JSON body must fit in 128 KiB. Streamed text arrives as server-sent events ending in `[DONE]` on success. A stream interrupted by an error is incomplete.
+
+This is a subset of the API. Tools, multimodal content, structured output, the Responses API and sampling controls beyond greedy decoding are unsupported. Unsupported parameters return an error. Ramo suppresses HTTP access logs. Local applications and terminal software may keep their own history.

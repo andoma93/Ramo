@@ -106,6 +106,24 @@ class LocalModelTest(unittest.TestCase):
         with self.assertRaises(Unavailable):
             model.generate([8])
 
+    def test_context_limit_and_deltas_preserve_the_worker(self):
+        child = self.script(OK + frame(context_limit=True) + frame(delta="sam") + frame(delta="ple") + RESULT)
+        parts = []
+        with self.mlx() as model:
+            with self.assertRaises(ValueError):
+                model.generate("too long", max_tokens=2)
+            result = model.generate("hello", max_tokens=2, on_text=parts.append)
+            self.assertEqual(parts, ["sam", "ple"])
+            self.assertEqual("".join(parts), result.text)
+            self.assertTrue(json.loads(child.stdin.getvalue().splitlines()[-1])["deltas"])
+        self.assert_closed(child)
+
+    def test_unrequested_deltas_stop_inference(self):
+        child = self.script(OK + frame(delta="unexpected"))
+        with self.mlx() as model, self.assertRaises(ProtocolError):
+            model.generate("hello")
+        self.assert_closed(child)
+
     def test_invalid_prompts_do_not_reach_worker(self):
         child = self.script(OK)
         with self.mlx(context=32) as model:

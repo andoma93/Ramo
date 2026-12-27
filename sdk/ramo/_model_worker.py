@@ -21,20 +21,38 @@ def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, thr
         raise ValueError("Unknown backend.")
 
 
-def complete(model, context, prompt, limit):
+class ContextLimit(ValueError):
+    """Rejected before any prefill or remote evaluation."""
+
+
+def complete(model, context, prompt, limit, emit=None):
     started = time.perf_counter()
     if isinstance(prompt, str):
         prompt = model.encode(prompt)
     if not prompt or len(prompt) + limit > context:
-        raise ValueError("Input and output exceed the selected context.")
+        raise ContextLimit("Input and output exceed the selected context.")
     ids = []
+    sent = ""
     first = last = None
     for token in model.tokens(prompt, limit):
         last = time.perf_counter()
         if first is None:
             first = last
         ids.append(token)
+        if emit is not None:
+            # A token may end partway through a UTF-8 character. Decode the
+            # accumulated IDs and hold a possible incomplete suffix.
+            prefix = model.decode(ids).rstrip("\ufffd")
+            if not prefix.startswith(sent):
+                raise ValueError("The tokenizer rewrote streamed text.")
+            if len(prefix) > len(sent):
+                emit(prefix[len(sent):])
+                sent = prefix
     text = model.decode(ids)
+    if emit is not None and text != sent:
+        if not text.startswith(sent):
+            raise ValueError("The tokenizer rewrote streamed text.")
+        emit(text[len(sent):])
     elapsed = time.perf_counter() - started
     return dict(text=text, token_ids=ids, prompt_tokens=len(prompt),
                 ttft_ms=None if first is None else (first - started) * 1000,
@@ -94,7 +112,11 @@ def run(channel, source):
         for line in source:
             request = json.loads(line)
             if request["op"] == "generate":
-                send(done=complete(model, context, request["prompt"], request["limit"]))
+                emit = (lambda text: send(delta=text)) if request.get("deltas") is True else None
+                try:
+                    send(done=complete(model, context, request["prompt"], request["limit"], emit))
+                except ContextLimit:
+                    send(context_limit=True)
             elif request["op"] == "remote":
                 model.remote(request["layer"], install, evaluate, compare=request.get("compare") is True)
                 send(done=True)

@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.12.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.13.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -19,6 +19,9 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 experiment](MODELS.md#alternate-local-and-delegated-runs) or [CPU and GPU comparison](sdk/HARDWARE.md).
 
+- **Open Cluster.** See borrowed and shared capacity, allocated memory, active workloads and measured connections in the desktop app. [Read the dashboard](RESOURCES.md#read-the-cluster-dashboard).
+- **Choose a stage automatically.** Let Ramo [size a Qwen3 stage](MODELS.md#choose-a-stage-automatically) using available memory, grant limits and measured link latency before sending any weights.
+- **Connect a local application.** Run [`ramo serve`](sdk/API.md) to use chat or text completions with an OpenAI-compatible client. It runs locally by default. Peer delegation requires a separate decision at startup.
 - **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
 - **Set a live sharing limit.** Drag the slider, enter an exact number or use the recommendation. The provider keeps a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
 - **Approve a known peer until revoked.** Save a narrow permission after checking fingerprints. New sessions still require the owner to offer on the approved link. [Review or revoke a decision](RESOURCES.md#grant-and-revoke-access).
@@ -36,7 +39,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.12.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.12.0/Ramo-0.12.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.13.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.13.0/Ramo-0.13.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -487,6 +490,24 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 - [x] Package the [Ramo mark and icons](brand/README.md) with the three desktops. Use pine, mint and teal, native type and readable status labels.
 - [x] Refresh the macOS Nearby screen, memory gauge, trusted computer controls and Linux and Windows desktop controls.
+
+### Step 29 — Live cluster dashboard
+
+- [x] Separate borrowed and shared quotas, measured occupancy, worker memory and local hardware in the three desktop apps.
+- [x] Show active connections, pending approvals and measured links. Keep missing measurements distinct from zero.
+- [ ] Verify on separate computers with multiple live routes, including expiry and revocation during generation.
+
+### Step 30 — Choose decoder layers from live measurements
+
+- [x] Measure the authenticated route before upload, check local memory and grant duration, and size one resident range of up to four Qwen3 layers.
+- [x] Rank up to eight approved grants in the SDK. Explain a partial placement or a local decision. Recheck the selected provider.
+- [ ] Calibrate upload estimates across Wi-Fi and Thunderbolt. Measure when a smaller stage improves time to first token on separate Macs.
+
+### Step 31 — Serve a local model to other apps
+
+- [x] Add an opt-in loopback API with bearer authentication, a fixed model, chat, text, incremental output and token counts.
+- [x] Use the same model runtime with an optional approved stage. Keep all peer controls out of HTTP requests.
+- [ ] Test more clients and measure long-running requests under changing load on two physical computers.
 
 ### Next placement decisions
 

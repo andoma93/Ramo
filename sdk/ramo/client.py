@@ -549,8 +549,13 @@ class Client:
                     return lease
                 if row["state"] != "offer" or not accept:
                     raise Declined("Provider terms changed without approval.")
-                offer = replace(terms, mib=row["mib"], seconds=row["seconds"])
-                if (offer.mib > terms.mib or offer.seconds > terms.seconds or offer == terms
+                unlimited = row.get("unlimited", False)
+                if type(unlimited) is not bool or (unlimited and
+                        (not terms.unlimited or row.get("trusted") is not True)):
+                    raise ProtocolError("Unexpected open-ended offer.")
+                offer = replace(terms, mib=row["mib"], seconds=row["seconds"], unlimited=unlimited)
+                if (offer.mib > terms.mib or offer.seconds > terms.seconds
+                        or (offer.mib == terms.mib and offer.seconds == terms.seconds)
                         or not _matches(row, pin, offer)):
                     raise ProtocolError("Unexpected change to the requested limits or workload.")
                 if accept(terms, offer) is not True:
@@ -644,6 +649,30 @@ class Lease:
     def metrics(self) -> tuple[LinkMetric, ...]:
         """Route measurements collected when this lease first uses a data connection."""
         return _metrics(self._snapshot().get("metrics"))
+
+    def probe(self) -> LinkMetric:
+        """Attach an empty, approved stage and return its selected route measurement.
+
+        Reuses the initial measurements for an already attached connection.
+        No weights or activations are sent.
+        """
+        if self.terms.workload != "stage":
+            raise RamoError("This probe requires an approved decoder stage.")
+        self._call("probeStage")
+        return self._stage_measurement()
+
+    def _stage_measurement(self):
+        self._check()
+        row = self._client._rows[self._key]
+        selected = [m for m in _metrics(row.get("metrics")) if m["selected"]]
+        if len(selected) != 1 or _count(row.get("used")) != 0:
+            raise ProtocolError("Expected an empty stage with one selected route.")
+        metric = selected[0]
+        if (not metric["link"] or metric["link"] != row.get("route")
+                or metric["samples"] not in (3, 21) or metric["mibPerSec"] <= 0
+                or not 0 < metric["rttMs"] <= metric["p95Ms"]):
+            raise ProtocolError("Incomplete stage route measurement.")
+        return metric
 
     def status(self):
         row = self._snapshot()
