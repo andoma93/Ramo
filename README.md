@@ -587,6 +587,14 @@ Choose **Streamlined Metal** in the local Mac model window to try these options.
 - [x] Pack each expert's nine fields together without requantization. Check the source, layout and payload, and measure conversion, startup and request latency separately.
 - [ ] Reach at least 35 decode tokens/s on **every** changed prompt with identical token IDs.
 
+On an [M5 with 24 GiB](STREAMING.md#m5-measurements), reserving one decode step improved throughput from 24.07 to 25.40 tokens/s across 24 changing prompts at 5,120 MiB with three mapped layers and Native Metal. At 6,000 MiB the previous hybrid settings reached 25.64 tokens/s, ahead of all three options together at 23.81. Only one of 336 replies reached 35. All token IDs matched the reference.
+
+### Step 35.6 — Test where the remaining decode time goes
+
+- [ ] Measure per-token file waits, slot copies and GPU execution on the same inputs. Include a warm replay to estimate how much time is recoverable by improving storage alone.
+- [ ] Trigger the reserve only when recent selections repeatedly miss at the current budget. Check both recovery and the cost of switching back on new topics.
+- [ ] Compare direct views of small, aligned groups of packed rows against copying into the cache. Limit mapped bytes, verify every output and measure first-token and worst-response latency.
+
 ### Step 36 — Evaluate placement on physical computers
 
 - [ ] Compare the best local policy against approved distributed runs over Wi-Fi and Thunderbolt. Include upload, prompt processing, decoding and revocation.

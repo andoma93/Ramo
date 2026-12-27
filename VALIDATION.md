@@ -11,6 +11,22 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.20.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.20.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
+
+The Linux x64 and Windows x64 [release jobs](https://github.com/andoma93/Ramo/actions/runs/52163148514) passed, and both file digests matched their CI artifacts. The hosted macOS arm64 job was queued at publication. Local Apple silicon checks passed for Swift, 86 Go race tests, 36 Rust tests, 31 portable desktop tests, a Tk smoke test and 24 benchmark tests with NumPy. The base SDK run completed 303 tests with 11 skips. The MLX environment completed 337 SDK tests with one skip. All six installed-wheel native tests passed on each of the macOS 15 and 27 MLX builds on the same Mac. All 31 SDK Python modules and the C++ source in the wheel matched the checkout.
+
+### Streamlined Metal
+
+The [main benchmark](STREAMING.md#m5-measurements) checked 336 responses totaling 14,208 tokens on the full Qwen3-30B-A3B checkpoint. All matched the 0.19.0 token ID digests for the same inputs and lengths. A separate prototype with concurrent copies added 24 replies using the same inputs and also matched. Pressure was normal at the logged request boundaries. An early attempt to record reference routes stopped under memory pressure. The successful trace used a smaller pool. Traces were excluded from the timing tables.
+
+An isolated SwiftUI preview checked the controls with and without a packed file. A headless test used the real `LocalModelRunner` with simulated idle discovery, both cache controls, three mapped layers, Native Metal and packed experts. One worker answered four requests, changed topic, repeated the first reply twice and unloaded. The active cache was 5,376 MiB under a 6,000 MiB ceiling.
+
+Both cache controls also ran without mapped layers, a packed file or the extension. A desktop worker, four CLI completions and four authenticated loopback HTTP completions produced identical text. Repeating one prompt in the CLI reached 29.32 tokens/s on first use and 38.68, 38.91 and 39.28 on warm repeats. These results are separate from the changing-prompt benchmark.
+
+No live peer, installed Mac app interaction or physical cross-platform test was involved.
+
 ## Version 0.19.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.19.0) matched their local copies byte for byte. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
