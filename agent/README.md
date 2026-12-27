@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.5.0.** Upgrade both peers and use a matching local agent. Protocol v2 peers from 0.3.x cannot join a v3 session. Use generated test data on trusted networks.
+**Developer preview 0.6.0.** Upgrade both peers and use a matching local agent. Protocol v2 peers from 0.3.x cannot join a v3 session. Use generated test data on trusted networks.
 
 ## Local callers
 
@@ -15,6 +15,8 @@ The [Python SDK and CLI](../sdk/) start a fresh outbound-only `ramo-agent --sdk`
 | Empty string | Desktop synthetic memory test | Memory and duration |
 | `blocks` | SDK allocation, sequential write, read and release | Application data, memory and duration |
 | `moe` | Fixed CPU predictions, independent jobs or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
+
+The optional [trained model client](../MODELS.md) uses ordinary application blocks. Owners must trust the requester to supply permitted data. The agent treats expert records as opaque bytes. No network request can start the Python backend.
 
 Each direct grant has a single workload. Memory requests cannot run the CPU model. Model requests cannot store application blocks. GPU requests are rejected. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
 

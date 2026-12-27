@@ -1,9 +1,10 @@
-"""Interactive diagnostics and a generated-data demo. All approvals are explicit."""
+"""Run local models or try peer memory and CPU demos with explicit approval."""
 
 import argparse
 import json
 import sys
 
+from .model import LocalModel
 from .client import Client, GOALS, LeaseEnded, MIB, MODEL, RamoError, Terms
 
 
@@ -164,10 +165,62 @@ def _demo(client, args):
             return 0 if success and (args.partial or success == len(targets)) else 1
 
 
+def _generate(args):
+    share = args.expert_layer is not None
+    if args.share_weights != share or (share and args.backend != "mlx"):
+        raise ValueError("Expert storage requires --backend mlx, --expert-layer and --share-weights.")
+    if not share and (args.link or args.manual):
+        raise ValueError("Network selection requires explicit expert storage.")
+    if share and (len(args.manual or []) > 1 or not 0 <= args.expert_layer <= 255):
+        raise ValueError("Select exactly one provider and one valid expert layer.")
+    if not 1 <= args.max_tokens <= 1024:
+        raise ValueError("Select 1 to 1024 output tokens.")
+    prompt = input("Local completion prompt: ")
+    with LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu,
+                    stream=args.stream_experts, timeout=args.timeout) as model:
+        baseline = model.generate(prompt, max_tokens=args.max_tokens)
+        print(json.dumps({"local": vars(baseline), "load_ms": model.load_ms}))
+        if not share:
+            return 0
+        print("The provider can inspect the selected layer's weights and access pattern.")
+        print("The local computer runs the entire model. Transfers can be slower than local generation.")
+        if not _yes(f"Share layer {args.expert_layer} expert weights with one verified provider?"):
+            raise RamoError("Sharing cancelled.")
+        with Client(args.agent) as client:
+            for link in client.links:
+                print(f"{_safe(link.id)}  •  {_safe(link.title)}")
+            target, = _targets(client, args)
+            lease = client.request(target, Terms(args.mib, 600), verify=verify, accept=accept)
+            with model.experts(lease, layer=args.expert_layer, share_weights=True) as storage:
+                result = model.generate(prompt, max_tokens=args.max_tokens)
+                if not result.token_ids or baseline.token_ids != result.token_ids:
+                    raise RamoError("Missing or different token IDs. Comparison failed.")
+                print(json.dumps({"peer_storage": vars(result), "identical_ids": True,
+                                  "uploaded_bytes": storage.bytes_written, "read_bytes": storage.bytes_read,
+                                  "upload_ms": storage.upload_ms, "read_ms": storage.read_ms}))
+            if lease.status()["used"] != 0:
+                raise RamoError("The provider did not confirm release.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
     commands = parser.add_subparsers(dest="command", required=True)
+    generate = commands.add_parser("generate", help="Use a trusted local model with an optional expert storage grant")
+    generate.add_argument("--backend", choices=("mlx", "llama"), required=True)
+    generate.add_argument("--model", required=True, help="Local MLX directory or single GGUF file")
+    generate.add_argument("--cpu", action="store_true", required=True, help="Allow local CPU use")
+    generate.add_argument("--gpu", action="store_true", help="Allow local Metal use for MLX")
+    generate.add_argument("--stream-experts", action="store_true", help="Read the last half of Qwen3 MoE experts from disk")
+    generate.add_argument("--max-tokens", type=int, default=32)
+    generate.add_argument("--timeout", type=int, default=180, help="Per-operation timeout in seconds")
+    generate.add_argument("--expert-layer", type=int, help="Store this zero-based expert bank on a peer")
+    generate.add_argument("--share-weights", action="store_true", help="Allow that peer to receive expert weights")
+    generate.add_argument("--link", action="append", help="Trusted interface ID, repeatable")
+    generate.add_argument("--manual", action="append", nargs=3, metavar=("LINK", "IP", "PORT"))
+    generate.add_argument("--mib", type=int, default=384)
+    generate.set_defaults(providers=1, wait=3)
     commands.add_parser("info", help="Show local hardware and links without browsing")
     local = commands.add_parser("local", help="Run the fixed model locally after consent")
     local.add_argument("tokens", type=int, nargs="+")
@@ -193,6 +246,8 @@ def main():
                          help="CPU jobs using the supplied IDs, 1 to 64, default 8 with --goal")
     args = parser.parse_args()
     try:
+        if args.command == "generate":
+            return _generate(args)
         with Client(args.agent) as client:
             if args.command == "local":
                 if args.jobs and not args.goal:

@@ -1,0 +1,437 @@
+import AppKit
+import Combine
+import Darwin
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum LocalBackend: String, Encodable {
+    case llama, mlx
+}
+
+struct LocalGeneration: Decodable {
+    let text: String
+    let count: Int
+    let ttftMS, decodeTPS: Double?
+    let elapsedMS: Double
+    let peakBytes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case text, count
+        case ttftMS = "ttft_ms", decodeTPS = "decode_tps", elapsedMS = "elapsed_ms", peakBytes = "peak_bytes"
+    }
+
+    static func parse(_ line: Data, limit: Int) -> LocalGeneration? {
+        guard line.count <= 1_048_576, line.last == 10, !line.dropLast().contains(10),
+              let result = try? JSONDecoder().decode(Self.self, from: line),
+              (0...limit).contains(result.count), (result.peakBytes ?? 0) >= 0,
+              [result.elapsedMS, result.ttftMS, result.decodeTPS].compactMap({ $0 }).allSatisfy({
+                  $0.isFinite && $0 >= 0
+              }) else { return nil }
+        return result
+    }
+}
+
+@MainActor
+final class LocalModelRunner: ObservableObject {
+    private struct Input: Encodable {
+        let backend: LocalBackend
+        let path, prompt: String
+        let limit: Int
+        let stream: Bool?
+    }
+
+    @Published private(set) var running = false
+    @Published private(set) var result: LocalGeneration?
+    @Published private(set) var error: String?
+    private weak var discovery: DiscoveryModel?
+    private var child: Process?
+    private var watchdog: DispatchWorkItem?
+    private var monitors = Set<AnyCancellable>()
+
+    deinit {
+        if let child { Self.stop(child) }
+    }
+
+    static func local(_ url: URL, directory: Bool) -> Bool {
+        guard url.isFileURL, url.path.hasPrefix("/"),
+              let info = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .isDirectoryKey,
+                                                          .isRegularFileKey, .isUbiquitousItemKey]),
+              info.volumeIsLocal == true, info.isUbiquitousItem != true else { return false }
+        return directory ? info.isDirectory == true : info.isRegularFile == true
+    }
+
+    static func interpreter(in folder: URL) -> URL? {
+        guard local(folder, directory: true),
+              local(folder.appendingPathComponent("pyvenv.cfg"), directory: false) else { return nil }
+        // Python uses this path to locate pyvenv.cfg. Preserve the final symlink.
+        let executable = folder.appendingPathComponent("bin/python")
+        var directory: ObjCBool = false
+        let files = FileManager.default
+        guard files.fileExists(atPath: executable.path, isDirectory: &directory), !directory.boolValue,
+              files.isExecutableFile(atPath: executable.path) else { return nil }
+        return executable
+    }
+
+    static func validCheckpoint(_ file: URL, for backend: LocalBackend) -> Bool {
+        if backend == .mlx { return local(file, directory: true) }
+        return file.pathExtension.lowercased() == "gguf" && local(file, directory: false)
+    }
+
+    func clear() {
+        result = nil
+        error = nil
+    }
+
+    func start(model: DiscoveryModel, environment: URL, backend: LocalBackend, checkpoint: URL,
+               prompt: String, limit: Int, allowCPU: Bool, allowMetal: Bool, stream: Bool = false) {
+        guard !running, !model.localRunActive, model.ready, !model.hasSessions,
+              model.snapshot?.connecting != true, NSApp?.isActive == true else { return }
+        clear()
+        guard allowCPU, allowMetal == (backend == .mlx), (1...128).contains(limit),
+              (!stream || backend == .mlx), prompt.utf8.count <= 32768,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              Self.validCheckpoint(checkpoint, for: backend),
+              let python = Self.interpreter(in: environment) else {
+            error = "Check your selections and approve the resources for this run."
+            return
+        }
+        let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
+                          stream: stream ? true : nil)
+        guard var data = try? JSONEncoder().encode(input), data.count < 65536 else {
+            error = "Shorten the prompt and try again."
+            return
+        }
+        data.append(10)
+        let process = Process(), stdin = Pipe(), stdout = Pipe()
+        process.executableURL = python
+        process.arguments = ["-I", "-B", "-m", "ramo._desktop"]
+        process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        var environment = [
+            "PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(),
+            "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "TRANSFORMERS_OFFLINE": "1",
+            "TOKENIZERS_PARALLELISM": "false", "LANG": "en_US.UTF-8"
+        ]
+        if backend == .llama { environment["GGML_METAL_DEVICES"] = "0" }
+        process.environment = environment
+        let writer = stdin.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            error = "The private model channel is unavailable."
+            return
+        }
+        do { try process.run() } catch {
+            self.error = "Unable to start Python. Check the selected environment."
+            return
+        }
+        child = process
+        discovery = model
+        running = true
+        model.setLocalRunActive(true)
+        // Observe resets directly. SwiftUI can coalesce a reset and the next idle snapshot.
+        model.$snapshot.dropFirst().sink { [weak self] value in
+            if value == nil || value?.incoming != nil || value?.outgoings.isEmpty != true || value?.connecting == true {
+                self?.cancel()
+            }
+        }.store(in: &monitors)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.cancel() }.store(in: &monitors)
+        let timer = DispatchWorkItem { [weak self, weak process] in
+            guard let self, let process, self.child === process else { return }
+            self.cancel()
+            self.error = "Generation stopped after three minutes."
+        }
+        watchdog = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: timer)
+
+        let reader = stdout.fileHandleForReading
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, data] in
+            let result = Self.exchange(input: data, limit: limit, writer: writer, reader: reader)
+            if result == nil { Self.stop(process) }
+            process.waitUntilExit()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.child === process else { return }
+                self.finish()
+                if process.terminationStatus == 0, let result {
+                    self.result = result
+                } else {
+                    self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
+                }
+            }
+        }
+    }
+
+    private nonisolated static func exchange(input: Data, limit: Int, writer: FileHandle,
+                                              reader: FileHandle) -> LocalGeneration? {
+        defer { try? reader.close() }
+        do {
+            defer { try? writer.close() }
+            try writer.write(contentsOf: input)
+        } catch { return nil }
+        var line = Data()
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let count = Darwin.read(reader.fileDescriptor, &bytes, bytes.count)
+            if count == 0 { return LocalGeneration.parse(line, limit: limit) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0, line.count + count <= 1_048_576 else { return nil }
+            line.append(contentsOf: bytes[..<count])
+        }
+    }
+
+    // The SDK entry point executes in this single disposable process. Native
+    // evaluation may ignore cooperative cancellation until the next token.
+    private nonisolated static func stop(_ process: Process) {
+        if process.isRunning, process.processIdentifier > 0 {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+    }
+
+    private func finish() {
+        watchdog?.cancel()
+        watchdog = nil
+        monitors.removeAll()
+        child = nil
+        running = false
+        discovery?.setLocalRunActive(false)
+        discovery = nil
+    }
+
+    func cancel() {
+        guard let child else { return }
+        Self.stop(child)
+        finish()
+    }
+}
+
+@MainActor
+struct LocalModelSheet: View {
+    @ObservedObject var model: DiscoveryModel
+    @StateObject private var runner = LocalModelRunner()
+    @Environment(\.dismiss) private var dismiss
+    @State private var chooser: NSOpenPanel?
+    @State private var environment: URL?
+    @State private var checkpoint: URL?
+    @State private var backend = LocalBackend.llama
+    @State private var prompt = ""
+    @State private var limit = 32
+    @State private var allowCPU = false
+    @State private var allowMetal = false
+    @State private var stream = false
+    @State private var selectionError: String?
+
+    private var available: Bool {
+        model.ready && !model.hasSessions && model.snapshot?.connecting != true
+    }
+
+    private var canStart: Bool {
+        available && !runner.running && !model.localRunActive && environment != nil && checkpoint != nil &&
+            allowCPU && allowMetal == (backend == .mlx) && prompt.utf8.count <= 32768 &&
+            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Label("Local model", systemImage: "text.bubble").font(.title2.bold())
+                Spacer()
+                Label("This Mac only", systemImage: "lock").foregroundStyle(.secondary)
+            }
+            if let pending = model.pending {
+                HStack {
+                    Label("A request is waiting.", systemImage: "bell")
+                    Spacer()
+                    Button("Decline") { model.decline(pending.id) }
+                    Button("Review") { model.reviewPending() }.buttonStyle(.borderedProminent)
+                }
+                .padding(10).background(.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+            } else if !available {
+                Text("End current requests and sessions before running a local model.").foregroundStyle(.secondary)
+            }
+            if let result = runner.result {
+                output(result)
+            } else if runner.running {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("Generating on this Mac…").font(.headline)
+                    Text("Ramo stops the process after three minutes.").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 210)
+            } else {
+                form
+                if let warning = selectionError ?? runner.error {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Divider()
+            HStack {
+                if runner.running {
+                    Button("Stop", role: .destructive) { runner.cancel() }
+                } else if runner.result != nil {
+                    Button("Edit prompt") { runner.clear() }
+                }
+                Spacer()
+                Button("Close") {
+                    runner.cancel()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                if !runner.running && runner.result == nil {
+                    Button("Generate", action: generate).buttonStyle(.borderedProminent).disabled(!canStart)
+                }
+            }
+        }
+        .padding(22).frame(width: 530)
+        .onChange(of: available) { _, available in
+            if !available { stop() }
+        }
+        .onDisappear { stop() }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Select a trusted Python environment with Ramo SDK 0.6.0 and the matching backend installed. Only open models you trust.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("Backend", selection: $backend) {
+                Text("GGUF · llama.cpp").tag(LocalBackend.llama)
+                Text("MLX · Metal").tag(LocalBackend.mlx)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: backend) { _, _ in
+                checkpoint = nil
+                clearPermissions()
+            }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+                selection("Environment", url: environment, python: true)
+                selection(backend == .mlx ? "MLX folder" : "GGUF file", url: checkpoint, python: false)
+            }
+            HStack {
+                Text("Prompt").font(.headline)
+                Text("2,048-token context").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Stepper("Up to \(limit) tokens", value: $limit, in: 1...128).monospacedDigit()
+            }
+            TextField("Enter a prompt", text: $prompt, axis: .vertical)
+                .lineLimit(2...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                .accessibilityLabel("Prompt")
+            if prompt.utf8.count > 32768 {
+                Text("Shorten the prompt to 32 KiB of UTF-8 text.").font(.callout).foregroundStyle(.orange)
+            }
+            HStack(spacing: 20) {
+                Toggle("Allow local CPU", isOn: $allowCPU)
+                if backend == .mlx { Toggle("Allow Metal GPU", isOn: $allowMetal) }
+            }
+            if backend == .mlx {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Read some Qwen3 MoE experts from disk", isOn: $stream)
+                    Text("Uses less memory for large models. Generation is slower.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .toggleStyle(.checkbox)
+    }
+
+    private func selection(_ title: String, url: URL?, python: Bool) -> some View {
+        GridRow {
+            Text(title)
+            Text(verbatim: url?.lastPathComponent ?? "Choose a local \(python || backend == .mlx ? "folder" : "file")")
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Choose…") { choose(python: python) }
+                .accessibilityLabel("Choose \(title)")
+        }
+    }
+
+    private func choose(python: Bool) {
+        guard let window = NSApp.keyWindow, chooser == nil, !runner.running else { return }
+        let panel = NSOpenPanel()
+        let folder = python || backend == .mlx
+        panel.canChooseDirectories = folder
+        panel.canChooseFiles = !folder
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.canDownloadUbiquitousContents = false
+        panel.resolvesAliases = false
+        if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
+        panel.message = python ? "Select a trusted Python virtual environment with Ramo installed." :
+            (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
+        chooser = panel
+        panel.beginSheetModal(for: window) { response in
+            chooser = nil
+            guard response == .OK, let url = panel.url else { return }
+            clearPermissions()
+            if python {
+                environment = nil
+                guard LocalModelRunner.interpreter(in: url) != nil else {
+                    selectionError = "Choose a local environment containing pyvenv.cfg and executable bin/python."
+                    return
+                }
+                environment = url
+            } else {
+                checkpoint = nil
+                guard LocalModelRunner.validCheckpoint(url, for: backend) else {
+                    selectionError = "Choose a model stored on this Mac."
+                    return
+                }
+                checkpoint = url
+            }
+        }
+    }
+
+    private func clearPermissions() {
+        allowCPU = false
+        allowMetal = false
+        stream = false
+        selectionError = nil
+        runner.clear()
+    }
+
+    private func generate() {
+        guard canStart, let environment, let checkpoint else { return }
+        runner.start(model: model, environment: environment, backend: backend, checkpoint: checkpoint,
+                     prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal, stream: stream)
+        allowCPU = false
+        allowMetal = false
+    }
+
+    private func stop() {
+        chooser?.cancel(nil)
+        runner.cancel()
+        clearPermissions()
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: value).fontWeight(.medium).monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func output(_ result: LocalGeneration) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Output · \(result.count) tokens").font(.headline)
+            ScrollView {
+                Text(verbatim: result.text.isEmpty ? "The model returned no text." : result.text)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12).frame(height: 200)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                metric("First token", result.ttftMS.map { String(format: "%.1f ms", $0) } ?? "—")
+                Spacer()
+                metric("Decode", result.decodeTPS.map { String(format: "%.1f tok/s", $0) } ?? "—")
+                Spacer()
+                metric("Generation", String(format: "%.1f ms", result.elapsedMS))
+                if let bytes = result.peakBytes {
+                    Spacer()
+                    metric("MLX peak", ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory))
+                        .help("Peak MLX allocations. Excludes mapped files and other process memory.")
+                }
+            }
+        }
+    }
+}

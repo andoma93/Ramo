@@ -46,6 +46,8 @@ diagnostics/
 __pycache__/
 *.py[cod]
 .venv/
+/ramo-mlx/
+/ramo-llama/
 /agent/agent
 /agent/agent.exe
 /agent/*.test

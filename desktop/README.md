@@ -1,6 +1,6 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.5.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.6.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 
@@ -10,7 +10,7 @@ Choose **Diagnostics** for the local CPU, display label and memory estimate. Whe
 
 After the first test or scheduled batch, select a provider in **Borrowing** and open **Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
 
-For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.5.0/SCHEDULING.md) for the selection rules. GPU execution is disabled.
+For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.6.0/SCHEDULING.md) for the selection rules. GPU execution is disabled.
 
 ## Try it on a trusted network
 
@@ -28,7 +28,7 @@ Leave the first lease open and request a different computer in **Nearby**. In **
 
 For a two-provider check, request 256 MiB from each. Have one owner reduce the offer to 128 MiB. Accept the new limits and check for 384 MiB total. Stop sharing on the second provider and test the first again. Its 256 MiB grant should remain available. A lost interface ends sessions using that link. Changing settings explicitly still resets all sessions.
 
-A request labelled **SDK application data** permits blocks supplied by the calling program. Approve only a trusted requester. Each [Python SDK](../sdk/) client has a fresh temporary fingerprint. The SDK's `demo --providers 2 --partial --hold` keeps test blocks open across checks so you can verify a surviving read after revocation.
+A request labelled **SDK application data** permits blocks supplied by the calling program. Approve only a trusted requester. This can include a layer of trained expert weights. The provider stores bytes and does no inference for this grant. Each [Python SDK](../sdk/) client has a fresh temporary fingerprint. The SDK's `demo --providers 2 --partial --hold` keeps test blocks open across checks so you can verify a surviving read after revocation.
 
 ## Try the CPU benchmark
 

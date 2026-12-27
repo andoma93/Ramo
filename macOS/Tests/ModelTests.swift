@@ -49,6 +49,12 @@ struct ModelTests {
         let update = agent.receive!
         update(screen(enabled: false, offer: false))
         precondition(model.idle && !model.canRequest && agent.commands.isEmpty)
+        model.setLocalRunActive(true)
+        precondition(!model.idle && model.localRunActive)
+        update(screen(enabled: false, offer: false))
+        precondition(!model.idle)
+        model.setLocalRunActive(false)
+        precondition(model.idle && !model.localRunActive)
         model.setEnabled("wifi", true)
         let optIn = agent.take("configure")
         precondition(optIn.links == ["wifi"] && optIn.browse == false && optIn.offer == false && optIn.limit == 128)
@@ -351,11 +357,29 @@ struct ModelTests {
         output.write(Data((value + "\ninvalid\n" + value + "\n").utf8))
     }
 
+    @MainActor static func localModelTests() {
+        let reply = #"{"text":"Answer","count":2,"ttft_ms":42,"decode_tps":11.25,"elapsed_ms":132,"peak_bytes":null}"#
+        let frame = Data((reply + "\n").utf8)
+        let result = LocalGeneration.parse(frame, limit: 2)
+        precondition(result?.text == "Answer" && result?.count == 2 && result?.decodeTPS == 11.25)
+        precondition(result?.peakBytes == nil && result?.ttftMS == 42)
+        precondition(LocalGeneration.parse(frame, limit: 1) == nil)
+        precondition(LocalGeneration.parse(Data(reply.utf8), limit: 2) == nil)
+        precondition(LocalGeneration.parse(frame + frame, limit: 2) == nil)
+        let invalid = reply.replacingOccurrences(of: "11.25", with: "-1")
+        precondition(LocalGeneration.parse(Data((invalid + "\n").utf8), limit: 2) == nil)
+        precondition(LocalGeneration.parse(Data(repeating: 10, count: 1_048_577), limit: 2) == nil)
+        let runner = LocalModelRunner()
+        runner.cancel()
+        precondition(!runner.running && runner.result == nil && runner.error == nil)
+    }
+
     @MainActor static func main() async throws {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         try modelTests()
         try workloadTests()
         try hardwareTests()
+        localModelTests()
         providersTest()
         let bridge = AgentBridge()
         var received = 0
@@ -372,6 +396,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, safety reset and local agent bridge")
+        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, safety reset and local agent bridge")
     }
 }

@@ -1,8 +1,40 @@
 # Ramo Python SDK
 
-A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. Optional CPU inference uses a separate permission. SDK 0.5.0 adds block placement, resource and link measurements, and independent CPU jobs.
+A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. Optional CPU inference uses a separate permission. SDK 0.6.0 adds optional offline text generation with MLX and llama.cpp and a peer storage experiment for trained Qwen3 MoE experts.
 
-Run Python 3.10 or later. The client uses only the standard library. Use a matching Ramo build with an SDK-capable `ramo-agent`. Providers need the desktop app and its bundled workers. The Python package contains no executables or model files.
+Run Python 3.10 or later. The core client uses only the standard library. Use a matching Ramo build with an SDK-capable `ramo-agent`. Providers need the desktop app and its bundled workers. The Python package contains no executables or model files.
+
+## Generate locally
+
+On Apple silicon with Python 3.13, from the repository root, run the following. Choose a trusted local folder with an MLX Qwen3 or Llama checkpoint and a tokenizer. The optional dependencies are installed in a new virtual environment. No weights are downloaded.
+
+```sh
+python3.13 -m venv ramo-mlx
+ramo-mlx/bin/python -m pip install './sdk[mlx]'
+ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" --cpu --gpu
+```
+
+Set `MODEL_DIR` to the model folder before running the last command. For large Qwen3 MoE models, add `--stream-experts` to read the expert banks in the second half of the layers from disk as needed. For a single local GGUF, install `./sdk[llama]` instead and run `python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu` in that environment. Use a CPU build of llama.cpp. Both backends take plain text. No chat template is applied.
+
+```python
+from ramo import LocalModel
+
+with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True) as model:
+    result = model.generate("The capital of Italy is", max_tokens=8)
+    print(result.text, result.ttft_ms, result.decode_tps)
+    # Optional. The caller must have a separate, approved blocks lease.
+    with model.experts(lease, layer=0, share_weights=True) as storage:
+        second = model.generate("The capital of Italy is", max_tokens=8)
+        if not result.token_ids or result.token_ids != second.token_ids:
+            raise RuntimeError("Generation mismatch")
+        print(storage.bytes_written, storage.bytes_read)
+```
+
+`LocalModel` runs in a private child. Use one process and thread per handle. Choose a context of 32–8192 tokens, default 2048, and a timeout of 1–600 seconds per load, attachment or generation, default 120. An in-flight agent command may take additional time to unwind. Supply 1–32768 bytes of UTF-8 text or nonempty token IDs. Allow 1–1024 output tokens within context. Each run starts a fresh KV cache. The result excludes the end token. Decode speed is unavailable below two output tokens. MLX peak bytes exclude mapped files. CPU peak bytes are unavailable.
+
+`experts` requires a separate application storage lease and permission to disclose weights. The provider can see weights and which records the requester reads. No model or GPU operation runs on the provider. Keep the provider trusted and use only redistributable or generated weights. Exiting this inner context stops the child and releases the block. The caller owns the lease. Use a new model session for another local run. A worker or transfer error ends generation without a retry.
+
+See [the setup and measurements](https://github.com/andoma93/Ramo/blob/v0.6.0/MODELS.md) for wheel installation, desktop use and a guided comparison on two computers.
 
 ## Start from a checkout
 

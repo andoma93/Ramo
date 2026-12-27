@@ -1,0 +1,103 @@
+"""Private, local-only worker for LocalModel. Never launched by a network agent."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+
+def load(backend, path, context, stream):
+    if backend == "mlx":
+        from ramo._mlx import MLXBackend
+        return MLXBackend(path, context, stream)
+    elif backend == "llama":
+        os.environ["GGML_METAL_DEVICES"] = "0"
+        os.environ.pop("GGML_BACKEND_PATH", None)
+        from ramo._llama import LlamaBackend
+        return LlamaBackend(path, context)
+    else:
+        raise ValueError("Unknown backend.")
+
+
+def complete(model, context, prompt, limit):
+    started = time.perf_counter()
+    if isinstance(prompt, str):
+        prompt = model.encode(prompt)
+    if not prompt or len(prompt) + limit > context:
+        raise ValueError("Input and output exceed the selected context.")
+    ids = []
+    first = last = None
+    for token in model.tokens(prompt, limit):
+        last = time.perf_counter()
+        if first is None:
+            first = last
+        ids.append(token)
+    text = model.decode(ids)
+    elapsed = time.perf_counter() - started
+    return dict(text=text, token_ids=ids, prompt_tokens=len(prompt),
+                ttft_ms=None if first is None else (first - started) * 1000,
+                decode_tps=(len(ids) - 1) / (last - first) if len(ids) > 1 and last > first else None,
+                elapsed_ms=elapsed * 1000, peak_bytes=model.peak_bytes())
+
+
+def run(channel, source):
+    def send(**fields):
+        channel.write(json.dumps(fields, allow_nan=False).encode() + b"\n")
+        channel.flush()
+
+    def upload(records, count, size):
+        send(upload=[count, size])
+        for record in records:
+            if len(record) != size:
+                raise ValueError("Invalid local record.")
+            channel.write(record)
+        channel.flush()
+        if source.readline(4) != b"ok\n":
+            raise ValueError("Transfer interrupted.")
+
+    def fetch(index, size):
+        send(read=index)
+        data = source.read(size)
+        if len(data) != size:
+            raise ValueError("Incomplete expert record.")
+        return data
+
+    model, request = None, {}
+    try:
+        # Keep the prompt, paths and weights off the command line.
+        request = json.loads(source.readline(65536))
+        path, context = Path(request["path"]), request["context"]
+        if request["op"] != "load" or not path.is_absolute():
+            raise ValueError("Invalid local configuration.")
+        model = load(request["backend"], path, context, request["stream"])
+        send(done=True)
+        for line in source:
+            request = json.loads(line)
+            if request["op"] == "generate":
+                send(done=complete(model, context, request["prompt"], request["limit"]))
+            elif request["op"] == "attach":
+                model.attach(request["layer"], upload, fetch)
+                send(done=True)
+            else:
+                raise ValueError("Unknown operation.")
+    except ImportError:
+        send(error="Install the optional backend dependencies in this Python environment.")
+    except Exception:
+        # Native library messages can contain prompts or private file names.
+        send(error={
+            "load": "Cannot load this checkpoint. Check its format, context, runtime and available memory.",
+            "attach": "Use a supported Qwen3 MoE layer with affine 4-bit experts.",
+            "generate": "Generation failed. Check the vocabulary, context and available memory.",
+        }.get(request.get("op"), "Model operation failed."))
+    finally:
+        if model is not None:
+            model.close()
+
+
+if __name__ == "__main__":
+    # -I omits the checkout from sys.path. Add only this worker's package root.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    with os.fdopen(os.dup(1), "wb") as channel:
+        os.dup2(2, 1)
+        run(channel, sys.stdin.buffer)

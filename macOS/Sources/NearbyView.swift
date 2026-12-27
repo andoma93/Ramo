@@ -1,12 +1,13 @@
 import SwiftUI
 
 private enum Panel: Identifiable {
-    case devices, quota, request(PeerInfo?)
+    case devices, quota, local, request(PeerInfo?)
 
     var id: String {
         switch self {
         case .devices: "devices"
         case .quota: "quota"
+        case .local: "local"
         case .request(let peer): peer?.id ?? "manual"
         }
     }
@@ -111,6 +112,7 @@ struct NearbyView: View {
             switch item {
             case .devices: DevicesSheet(model: model)
             case .quota: QuotaSheet(model: model)
+            case .local: LocalModelSheet(model: model)
             case .request(let peer): RequestSheet(model: model, peer: peer)
             }
         }
@@ -135,7 +137,7 @@ struct NearbyView: View {
                                 VStack(alignment: .leading, spacing: 14) {
                                     Label("This Mac", systemImage: "desktopcomputer").font(.headline)
                                     HardwareRows(hardware: hardware, local: true)
-                                    Text("GPU execution is disabled. CPU and GPU names stay on this Mac.")
+                                    Text("Local MLX runs require Metal approval. CPU and GPU names stay on this Mac.")
                                         .font(.callout).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
@@ -144,10 +146,19 @@ struct NearbyView: View {
                     }
                 }
             }
-            Button { panel = .devices } label: {
-                Label("Fingerprint & devices…", systemImage: "checkmark.shield")
+            VStack(alignment: .leading, spacing: 9) {
+                Button { panel = .local } label: {
+                    Label("Local model…", systemImage: "text.bubble")
+                }
+                .disabled(!model.ready || model.hasSessions || model.localRunActive || model.snapshot?.connecting == true)
+                .help(model.hasSessions ? "End all sessions to run a local model" :
+                          "Generate text on this Mac using a trusted Python environment")
+                Button { panel = .devices } label: {
+                    Label("Fingerprint & devices…", systemImage: "checkmark.shield")
+                }
+                .disabled(model.snapshot == nil)
             }
-            .buttonStyle(.link).disabled(model.snapshot == nil)
+            .buttonStyle(.link)
             if model.snapshot?.persistent == false {
                 Text("Temporary identity. Pairings won’t be saved.").font(.callout).foregroundStyle(.secondary)
             }

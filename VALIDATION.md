@@ -1,6 +1,6 @@
 # Desktop validation
 
-Run on a trusted network with synthetic data. Differentiate same-host socket tests from two-computer results. No result here measures AI throughput.
+Run on a trusted network with synthetic data. Differentiate same-host socket tests from two-computer results. See [trained model measurements](MODELS.md#measurements) for a separate, single-host generation comparison.
 
 | Configuration | Evidence | Still required |
 | --- | --- | --- |
@@ -9,7 +9,15 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
 | Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
-| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+
+## Version 0.6.0 results
+
+The Apple silicon build passed the native Swift tests, 47 Go tests under the race detector, 33 Rust tests, 51 Python SDK tests and 15 Tk desktop tests. The new SDK tests include missing permissions, invalid model options, a failed quota check, truncated uploads, a changed expert record, revocation, timeout and worker cleanup. For the [trained model comparison](MODELS.md#measurements) the installed wheel and the agent and storage worker from the Mac update archive ran with a temporary provider on one M5. This covers the v3 data path on one host.
+
+The native Mac window generated 32 tokens with a local Qwen3-4B 4-bit MLX checkpoint. The same desktop entry point produced matching 12-token text on Metal and on CPU with a temporary F16 GGUF expanded from those weights. This is a functional check. Performance comparisons between different model formats require separate trials. The initial test environment referenced dependencies outside its selected folder and stalled. Stopping it and choosing a self-contained virtual environment worked.
+
+Two additional local 128-token runs with the streamed Qwen3-30B-A3B checkpoint matched all 256 recorded greedy MLX-LM reference IDs. The input lengths were 126 and 265 tokens. Shortening the prefill chunks in development changed the first response at token 54. The released adapter uses the standard MLX-LM prefill size and limits the allocator cache in streaming mode. Neither these local checks nor the short peer comparison establish equivalence for arbitrary inputs.
 
 ## Version 0.5.0 results
 

@@ -8,6 +8,7 @@ final class DiscoveryModel: ObservableObject {
     @Published private(set) var resetting = false
     @Published private(set) var pressure = false
     @Published private(set) var idle = false
+    @Published private(set) var localRunActive = false
     @Published private(set) var review = 0
     @Published var notificationWarning = false
     @Published private var message = ""
@@ -100,7 +101,7 @@ final class DiscoveryModel: ObservableObject {
         requested = nil
         reviews.removeAll()
         snapshot = nil
-        idle = true
+        idle = !localRunActive
     }
 
     private func receive(_ next: Snapshot?) {
@@ -119,7 +120,7 @@ final class DiscoveryModel: ObservableObject {
         let previous = snapshot
         updateReviews(previous, next)
         snapshot = next
-        idle = next.idle
+        idle = next.idle && !localRunActive
         if previous?.incoming?.id != next.incoming?.id || previous?.outgoings.map(\.id) != next.outgoings.map(\.id) {
             message = ""
         }
@@ -133,6 +134,11 @@ final class DiscoveryModel: ObservableObject {
                 message = "Wi-Fi test unavailable. Connect to Wi-Fi before starting the test."
             }
         }
+    }
+
+    func setLocalRunActive(_ active: Bool) {
+        localRunActive = active
+        idle = !active && (!started || (ready && snapshot?.idle == true))
     }
 
     func setPressure(_ high: Bool) {

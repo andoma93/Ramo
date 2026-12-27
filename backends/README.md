@@ -1,5 +1,7 @@
 # Optional local model checks
 
+For real checkpoints and the macOS model window, use [local model setup](../MODELS.md). For an offline MLX test checkpoint, run `python backends/fixture.py models/test` in the optional MLX environment after creating the parent directory. The destination must be new. This makes a small Qwen3 MoE fixture with deterministic, untrained 4-bit experts.
+
 These standalone checks exercise [MLX](https://github.com/ml-explore/mlx) on Apple silicon and [llama.cpp](https://github.com/ggml-org/llama.cpp) via [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) on CPU. The desktop and Python SDK do not require these packages. Neither adapter listens for connections or accepts weights from a peer.
 
 The fixture is a two-layer FP32 Llama model with deterministic, untrained parameters. The script runs a NumPy reference and one backend in a child process with a 60-second timeout. The llama.cpp check creates a temporary GGUF file and removes it when finished. The MLX check uses the same tensors directly. This model is separate from the [network MoE experiment](../BENCHMARKS.md).
