@@ -13,6 +13,10 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.4.0 results
 
+The [0.4.0 release](https://github.com/andoma93/Ramo/releases/tag/v0.4.0) includes the Mac DMG and Sparkle update, Linux and Windows packages and a Python wheel. On the [release commit](https://github.com/andoma93/Ramo/actions/runs/52093353560), Linux and Windows passed the Rust, Go and SDK suites, a CPU prediction with the built agent, packaging and desktop smoke checks. The Mac results below come from a local Apple silicon build.
+
+For a separate package check, an isolated Python environment ran the installed wheel and the agent from the Mac update ZIP. Three temporary providers ran on the **same Mac** with the Wi-Fi interface selected. The client discovered all three, accepted two storage grants totaling 384 MiB and a separate 16 MiB CPU grant, checked 1 MiB per storage provider and verified all seven model plans. After one storage revocation, the other provider was still readable and CPU predictions still matched. Every lease closed. This exercise used in-process test providers with disposable identities and a real private SDK command channel.
+
 The [capacity and placement measurements](BENCHMARKS.md) used local processes. The Go suite includes the actual Python client talking over private pipes to a test agent, two real TLS connections and two Rust workers. Discovery and the interface inventory are synthetic in that test. It checks a reduced offer, writes a multi-chunk block to each provider and verifies the surviving grant after one revocation. Another test simulates interface removal while the remaining TLS session continues. The opt-in Wi-Fi test on a single Mac confirmed mutual discovery, a 1 MiB round trip and withdrawal with protocol v3.
 
 Local checks also covered the SDK, Swift consent and session controls, Tk UI smoke test, separate CPU subprocesses, revocation during compute, exact model comparisons and the [optional local backends](backends/README.md). See the [physical run sheet](#physical-run-sheet) before claiming cross-device support.

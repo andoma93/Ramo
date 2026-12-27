@@ -18,7 +18,7 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, use a matching **0.4.0 DMG** from [GitHub Releases](https://github.com/andoma93/Ramo/releases) when available, or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.4.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.4.0/Ramo-0.4.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
