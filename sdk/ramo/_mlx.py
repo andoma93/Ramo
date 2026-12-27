@@ -13,10 +13,13 @@ from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
 from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
+from ._resident import GlobalExpertCache, validate_cache
 
 
 class MLXBackend:
-    def __init__(self, path: Path, context: int, stream=False, resident_layers=None):
+    def __init__(self, path: Path, context: int, stream=False, resident_layers=None,
+                 expert_cache_mib=0, async_experts=False):
+        validate_cache("mlx", stream, resident_layers, expert_cache_mib, async_experts)
         if not mx.metal.is_available():
             raise ValueError("Metal unavailable.")
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
@@ -33,10 +36,11 @@ class MLXBackend:
             mx.set_cache_limit(128 * 1024**2)
         self.model, config = load_model(path, lazy=stream, trust_remote_code=False)
         self.files = []
+        self._pool = None
         self._control = None
         self._stage_control = None
         if stream:
-            # Drop the lazy tensors before evaluating the resident half.
+            # Drop lazy expert tensors before evaluating resident weights.
             index = {}
             for file in path.glob("model*.safetensors"):
                 with file.open("rb") as source:
@@ -52,11 +56,20 @@ class MLXBackend:
                         index[name] = (data, 8 + size, info)
             layers = self.model.model.layers
             resident = (len(layers) + 1) // 2 if resident_layers is None else resident_layers
-            if not 1 <= resident <= len(layers):
+            if expert_cache_mib:
+                total = sum(block.mlp.num_experts for block in layers)
+                resident = 0
+            elif not 1 <= resident <= len(layers):
                 raise ValueError("Invalid resident layer count.")
             for i in range(resident, len(layers)):
                 mlp = layers[i].mlp
-                mlp.switch_mlp = _MappedExperts(mlp.switch_mlp, mlp.num_experts, index, i)
+                args = (mlp.switch_mlp, mlp.num_experts, index, i)
+                if expert_cache_mib:
+                    mlp.switch_mlp = _CachedExperts(*args, self._pool, expert_cache_mib * 1024**2,
+                                                    total, async_experts)
+                    self._pool = mlp.switch_mlp.pool
+                else:
+                    mlp.switch_mlp = _MappedExperts(*args)
             mx.eval(self.model.parameters())
             mx.clear_cache()
         self.vocab = config["vocab_size"]
@@ -71,6 +84,9 @@ class MLXBackend:
 
     def peak_bytes(self):
         return mx.get_peak_memory()
+
+    def expert_cache_stats(self):
+        return self._pool.cache.stats() if self._pool else {}
 
     def tokens(self, prompt, limit):
         if any(not 0 <= t < self.vocab for t in prompt):
@@ -141,6 +157,9 @@ class MLXBackend:
             mx.clear_cache()
 
     def close(self):
+        if self._pool:
+            self._pool.close()
+        mx.synchronize(generation_stream)
         mx.synchronize()
         for data in self.files:
             data.close()
@@ -230,6 +249,102 @@ class _MappedExperts(_ExpertBank):
             raw = np.frombuffer(data, np.uint8, count=count * n, offset=offset).reshape(count, n)
             selected = raw if len(active) == count else raw[active]
             proj[key] = mx.array(selected).view(dtype).reshape(len(active), *shape)
+
+
+class _ExpertPool:
+    """Nine unified-memory tables shared by every compatible switch layer."""
+
+    def __init__(self, bank, capacity, count, asynchronous):
+        self.cache = GlobalExpertCache(capacity, bank.size, count, asynchronous)
+        self.layout = [f[3:6] for f in bank.fields]
+        self.buffers, self.tensors = [], []
+        self.pending = None
+        for n, shape, dtype in self.layout:
+            data = np.zeros((self.cache.slots, n), dtype=np.uint8)
+            view = mx.from_dlpack(data)
+            if not np.shares_memory(data, np.asarray(view)):
+                raise ValueError("Shared MLX expert buffers are unavailable.")
+            self.buffers.append(data)
+            self.tensors.append(view.view(dtype).reshape(self.cache.slots, *shape))
+        mx.eval(self.tensors)
+
+    def drain(self):
+        # MLX is lazy. A slot can only be reused after the last result that
+        # refers to it has materialized, including across generation calls.
+        if self.pending is not None:
+            mx.eval(self.pending)
+            self.pending = None
+
+    def close(self):
+        self.cache.close()
+        self.drain()
+        self.buffers.clear()
+        self.tensors.clear()
+
+
+class _CachedExperts(_MappedExperts):
+    """Route directly into the pool, without repacking already resident weights."""
+
+    def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous):
+        super().__init__(bank, count, index, layer)
+        self.layer, self.count = layer, count
+        self.pool = pool or _ExpertPool(self, capacity, total, asynchronous)
+        if self.pool.layout != [f[3:6] for f in self.fields]:
+            raise ValueError("All cached layers must use the same expert layout.")
+
+    def _read(self, fresh):
+        # No MLX calls on the reader. These slots are disjoint from all hits.
+        for table, (data, offset, _) in zip(self.pool.buffers, self.sources):
+            n = table.shape[1]
+            for i, slot in fresh.items():
+                table[slot] = np.frombuffer(data, np.uint8, n, offset + i * n)
+
+    def _run(self, x, mapping):
+        try:
+            for (proj, key, *_), tensor in zip(self.fields, self.pool.tensors):
+                proj[key] = tensor
+            return self.bank(x, mx.array(mapping, dtype=mx.uint32))
+        finally:
+            self._drop()
+
+    def __call__(self, x, indices):
+        slots = np.asarray(indices)
+        self.pool.drain()
+        route = slots.reshape(-1).tolist()
+        ids = list(dict.fromkeys(route))
+        if not ids or min(ids) < 0 or max(ids) >= self.count:
+            raise ValueError("Invalid routed expert.")
+        split = None
+
+        def partial(records, positions):
+            mapping = [records[route[i]] for i in positions]
+            return self._run(x, np.asarray(mapping, np.uint32).reshape(*slots.shape[:-1], -1))
+
+        def dispatch(hits):
+            nonlocal split
+            hot, cold = [], []
+            for pos, i in enumerate(route):
+                (hot if i in hits else cold).append(pos)
+            result = partial(hits, hot)
+            self.pool.pending = result
+            mx.async_eval(result)
+            split = result, hot, cold
+
+        # Preserve SwitchGLU's sorted prefill. Only split a single routing row.
+        records = self.pool.cache.resolve(self.layer, ids, self._read,
+                                          dispatch if slots.size == slots.shape[-1] else None)
+        if records is None:
+            return super().__call__(x, indices)
+        if split is None:
+            mapping = np.asarray([records[i] for i in route], np.uint32).reshape(slots.shape)
+            output = self._run(x, mapping)
+        else:
+            result, hot, cold = split
+            outputs = mx.concatenate([result, partial(records, cold)], axis=-2)
+            order = np.argsort(hot + cold)
+            output = mx.take(outputs, mx.array(order, dtype=mx.int32), axis=-2)
+        self.pool.pending = output
+        return output
 
 
 def _stage_weights(args, blocks):

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import secrets
 import sys
 import threading
@@ -76,6 +77,29 @@ class ServerTests(unittest.TestCase):
         self.model.generate.assert_called_once_with("text", max_tokens=2, on_text=None)
         stats = self.request("/v1/cluster")
         self.assertEqual((stats["requests"], stats["completion_tokens"], stats["remote_layers"]), (1, 2, 0))
+        self.assertNotIn("expert_cache", stats)
+        self.model.expert_cache_stats.assert_not_called()
+
+    def test_cache_counters_are_operator_enabled_and_read_only(self):
+        self.server.expert_cache = True
+        counters = [dict(hits=i, misses=i + 1, peak_bytes=1024, overlap_batches=i) for i in (0, 2)]
+        self.model.expert_cache_stats.side_effect = counters
+        self.request("/v1/cluster", status=401, Authorization="")
+        self.request("/v1/cluster", dict(expert_cache_mib=256), 404)
+        self.model.expert_cache_stats.assert_not_called()
+        self.assertEqual(self.request("/v1/cluster")["expert_cache"], counters[0])
+        self.request("/v1/completions", dict(model="ramo", prompt="text"))
+        result = self.request("/v1/cluster")
+        self.assertEqual(result["expert_cache"], counters[1])
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(self.model.generate.call_count, 1)
+
+    def test_cache_report_failure_is_sanitized(self):
+        self.server.expert_cache = True
+        self.model.expert_cache_stats.side_effect = RamoError("private path")
+        self.assertNotIn("private", json.dumps(self.request("/v1/cluster", status=503)))
+        self.assertTrue(self.server.failed)
+        self.model.generate.assert_not_called()
 
     def test_chat_and_stream(self):
         messages = [dict(role=role, content=text) for role, text in
@@ -118,6 +142,7 @@ class ServerTests(unittest.TestCase):
         for options in [dict(n=True), dict(max_tokens=0), dict(max_tokens=4, max_completion_tokens=4),
                         dict(prompt="a"*32769), dict(prompt="a"*132000), dict(temperature=1), dict(tools=[]),
                         dict(stream=1), dict(share_activations=True), dict(link="x"), dict(model_path="x"),
+                        dict(expert_cache_mib=32), dict(async_experts=True), dict(expert_cache={}),
                         dict(stream_options={"include_usage": True}), dict(prompt="\ud800")]:
             with self.subTest(keys=list(options)):
                 self.request("/v1/completions", dict(model="ramo", prompt="x") | options, 400)
@@ -166,6 +191,54 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
         client.assert_not_called()
         model.assert_not_called()
+
+
+class ServerCacheOptions(unittest.TestCase):
+    base = ["ramo", "serve", "--model", "fixture", "--backend", "mlx", "--cpu", "--gpu"]
+
+    def run_cli(self, options, expected, model_type="qwen3_moe"):
+        with patch.object(sys, "argv", self.base + options), \
+                patch.dict(os.environ, RAMO_API_KEY=secrets.token_urlsafe(32)), \
+                patch.object(Path, "read_text", return_value=json.dumps(dict(model_type=model_type))), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), expected)
+
+    @patch("ramo.server.Runtime")
+    @patch("ramo.server.Client")
+    @patch("ramo.server.LocalModel")
+    def test_serve_rejects_mixed_modes_before_starting(self, model, client, runtime):
+        stream = ["--stream-experts"]
+        cache = stream + ["--expert-cache-mib", "32"]
+        for options in (
+            stream + ["--async-experts"], ["--expert-cache-mib", "32"],
+            cache + ["--backend", "llama"], stream + ["--expert-cache-mib", "1"],
+            stream + ["--expert-cache-mib", "65537"], cache + ["--resident-layers", "1"],
+            cache + ["--auto-stage", "1", "--resident-layers", "10", "--link", "test",
+                     "--share-weights", "--share-activations"],
+        ):
+            with self.subTest(options=options):
+                self.run_cli(options, 1)
+        model.assert_not_called()
+        client.assert_not_called()
+        runtime.assert_not_called()
+
+    @patch("ramo.server.Runtime")
+    @patch("ramo.server.Client")
+    @patch("ramo.server.LocalModel")
+    def test_serve_streaming_options_and_model_type(self, model, client, runtime):
+        cache = ["--stream-experts", "--expert-cache-mib", "512", "--async-experts"]
+        self.run_cli(cache, 1, model_type="qwen3")
+        model.return_value.__enter__.assert_not_called()
+        self.run_cli(cache, 0)
+        self.assertEqual(model.call_args.kwargs["expert_cache_mib"], 512)
+        self.assertTrue(model.call_args.kwargs["async_experts"])
+        self.assertTrue(runtime.call_args.kwargs["expert_cache"])
+        runtime.return_value.__enter__.return_value.run.assert_called_once()
+        self.run_cli([], 0, model_type="qwen3")
+        self.assertNotIn("expert_cache_mib", model.call_args.kwargs)
+        self.assertNotIn("async_experts", model.call_args.kwargs)
+        self.assertFalse(runtime.call_args.kwargs["expert_cache"])
+        client.assert_not_called()
 
 
 if __name__ == "__main__":

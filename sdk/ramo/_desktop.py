@@ -7,10 +7,26 @@ from pathlib import Path
 
 from ._model_worker import complete, load
 
+_FIELDS = {"backend", "path", "prompt", "limit", "stream", "gpu_layers", "expert_cache_mib", "async_experts"}
+
+
+def _cache_stats(model, budget_mib, asynchronous):
+    # One fresh worker per completion. Report measured counters only.
+    read = getattr(model, "expert_cache_stats", None)
+    stats = read() if callable(read) else None
+    fields = ("hits", "misses", "peak_bytes", "overlap_batches")
+    if (type(stats) is not dict
+            or any(type(stats.get(key)) is not int or not 0 <= stats[key] <= sys.maxsize for key in fields)
+            or stats["peak_bytes"] > budget_mib * 1024**2
+            or (not asynchronous and stats["overlap_batches"])):
+        raise ValueError("Missing or invalid expert cache measurements.")
+    return {key: stats[key] for key in fields}
+
 
 def generate(request):
-    if (type(request) is not dict or set(request) - {"backend", "path", "prompt", "limit", "stream", "gpu_layers"}
+    if (type(request) is not dict or set(request) - _FIELDS
             or request.get("backend") not in ("llama", "mlx")
+            or not isinstance(request.get("path"), str)
             or type(request.get("limit")) is not int or not 1 <= request["limit"] <= 128
             or not isinstance(request.get("prompt"), str) or not request["prompt"].strip()
             or len(request["prompt"].encode("utf-8")) > 32768
@@ -23,10 +39,20 @@ def generate(request):
     if not path.is_absolute():
         raise ValueError("Expected a local model.")
     options = dict(gpu_layers=-1) if "gpu_layers" in request else {}
+    if "expert_cache_mib" in request or "async_experts" in request:
+        budget = request.get("expert_cache_mib")
+        asynchronous = request.get("async_experts", False)
+        if (request["backend"] != "mlx" or request.get("stream") is not True
+                or type(budget) is not int or not 32 <= budget <= 65536
+                or type(asynchronous) is not bool):
+            raise ValueError("Expert caching requires streamed MLX and a 32–65536 MiB budget.")
+        options.update(expert_cache_mib=budget, async_experts=asynchronous)
     model = load(request["backend"], path, 2048, request.get("stream", False), **options)
     try:
         result = complete(model, 2048, request["prompt"], request["limit"])
-        if options:
+        if "expert_cache_mib" in options:
+            result["expert_cache"] = _cache_stats(model, options["expert_cache_mib"], options["async_experts"])
+        if "gpu_layers" in options:
             if type(model.offloaded) is not int or not 1 <= model.offloaded <= 65536:
                 raise ValueError("Unconfirmed GPU execution.")
             result["offloaded"] = model.offloaded

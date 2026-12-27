@@ -7,10 +7,13 @@ import time
 from pathlib import Path
 
 
-def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None):
+def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None,
+         expert_cache_mib=0, async_experts=False):
+    from ramo._resident import validate_cache
+    validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts)
     if backend == "mlx":
         from ramo._mlx import MLXBackend
-        return MLXBackend(path, context, stream, resident_layers)
+        return MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts)
     elif backend == "llama":
         if not gpu_layers:
             os.environ["GGML_METAL_DEVICES"] = "0"
@@ -111,11 +114,14 @@ def run(channel, source):
         if request["op"] != "load" or not path.is_absolute():
             raise ValueError("Invalid local configuration.")
         model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"),
-                     request.get("gpu_layers", 0), request.get("threads"))
+                     request.get("gpu_layers", 0), request.get("threads"),
+                     request.get("expert_cache_mib", 0), request.get("async_experts", False))
         send(done=True, offloaded=getattr(model, "offloaded", 0))
         for line in source:
             request = json.loads(line)
-            if request["op"] == "generate":
+            if request["op"] == "expert_cache_stats":
+                send(done=model.expert_cache_stats())
+            elif request["op"] == "generate":
                 emit = (lambda text: send(delta=text)) if request.get("deltas") is True else None
                 try:
                     send(done=complete(model, context, request["prompt"], request["limit"], emit))

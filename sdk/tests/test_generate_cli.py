@@ -94,6 +94,52 @@ class GenerateCLI(unittest.TestCase):
                 self.assertEqual(self.LocalModel.call_args.kwargs["resident_layers"], count)
         self.Client.assert_not_called()
 
+    def test_local_expert_cache_validates_before_prompt_or_loading(self):
+        stream = ["--stream-experts"]
+        cached = stream + ["--expert-cache-mib", "32"]
+        for options in (
+            ["--expert-cache-mib", "32"], stream + ["--async-experts"],
+            stream + ["--expert-cache-mib", "0", "--async-experts"],
+            stream + ["--expert-cache-mib", "-1"], stream + ["--expert-cache-mib", "31"],
+            stream + ["--expert-cache-mib", "65537"], cached + ["--resident-layers", "1"],
+            cached + ["--backend", "llama"], cached + SHARE, cached + REMOTE,
+            cached + ["--cache-mib", "32"], cached + ["--prefetch", "1"],
+        ):
+            with self.subTest(options=options):
+                self.run_cli(options, status=1)
+        with patch.object(sys, "argv", BASE + stream + ["--expert-cache-mib", "32.5"]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            main()
+        self.assertEqual(exc.exception.code, 2)
+        self.LocalModel.assert_not_called()
+        self.Client.assert_not_called()
+
+    def test_local_cache_is_opt_in(self):
+        for options in ([], ["--expert-cache-mib", "0"], ["--stream-experts", "--resident-layers", "1"]):
+            report, = self.run_cli(options, "prompt")
+            self.assertNotIn("expert_cache", report)
+            self.assertNotIn("expert_cache_mib", self.LocalModel.call_args.kwargs)
+            self.assertNotIn("async_experts", self.LocalModel.call_args.kwargs)
+        self.model.expert_cache_stats.assert_not_called()
+        self.Client.assert_not_called()
+
+    def test_streamed_local_cache_reports_cumulative_counters_per_run(self):
+        for size, asynchronous in ((32, False), (65536, True)):
+            with self.subTest(size=size):
+                counters = [dict(hits=i, misses=4, peak_bytes=1024, overlap_batches=i if asynchronous else 0)
+                            for i in (0, 3)]
+                self.model.expert_cache_stats.side_effect = counters
+                args = ["--stream-experts", "--expert-cache-mib", str(size), "--repetitions", "2"]
+                reports = self.run_cli(args + (["--async-experts"] if asynchronous else []), "prompt")
+                kwargs = self.LocalModel.call_args.kwargs
+                self.assertTrue(kwargs["stream"])
+                self.assertEqual(kwargs["expert_cache_mib"], size)
+                self.assertIs(kwargs["async_experts"], asynchronous)
+                self.assertEqual([r["expert_cache"] for r in reports], counters)
+                self.assertEqual([r["repetition"] for r in reports], [1, 2])
+                self.assertTrue(all("cache" not in r and "local" in r for r in reports))
+        self.Client.assert_not_called()
+
     def test_shortened_permission_flags_are_rejected(self):
         with patch.object(sys, "argv", BASE + SHARE + ["--remote-compute", "--share-act"]), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:

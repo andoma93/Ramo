@@ -32,8 +32,72 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(result["text"], "answer")
         self.assertEqual(result["count"], 1)
         self.assertNotIn("token_ids", result)
+        self.assertNotIn("expert_cache", result)
+        backend.expert_cache_stats.assert_not_called()
         self.assertIsNone(result["decode_tps"])
         self.assertIsNotNone(result["ttft_ms"])
+
+    @patch("ramo._desktop.load")
+    def test_desktop_expert_cache_options_and_counters(self, load):
+        backend = load.return_value
+        backend.encode.return_value = [1]
+        backend.tokens.return_value = [2]
+        backend.decode.return_value = "answer"
+        backend.peak_bytes.return_value = 120
+        path = Path(__file__).resolve().parent
+        request = dict(backend="mlx", path=str(path), prompt="hello", limit=1, stream=True)
+        for size, asynchronous, overlaps in ((32, False, 0), (512, True, 0), (65536, True, 3)):
+            with self.subTest(size=size):
+                load.reset_mock()
+                stats = dict(hits=16, misses=8, peak_bytes=size * 1024**2, overlap_batches=overlaps)
+                backend.expert_cache_stats.return_value = stats | {"extra": "omit"}
+                options = {"expert_cache_mib": size}
+                if asynchronous:
+                    options["async_experts"] = True
+                result = generate(request | options)
+                load.assert_called_once_with("mlx", path, 2048, True, expert_cache_mib=size, async_experts=asynchronous)
+                backend.expert_cache_stats.assert_called_once_with()
+                backend.close.assert_called_once_with()
+                self.assertEqual(result["expert_cache"], stats)
+                self.assertEqual(result["peak_bytes"], 120)
+                self.assertNotIn("offloaded", result)
+
+    @patch("ramo._desktop.load")
+    def test_cache_requires_streamed_mlx_and_explicit_budget(self, load):
+        request = dict(backend="mlx", path=str(Path(__file__).resolve().parent), prompt="hi", limit=1, stream=True)
+        with self.assertRaises(ValueError):
+            generate(request | dict(async_experts=True))
+        for extra in (dict(backend="llama", stream=False), dict(stream=False), dict(stream=1),
+                      dict(gpu_layers=-1), dict(resident_layers=1), dict(async_experts=1),
+                      dict(async_experts="true"), dict(async_experts=None)):
+            with self.assertRaises(ValueError):
+                generate(request | dict(expert_cache_mib=512) | extra)
+        for value in (0, 31, 65537, -1, True, "128", 256.0, None):
+            with self.assertRaises(ValueError):
+                generate(request | dict(expert_cache_mib=value))
+        load.assert_not_called()
+
+    @patch("ramo._desktop.load")
+    def test_cache_rejects_missing_or_inconsistent_stats(self, load):
+        backend = load.return_value
+        backend.encode.return_value = [1]
+        backend.tokens.return_value = []
+        backend.decode.return_value = ""
+        backend.peak_bytes.return_value = 0
+        request = dict(backend="mlx", path=str(Path(__file__).resolve().parent),
+                       prompt="hi", limit=1, stream=True, expert_cache_mib=32)
+        stats = dict(hits=0, misses=0, peak_bytes=0, overlap_batches=0)
+        for data in (None, {}, stats | dict(hits=-1), stats | dict(misses=True),
+                     stats | dict(peak_bytes=32 * 1024**2 + 1), stats | dict(overlap_batches=1)):
+            backend.expert_cache_stats.return_value = data
+            with self.assertRaises(ValueError):
+                generate(request)
+            backend.close.assert_called_once_with()
+            backend.close.reset_mock()
+        del backend.expert_cache_stats
+        with self.assertRaises(ValueError):
+            generate(request)
+        backend.close.assert_called_once_with()
 
     @patch("ramo._desktop.load")
     def test_desktop_refuses_invalid_or_remote_requests(self, load):

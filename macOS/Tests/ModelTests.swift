@@ -911,9 +911,9 @@ struct ModelTests {
         precondition(LocalGeneration.parse(Data((invalid + "\n").utf8), limit: 2) == nil)
         precondition(LocalGeneration.parse(Data(repeating: 10, count: 1_048_577), limit: 2) == nil)
         func input(_ backend: LocalBackend, cpu: Bool = true, metal: Bool = false,
-                   available: Bool = true, stream: Bool = false) -> LocalModelRunner.Input? {
+                   available: Bool = true, stream: Bool = false, cache: LocalExpertCache? = nil) -> LocalModelRunner.Input? {
             LocalModelRunner.Input(backend: backend, path: "fixture", prompt: "test", limit: 2, stream: stream,
-                                   allowCPU: cpu, allowMetal: metal, hasMetal: available)
+                                   allowCPU: cpu, allowMetal: metal, hasMetal: available, cache: cache)
         }
         func fields(_ input: LocalModelRunner.Input) throws -> [String: Any] {
             try JSONSerialization.jsonObject(with: JSONEncoder().encode(input)) as! [String: Any]
@@ -924,6 +924,42 @@ struct ModelTests {
         precondition(gpu["gpu_layers"] as? Int == -1 && gpu["stream"] == nil)
         let mlx = try fields(input(.mlx, metal: true, stream: true)!)
         precondition(mlx["gpu_layers"] == nil && mlx["stream"] as? Bool == true)
+        for request in [cpu, gpu, mlx] {
+            precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil)
+        }
+        for invalid in ["", "31", "65537", "0", "33.0", " 32", "+32", "1e2", "32 MiB"] {
+            precondition(LocalExpertCache(invalid, asynchronous: true) == nil)
+        }
+        let synchronous = LocalExpertCache("32", asynchronous: false)!
+        let asynchronous = LocalExpertCache("65536", asynchronous: true)!
+        for cache in [synchronous, asynchronous] {
+            precondition(input(.llama, metal: true, cache: cache) == nil)
+            precondition(input(.mlx, metal: true, cache: cache) == nil)
+            precondition(input(.mlx, stream: true, cache: cache) == nil)
+            precondition(input(.mlx, cpu: false, metal: true, stream: true, cache: cache) == nil)
+            let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
+            precondition(request["stream"] as? Bool == true && request["gpu_layers"] == nil &&
+                         request["resident_layers"] == nil && request["expert_cache_mib"] as? Int == cache.mib &&
+                         request["async_experts"] as? Bool == cache.asynchronous)
+            precondition(LocalGeneration.parse(frame, limit: 2, cache: cache) == nil)
+        }
+        func cached(_ stats: String) -> Data {
+            Data((reply.dropLast() + ",\"expert_cache\":" + stats + "}\n").utf8)
+        }
+        let stats = #"{"hits":8,"misses":3,"peak_bytes":33554432,"overlap_batches":0}"#
+        let sync = LocalGeneration.parse(cached(stats), limit: 2, cache: synchronous)
+        precondition(sync?.expertCache?.hits == 8 && sync?.expertCache?.misses == 3 &&
+                     sync?.expertCache?.peakBytes == 32 * 1_048_576 && sync?.expertCache?.overlapBatches == 0)
+        precondition(LocalGeneration.parse(cached(stats), limit: 2) == nil)
+        let overlapped = cached(stats.replacingOccurrences(of: ":0}", with: ":2}"))
+        precondition(LocalGeneration.parse(overlapped, limit: 2, cache: asynchronous)?.expertCache?.overlapBatches == 2)
+        precondition(LocalGeneration.parse(overlapped, limit: 2, cache: synchronous) == nil)
+        for invalid in ["null", "{}", stats.replacingOccurrences(of: "33554432", with: "33554433"),
+                        stats.replacingOccurrences(of: ":8", with: ":true"),
+                        stats.replacingOccurrences(of: ":8", with: ":-1"),
+                        stats.replacingOccurrences(of: ":0}", with: ":-1}")] {
+            precondition(LocalGeneration.parse(cached(invalid), limit: 2, cache: synchronous) == nil)
+        }
         precondition(input(.llama, cpu: false, metal: true) == nil)
         precondition(input(.llama, metal: true, available: false) == nil)
         precondition(input(.llama, metal: true, stream: true) == nil)
@@ -973,6 +1009,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, live cluster, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, live cluster, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

@@ -75,12 +75,14 @@ class Runtime(HTTPServer):
     request_queue_size = 4
     timeout = 1
 
-    def __init__(self, port, model, key, *, name="ramo", qwen=False, plan=None, lease=None):
+    def __init__(self, port, model, key, *, name="ramo", qwen=False, plan=None, lease=None,
+                 expert_cache=False):
         if not isinstance(key, str) or not re.fullmatch(r"[!-~]{16,256}", key):
             raise ValueError("Set RAMO_API_KEY to a private 16 to 256 character ASCII token.")
         if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name):
             raise ValueError("Use a short public model alias without paths.")
         self.model, self.name, self.qwen, self.plan, self.lease = model, name, qwen, plan, lease
+        self.expert_cache = expert_cache
         self.authorization = b"Bearer " + key.encode()
         self.created = int(time.time())
         self.failed = False
@@ -161,9 +163,17 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/models":
             self._json(dict(object="list", data=[dict(id=s.name, object="model", created=s.created, owned_by="ramo")]))
         elif self.path == "/v1/cluster":
-            self._json(dict(model=s.name, requests=s.requests_served, completion_tokens=s.tokens,
-                            remote_layers=s.plan.layers if s.plan else 0,
-                            placement=asdict(s.plan) if s.plan else None))
+            report = dict(model=s.name, requests=s.requests_served, completion_tokens=s.tokens,
+                          remote_layers=s.plan.layers if s.plan else 0,
+                          placement=asdict(s.plan) if s.plan else None)
+            if s.expert_cache:
+                try:
+                    report["expert_cache"] = s.model.expert_cache_stats()
+                except RamoError:
+                    s.failed = True
+                    self._error(503, "Expert cache statistics unavailable.")
+                    return
+            self._json(report)
         elif self.path == "/health":
             self._json(dict(status="ready"))
         else:
@@ -253,6 +263,33 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(dict(base, choices=[dict(index=0, finish_reason=finish, **part)], usage=usage))
 
 
+def configure_streaming(parser):
+    parser.add_argument("--stream-experts", action="store_true", help="Stream Qwen3 MoE expert banks from disk")
+    parser.add_argument("--resident-layers", type=int, metavar="N",
+                        help="Keep the first N streamed expert banks in memory (1 to 255, default half rounded up)")
+    parser.add_argument("--expert-cache-mib", type=int, default=0, metavar="MIB",
+                        help="Local MLX streaming cache, 32 to 65536 MiB (default 0, off). "
+                             "Requires --stream-experts and excludes --resident-layers and peer delegation.")
+    parser.add_argument("--async-experts", action="store_true",
+                        help="Overlap expert loading and computation with a positive --expert-cache-mib budget")
+
+
+def local_cache_options(args, *, sharing):
+    """Keep local streaming independent from the peer storage cache."""
+    size = args.expert_cache_mib
+    if size == 0:
+        if args.async_experts:
+            raise ValueError("--async-experts requires a positive --expert-cache-mib budget.")
+        return {}
+    if not 32 <= size <= 65536:
+        raise ValueError("Choose --expert-cache-mib 0 to disable the cache or 32 to 65536 MiB.")
+    if args.backend != "mlx" or not args.gpu or not args.stream_experts:
+        raise ValueError("--expert-cache-mib requires --backend mlx, --gpu and --stream-experts.")
+    if sharing or args.resident_layers is not None:
+        raise ValueError("--expert-cache-mib excludes --resident-layers and peer delegation.")
+    return dict(expert_cache_mib=size, async_experts=args.async_experts)
+
+
 def configure(parser):
     parser.add_argument("--model", required=True, help="Trusted local checkpoint, never accepted over HTTP")
     parser.add_argument("--name", default="ramo", help="Public model alias (default ramo)")
@@ -264,8 +301,7 @@ def configure(parser):
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--gpu-layers", type=int, default=0, help="GGUF GPU layer count")
     parser.add_argument("--threads", type=int)
-    parser.add_argument("--stream-experts", action="store_true", help="Map later Qwen3 expert banks from disk")
-    parser.add_argument("--resident-layers", type=int)
+    configure_streaming(parser)
     _auto_options(parser)
     parser.add_argument("--link", help="A single trusted interface for automatic placement")
     parser.add_argument("--share-weights", action="store_true")
@@ -276,6 +312,7 @@ def configure(parser):
 
 
 def serve(args):
+    cache = local_cache_options(args, sharing=args.auto_stage is not None)
     _check_auto(args)
     if args.auto_stage:
         if not (args.link and args.share_weights and args.share_activations and args.backend == "mlx"
@@ -289,10 +326,10 @@ def serve(args):
     key = os.environ.pop("RAMO_API_KEY", "")
     model = LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu, gpu_layers=args.gpu_layers,
                        threads=args.threads, context=args.context, timeout=args.timeout,
-                       stream=args.stream_experts, resident_layers=args.resident_layers)
+                       stream=args.stream_experts, resident_layers=args.resident_layers, **cache)
     try:
         with ExitStack() as stack:
-            server = stack.enter_context(Runtime(args.port, model, key, name=args.name))
+            server = stack.enter_context(Runtime(args.port, model, key, name=args.name, expert_cache=bool(cache)))
             if args.backend == "mlx":
                 try:
                     config = json.loads((Path(args.model).expanduser() / "config.json").read_text(encoding="utf-8"))
@@ -301,7 +338,7 @@ def serve(args):
                 except (ValueError, RecursionError):
                     raise ValueError("Check the MLX model configuration.") from None
                 server.qwen = config.get("model_type") in ("qwen3", "qwen3_moe")
-                if args.auto_stage and config.get("model_type") != "qwen3_moe":
+                if (args.auto_stage or cache) and config.get("model_type") != "qwen3_moe":
                     raise ValueError("Select the supported Qwen3 MoE checkpoint.")
             stack.enter_context(model)
             if args.auto_stage:

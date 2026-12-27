@@ -8,6 +8,7 @@ from pathlib import Path
 from .model import LocalModel
 from .pool import GenerationPool
 from .client import Client, GOALS, LeaseEnded, MAX_GRANT_MIB, MIB, MODEL, RamoError, Terms
+from .server import configure, configure_streaming, local_cache_options, serve
 
 
 def _safe(text):
@@ -236,16 +237,20 @@ def _approve_experts(args, terms):
 
 def _generate(args):
     terms = _expert_terms(args)
+    cache = local_cache_options(args, sharing=terms is not None)
     prompt = input("Local completion prompt: ")
     with LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu,
                     stream=args.stream_experts, resident_layers=args.resident_layers, timeout=args.timeout,
-                    gpu_layers=args.gpu_layers, threads=args.threads) as model:
+                    gpu_layers=args.gpu_layers, threads=args.threads, **cache) as model:
         if args.gpu_layers:
             print(f"GGUF layers on GPU  •  {model.offloaded_layers}")
         baseline_ids = None
         for repetition in range(1, args.repetitions + 1):
             baseline = model.generate(prompt, max_tokens=args.max_tokens)
-            print(json.dumps({"local": vars(baseline), "load_ms": model.load_ms, "repetition": repetition}))
+            report = dict(local=vars(baseline), load_ms=model.load_ms, repetition=repetition)
+            if cache:
+                report["expert_cache"] = model.expert_cache_stats()
+            print(json.dumps(report))
             if terms and (not baseline.token_ids or
                           (baseline_ids is not None and baseline_ids != baseline.token_ids)):
                 raise RamoError("Missing or inconsistent local token IDs. Comparison cancelled.")
@@ -315,7 +320,6 @@ def _hardware_test(args):
 
 
 def main():
-    from .server import configure, serve
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
     parser.add_argument("--persistent", action="store_true",
                         help="Use the OS key store for a stable, outbound-only SDK identity")
@@ -330,9 +334,7 @@ def main():
     generate.add_argument("--gpu", action="store_true", help="Allow local GPU execution")
     generate.add_argument("--gpu-layers", type=int, default=0, help="GGUF GPU layers, -1 for all or 0 for CPU only")
     generate.add_argument("--threads", type=int, help="GGUF CPU thread count, at most the visible CPU count")
-    generate.add_argument("--stream-experts", action="store_true", help="Stream later Qwen3 MoE expert banks from disk")
-    generate.add_argument("--resident-layers", type=int, metavar="N",
-                          help="With --stream-experts, keep the first N expert banks in memory (1 to 255, default half rounded up)")
+    configure_streaming(generate)
     generate.add_argument("--max-tokens", type=int, default=32)
     generate.add_argument("--repetitions", type=int, default=1, help="Runs per mode, 1 to 10 (default 1)")
     generate.add_argument("--timeout", type=int, default=180, help="Per-operation timeout in seconds")

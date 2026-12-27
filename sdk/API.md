@@ -18,6 +18,8 @@ For a local-only test in one terminal, append `&` to the server command, run the
 
 For CPU inference with GGUF use `ramo-llama/bin/python -m ramo serve --backend llama --model "$GGUF_FILE" --cpu`. Optional `--gpu --gpu-layers -1` requires a working GPU backend. For dense MLX models omit both expert streaming options.
 
+For streamed Qwen3 MoE on this Mac, replace `--resident-layers 10` with `--expert-cache-mib 3240` to keep a shared local pool across requests. Optionally add `--async-experts`. Choose a budget within available memory. This mode excludes peer delegation. Authenticated `GET /v1/cluster` includes cumulative `expert_cache` counters while the pool is active. The counters expose aggregate usage across requests. Only give the key to clients you trust with this information. HTTP callers cannot change the pool size or loading policy.
+
 | Client setting | Value |
 | --- | --- |
 | Base URL | `http://127.0.0.1:8080/v1` |

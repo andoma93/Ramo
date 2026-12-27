@@ -12,20 +12,47 @@ enum LocalBackend: String, Encodable {
     }
 }
 
+struct LocalExpertCache: Equatable {
+    let mib: Int
+    let asynchronous: Bool
+
+    init?(_ text: String, asynchronous: Bool) {
+        guard text.utf8.count <= 5, text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let value = Int(text), (32...65_536).contains(value) else { return nil }
+        mib = value
+        self.asynchronous = asynchronous
+    }
+}
+
 struct LocalGeneration: Decodable {
+    struct ExpertStats: Decodable {
+        let hits, misses, peakBytes, overlapBatches: Int
+
+        enum CodingKeys: String, CodingKey {
+            case hits, misses, peakBytes = "peak_bytes", overlapBatches = "overlap_batches"
+        }
+
+        func matches(_ cache: LocalExpertCache) -> Bool {
+            hits >= 0 && misses >= 0 && (0...cache.mib * 1_048_576).contains(peakBytes) &&
+            overlapBatches >= 0 && (cache.asynchronous || overlapBatches == 0)
+        }
+    }
+
     let text: String
     let count: Int
     let ttftMS, decodeTPS: Double?
     let elapsedMS: Double
     let peakBytes: Int?
     let offloaded: Int?
+    let expertCache: ExpertStats?
 
     enum CodingKeys: String, CodingKey {
         case text, count, offloaded
         case ttftMS = "ttft_ms", decodeTPS = "decode_tps", elapsedMS = "elapsed_ms", peakBytes = "peak_bytes"
+        case expertCache = "expert_cache"
     }
 
-    static func parse(_ line: Data, limit: Int, offload: Bool = false) -> LocalGeneration? {
+    static func parse(_ line: Data, limit: Int, offload: Bool = false, cache: LocalExpertCache? = nil) -> LocalGeneration? {
         guard line.count <= 1_048_576, line.last == 10, !line.dropLast().contains(10),
               let result = try? JSONDecoder().decode(Self.self, from: line),
               (0...limit).contains(result.count), (result.peakBytes ?? 0) >= 0,
@@ -33,6 +60,11 @@ struct LocalGeneration: Decodable {
               [result.elapsedMS, result.ttftMS, result.decodeTPS].compactMap({ $0 }).allSatisfy({
                   $0.isFinite && $0 >= 0
               }) else { return nil }
+        if let cache {
+            guard !offload, result.expertCache?.matches(cache) == true else { return nil }
+        } else if result.expertCache != nil {
+            return nil
+        }
         return result
     }
 }
@@ -45,16 +77,20 @@ final class LocalModelRunner: ObservableObject {
         let limit: Int
         let stream: Bool?
         let gpuLayers: Int?
+        let expertCacheMiB: Int?
+        let asyncExperts: Bool?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
             case gpuLayers = "gpu_layers"
+            case expertCacheMiB = "expert_cache_mib", asyncExperts = "async_experts"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
-              allowCPU: Bool, allowMetal: Bool, hasMetal: Bool) {
+              allowCPU: Bool, allowMetal: Bool, hasMetal: Bool, cache: LocalExpertCache? = nil) {
             guard backend.allowed(cpu: allowCPU, metal: allowMetal, available: hasMetal),
-                  !stream || backend == .mlx, (1...128).contains(limit), prompt.utf8.count <= 32768,
+                  !stream || backend == .mlx, cache == nil || stream,
+                  (1...128).contains(limit), prompt.utf8.count <= 32768,
                   !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             self.backend = backend
             self.path = path
@@ -62,6 +98,8 @@ final class LocalModelRunner: ObservableObject {
             self.limit = limit
             self.stream = stream ? true : nil
             self.gpuLayers = backend == .llama && allowMetal ? -1 : nil
+            self.expertCacheMiB = cache?.mib
+            self.asyncExperts = cache?.asynchronous
         }
     }
 
@@ -107,7 +145,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.11.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.14.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -123,12 +161,14 @@ final class LocalModelRunner: ObservableObject {
     }
 
     func start(model: DiscoveryModel, environment: URL, backend: LocalBackend, checkpoint: URL,
-               prompt: String, limit: Int, allowCPU: Bool, allowMetal: Bool, stream: Bool = false) {
+               prompt: String, limit: Int, allowCPU: Bool, allowMetal: Bool, stream: Bool = false,
+               cache: LocalExpertCache? = nil) {
         guard !running, !model.localRunActive, model.ready, !model.configuring, !model.hasSessions,
               model.snapshot?.connecting != true, NSApp?.isActive == true else { return }
         clear()
         guard let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
-                                stream: stream, allowCPU: allowCPU, allowMetal: allowMetal, hasMetal: model.hasMetal),
+                                stream: stream, allowCPU: allowCPU, allowMetal: allowMetal, hasMetal: model.hasMetal,
+                                cache: cache),
               Self.validCheckpoint(checkpoint, for: backend),
               let python = Self.interpreter(in: environment) else {
             error = "Check your selections and approve the resources for this run."
@@ -185,7 +225,8 @@ final class LocalModelRunner: ObservableObject {
 
         let reader = stdout.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async { [weak self, data] in
-            let result = Self.exchange(input: data, limit: limit, offload: offload, writer: writer, reader: reader)
+            let result = Self.exchange(input: data, limit: limit, offload: offload, cache: cache,
+                                       writer: writer, reader: reader)
             if result == nil { Self.stop(process) }
             process.waitUntilExit()
             DispatchQueue.main.async { [weak self] in
@@ -195,6 +236,8 @@ final class LocalModelRunner: ObservableObject {
                     self.result = result
                 } else if offload {
                     self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
+                } else if cache != nil {
+                    self.error = "Expert cache run failed. Check Ramo SDK 0.14.0, the streamed Qwen3 MoE model and available memory."
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -202,8 +245,8 @@ final class LocalModelRunner: ObservableObject {
         }
     }
 
-    private nonisolated static func exchange(input: Data, limit: Int, offload: Bool, writer: FileHandle,
-                                              reader: FileHandle) -> LocalGeneration? {
+    private nonisolated static func exchange(input: Data, limit: Int, offload: Bool, cache: LocalExpertCache?,
+                                             writer: FileHandle, reader: FileHandle) -> LocalGeneration? {
         defer { try? reader.close() }
         do {
             defer { try? writer.close() }
@@ -213,7 +256,7 @@ final class LocalModelRunner: ObservableObject {
         var bytes = [UInt8](repeating: 0, count: 16384)
         while true {
             let count = Darwin.read(reader.fileDescriptor, &bytes, bytes.count)
-            if count == 0 { return LocalGeneration.parse(line, limit: limit, offload: offload) }
+            if count == 0 { return LocalGeneration.parse(line, limit: limit, offload: offload, cache: cache) }
             if count < 0 && errno == EINTR { continue }
             guard count > 0, line.count + count <= 1_048_576 else { return nil }
             line.append(contentsOf: bytes[..<count])
@@ -259,7 +302,15 @@ struct LocalModelSheet: View {
     @State private var allowCPU = false
     @State private var allowMetal = false
     @State private var stream = false
+    @State private var cacheEnabled = false
+    @State private var cacheBudget = "512"
+    @State private var asyncExperts = false
     @State private var selectionError: String?
+
+    private var cache: LocalExpertCache? {
+        guard backend == .mlx, stream, cacheEnabled else { return nil }
+        return LocalExpertCache(cacheBudget, asynchronous: asyncExperts)
+    }
 
     private var available: Bool {
         model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true
@@ -268,13 +319,13 @@ struct LocalModelSheet: View {
     private var canStart: Bool {
         available && !runner.running && !model.localRunActive && environment != nil && checkpoint != nil &&
             backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) && prompt.utf8.count <= 32768 &&
-            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!cacheEnabled || cache != nil)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label("Local model", systemImage: "text.bubble").font(.title2.bold())
+                Label("Local model", systemImage: "text.bubble").font(.system(.title2, design: .rounded).bold())
                 Spacer()
                 Label("This Mac only", systemImage: "lock").foregroundStyle(.secondary)
             }
@@ -299,7 +350,12 @@ struct LocalModelSheet: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 210)
             } else {
-                form
+                if cacheEnabled {
+                    // Keep the text field mounted when a validation message appears.
+                    ScrollView { form.padding(3) }.frame(height: 420)
+                } else {
+                    form
+                }
                 if let warning = selectionError ?? runner.error {
                     Label(warning, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -327,22 +383,24 @@ struct LocalModelSheet: View {
         .onChange(of: available) { _, available in
             if !available { stop() }
         }
+        .onChange(of: backend) { _, _ in
+            checkpoint = nil
+            clearPermissions()
+        }
+        .onChange(of: stream) { _, enabled in if !enabled { cacheEnabled = false } }
+        .onChange(of: cacheEnabled) { _, enabled in if !enabled { asyncExperts = false } }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Select a trusted Python environment with Ramo SDK 0.11.0 and the matching backend installed. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.14.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
                 Text("MLX · Metal").tag(LocalBackend.mlx).disabled(!model.hasMetal)
             }
             .pickerStyle(.segmented)
-            .onChange(of: backend) { _, _ in
-                checkpoint = nil
-                clearPermissions()
-            }
             if !model.hasMetal {
                 Text("MLX requires a Metal device on Apple silicon. GGUF uses the CPU by default.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -373,11 +431,7 @@ struct LocalModelSheet: View {
                 }
             }
             if backend == .mlx {
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Read some Qwen3 MoE experts from disk", isOn: $stream)
-                    Text("Uses less memory for large models. Generation is slower.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                streamingOptions
             } else if model.hasMetal {
                 if allowMetal {
                     Label("GPU layers use shared memory and may slow other apps. This run requires a Metal-enabled build of llama.cpp.",
@@ -390,6 +444,47 @@ struct LocalModelSheet: View {
             }
         }
         .toggleStyle(.checkbox)
+    }
+
+    private var streamingOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Stream Qwen3 MoE experts from disk", isOn: $stream)
+            if stream {
+                HStack(spacing: 8) {
+                    Toggle("Use a global expert cache", isOn: $cacheEnabled)
+                        .help("Share a single cache budget across all expert layers for this run.")
+                    Spacer()
+                    if cacheEnabled {
+                        TextField("MiB", text: $cacheBudget)
+                            .frame(width: 76).monospacedDigit().multilineTextAlignment(.trailing)
+                            .accessibilityLabel("Expert cache size in MiB")
+                            .help("Enter 32 to 65,536 MiB.")
+                        Text("MiB")
+                    }
+                }
+                if cacheEnabled {
+                    Toggle("Load experts asynchronously", isOn: $asyncExperts)
+                        .help("Try to read missing experts while computing with cached weights.")
+                    if let cache {
+                        if model.budget.availableMiB > 0 && cache.mib + model.budget.reserveMiB >= model.budget.availableMiB {
+                            Label("This cache could leave too little RAM for the model.", systemImage: "exclamationmark.triangle")
+                                .font(.callout).foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text("Enter a whole number from 32 to 65,536 MiB.").font(.callout).foregroundStyle(.orange)
+                    }
+                    Text("The limit covers cached expert weights for this run. Other weights, GPU buffers and reads in progress use additional RAM.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("By default, the first half of the expert banks stays in memory.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Streaming can reduce memory use and slow generation.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func selection(_ title: String, url: URL?, python: Bool) -> some View {
@@ -433,6 +528,9 @@ struct LocalModelSheet: View {
         allowCPU = false
         allowMetal = false
         stream = false
+        cacheEnabled = false
+        cacheBudget = "512"
+        asyncExperts = false
         selectionError = nil
         runner.clear()
     }
@@ -440,7 +538,8 @@ struct LocalModelSheet: View {
     private func generate() {
         guard canStart, let environment, let checkpoint else { return }
         runner.start(model: model, environment: environment, backend: backend, checkpoint: checkpoint,
-                     prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal, stream: stream)
+                     prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal, stream: stream,
+                     cache: cache)
         allowCPU = false
         allowMetal = false
     }
@@ -483,6 +582,24 @@ struct LocalModelSheet: View {
                     Spacer()
                     metric("GPU layers", String(layers)).help("Layers offloaded by llama.cpp for this run")
                 }
+            }
+            if let stats = result.expertCache {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Expert cache · This run", systemImage: "memorychip")
+                        .font(.system(.headline, design: .rounded)).foregroundStyle(.tint)
+                    HStack {
+                        metric("Hits", stats.hits.formatted())
+                        Spacer()
+                        metric("Misses", stats.misses.formatted())
+                        Spacer()
+                        metric("Peak bytes", stats.peakBytes.formatted())
+                            .help("Maximum cached payload, excluding temporary working memory.")
+                        Spacer()
+                        metric("Overlapped batches", stats.overlapBatches.formatted())
+                            .help("Batches that overlapped expert loading with computation.")
+                    }
+                }
+                .padding(12).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
             }
         }
     }

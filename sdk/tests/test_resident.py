@@ -1,0 +1,249 @@
+"""Local expert slots and worker protocol, using only fake records and in-memory pipes."""
+
+import io
+import json
+import sys
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ramo import MIB, Lease, LocalModel, ProtocolError, RamoError, Terms, Unavailable
+from ramo._resident import GlobalExpertCache
+
+
+class GlobalCacheTests(unittest.TestCase):
+    def cache(self, capacity=35, size=8, count=64, asynchronous=False):
+        cache = GlobalExpertCache(capacity, size, count, asynchronous=asynchronous)
+        self.addCleanup(cache.close)
+        return cache
+
+    def test_global_capacity_and_layer_identity(self):
+        cache = self.cache()
+        self.assertEqual(cache.slots, 4)
+        self.assertEqual(self.cache(capacity=1000, count=3).slots, 3)
+        first = cache.resolve(0, [2, 5], lambda slots: None)
+        other = cache.resolve(1, [2, 5], lambda slots: None)
+        self.assertEqual(set(first.values()) | set(other.values()), set(range(4)))
+        self.assertEqual(cache.resolve(0, [5, 2], self.fail), first)
+        # A miss in any layer draws on the same budget. Cold records go first.
+        replacement = cache.resolve(2, [6, 7], lambda slots: None)
+        self.assertEqual(set(replacement.values()), set(other.values()))
+        self.assertEqual(cache.resolve(0, [2, 5], self.fail), first)
+        self.assertEqual(cache.stats(), dict(capacity_bytes=35, resident_bytes=32, peak_bytes=32,
+                                             hits=4, misses=6, evictions=2, bypassed=0, overlap_batches=0))
+
+    def test_protect_hits_and_recycle_cold_then_least_recent_hot(self):
+        cache = self.cache()
+        records = cache.resolve(0, [0, 1, 2, 3], lambda slots: None)
+        cache.resolve(0, [0, 1, 2], self.fail)
+        # Slot 3 is cold, slot 1 is the oldest hot record after touching 0.
+        fresh = {}
+        mixed = cache.resolve(0, [0, 4, 5], fresh.update, self.fail)
+        self.assertEqual(set(fresh), {4, 5})
+        self.assertEqual(set(fresh.values()), {records[3], records[1]})
+        self.assertEqual(mixed[0], records[0])
+        self.assertEqual(cache.resolve(0, [2], self.fail), {2: records[2]})
+        self.assertEqual(cache.stats()["evictions"], 2)
+        self.assertEqual(cache.stats()["overlap_batches"], 0)
+
+    def test_oversized_batch_bypasses_without_polluting_warm_slots(self):
+        cache = self.cache(capacity=17, asynchronous=True)
+        warm = cache.resolve(0, [0, 1], lambda slots: None)
+        self.assertIsNone(cache.resolve(0, [0, 1, 2], self.fail, self.fail))
+        self.assertEqual(cache.resolve(0, [1, 0], self.fail, self.fail), warm)
+        self.assertEqual(cache.stats(), dict(capacity_bytes=17, resident_bytes=16, peak_bytes=16,
+                                             hits=2, misses=2, evictions=0, bypassed=3, overlap_batches=0))
+        empty = self.cache(capacity=7)
+        self.assertIsNone(empty.resolve(0, [0], self.fail))
+        self.assertEqual(empty.stats()["peak_bytes"], 0)
+        cache.close()
+        self.assertEqual(cache.stats()["resident_bytes"], 0)
+        with self.assertRaises(RuntimeError):
+            cache.resolve(0, [0], self.fail)
+
+    def test_mixed_batch_overlaps_reader_with_owner_hits(self):
+        cache = self.cache(asynchronous=True)
+        owner = threading.get_ident()
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        warm = cache.resolve(2, [5, 1], lambda slots: None, self.fail)
+        fresh = {}
+
+        def read(slots):
+            self.assertNotEqual(threading.get_ident(), owner)
+            fresh.update(slots)
+            entered.set()
+            self.assertTrue(release.wait(5), "Hit computation never released the reader")
+            finished.set()
+
+        def on_hits(slots):
+            try:
+                self.assertEqual(threading.get_ident(), owner)
+                self.assertTrue(entered.wait(5), "Reader did not start while processing hits")
+                self.assertFalse(finished.is_set())
+                self.assertEqual(slots, warm)
+                self.assertEqual(set(fresh), {7, 9})
+                self.assertTrue(set(fresh.values()).isdisjoint(slots.values()))
+                self.assertEqual(cache.stats()["resident_bytes"], 16)
+            finally:
+                release.set()
+
+        result = cache.resolve(2, [1, 7, 5, 9], read, on_hits)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(result, warm | fresh)
+        self.assertEqual(cache.resolve(2, [9, 5, 7, 1], self.fail, self.fail), result)
+        self.assertEqual(cache.stats()["overlap_batches"], 1)
+
+    def test_failed_hit_drains_reader_and_discards_fresh_slots(self):
+        cache = self.cache(asynchronous=True)
+        warm = cache.resolve(1, [2], lambda slots: None)
+        started, failing, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def read(slots):
+            started.set()
+            self.assertTrue(failing.wait(5), "Expected concurrent hit error")
+            finished.set()
+
+        def reject(slots):
+            self.assertTrue(started.wait(5))
+            failing.set()
+            raise RuntimeError("hit failed")
+
+        with self.assertRaisesRegex(RuntimeError, "hit failed"):
+            cache.resolve(1, [2, 3, 4, 5], read, reject)
+        self.assertTrue(finished.is_set(), "The reader must finish before slots can be reused")
+        self.assertEqual(cache.stats()["resident_bytes"], 8)
+        self.assertEqual(cache.resolve(1, [2], self.fail), warm)
+        retry = {}
+        all_slots = cache.resolve(1, [2, 3, 4, 5], retry.update)
+        self.assertEqual(set(retry), {3, 4, 5})
+        self.assertEqual(set(all_slots.values()), set(range(4)))
+
+    def test_partial_read_failure_admits_nothing_and_never_resurrects_evictions(self):
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                cache = self.cache(asynchronous=asynchronous)
+                original = cache.resolve(0, [1, 2, 3, 4], lambda slots: None)
+                written = {}
+
+                def partial(slots):
+                    written[slots[5]] = "partial"
+                    raise OSError("read failed")
+
+                with self.assertRaisesRegex(OSError, "read failed"):
+                    cache.resolve(0, [1, 5, 6, 7], partial, lambda hits: None)
+                self.assertEqual(cache.stats()["resident_bytes"], 8)
+                self.assertEqual(cache.stats()["evictions"], 3)
+                self.assertNotIn(original[1], written)
+                retry = {}
+                slots = cache.resolve(0, [1, 5, 6, 7], retry.update)
+                self.assertEqual(set(retry), {5, 6, 7})
+                self.assertEqual(slots[1], original[1])
+                self.assertEqual(set(slots.values()), set(range(4)))
+                self.assertEqual(cache.stats()["peak_bytes"], 32)
+
+
+def frame(**fields):
+    return json.dumps(fields).encode() + b"\n"
+
+
+def counters(**changes):
+    values = dict(capacity_bytes=32 * MIB, resident_bytes=8 * MIB, peak_bytes=16 * MIB,
+                  hits=2, misses=3, evictions=1, bypassed=0, overlap_batches=0)
+    return values | changes
+
+
+class LocalCacheProtocolTests(unittest.TestCase):
+    def setUp(self):
+        process = patch("ramo.model.subprocess.Popen")
+        self.launch = process.start()
+        self.addCleanup(process.stop)
+
+    def script(self, *replies):
+        child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(frame(done=True) + b"".join(replies)))
+        self.launch.return_value = child
+        return child
+
+    def mlx(self, **options):
+        settings = dict(cpu=True, gpu=True, stream=True, expert_cache_mib=32)
+        return LocalModel("mlx", Path(__file__).parent, **(settings | options))
+
+    def test_requires_explicit_streamed_mlx_and_valid_budget(self):
+        for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(stream=1),
+                        dict(resident_layers=1), dict(async_experts=True, expert_cache_mib=0),
+                        dict(async_experts=1), dict(async_experts=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.mlx(**invalid)
+        for size in (-1, 1, 31, 65537, 32.0, False, True, None, "32"):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                self.mlx(expert_cache_mib=size)
+        with self.assertRaises(ValueError):
+            LocalModel("llama", __file__, cpu=True, expert_cache_mib=32)
+        self.launch.assert_not_called()
+
+    def test_disabled_cache_does_not_change_the_protocol(self):
+        child = self.script()
+        with self.mlx(expert_cache_mib=0) as model:
+            self.assertEqual(model.expert_cache_stats(), {})
+            load = json.loads(child.stdin.getvalue())
+            self.assertNotIn("expert_cache_mib", load)
+            self.assertNotIn("async_experts", load)
+        with self.assertRaises(Unavailable):
+            model.expert_cache_stats()
+
+    def test_cache_configuration_and_reports_remain_on_the_owner_thread(self):
+        for size, asynchronous in ((32, False), (65536, True)):
+            with self.subTest(size=size):
+                stats = counters(capacity_bytes=size * MIB, overlap_batches=int(asynchronous))
+                child = self.script(frame(done=stats))
+                with self.mlx(expert_cache_mib=size, async_experts=asynchronous) as model:
+                    with ThreadPoolExecutor(1) as pool, self.assertRaises(Unavailable):
+                        pool.submit(model.expert_cache_stats).result(timeout=5)
+                    self.assertEqual(model.expert_cache_stats(), stats)
+                    load, report = map(json.loads, child.stdin.getvalue().splitlines())
+                    self.assertEqual(load["op"], "load")
+                    self.assertTrue(load["stream"])
+                    self.assertEqual(load["expert_cache_mib"], size)
+                    self.assertIs(load["async_experts"], asynchronous)
+                    self.assertEqual(report, dict(op="expert_cache_stats"))
+
+    def test_invalid_worker_counters_close_the_worker(self):
+        missing = counters()
+        del missing["evictions"]
+        for malformed in (None, [], True, missing, counters(extra=0), counters(hits=True), counters(misses=-1),
+                          counters(bypassed=0.0), counters(capacity_bytes=31 * MIB), counters(peak_bytes=33 * MIB),
+                          counters(resident_bytes=17 * MIB), counters(overlap_batches=1)):
+            with self.subTest(reply=malformed):
+                child = self.script(frame(done=malformed))
+                with self.mlx() as model:
+                    with self.assertRaises(ProtocolError):
+                        model.expert_cache_stats()
+                    with self.assertRaises(Unavailable):
+                        model.expert_cache_stats()
+                child.kill.assert_called_once()
+                child.wait.assert_called_once_with()
+                self.assertTrue(child.stdout.closed and child.stdin.closed)
+
+    def test_local_cache_blocks_all_peer_attachments_even_with_consent(self):
+        child = self.script()
+        consent = dict(model=True, cpu=True, gpu=True)
+        storage = Mock(spec=Lease, terms=Terms(384))
+        compute = Mock(spec=Lease, terms=Terms(384, 600, "qwen", **consent))
+        stage = Mock(spec=Lease, terms=Terms(448, 600, "stage", **consent))
+        with self.mlx() as model:
+            before = child.stdin.getvalue()
+            for operation in (model.experts(storage, layer=0, share_weights=True),
+                              model.remote_experts(compute, layer=0, share_weights=True, share_activations=True),
+                              model.remote_stage(stage, layer=0, layers=1, share_weights=True, share_activations=True)):
+                with self.assertRaisesRegex(RamoError, "local expert caching"), operation:
+                    self.fail("A cached local model accepted a peer attachment")
+            self.assertEqual(child.stdin.getvalue(), before)
+            for lease in (storage, compute, stage):
+                self.assertEqual(lease.mock_calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

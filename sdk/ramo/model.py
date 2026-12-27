@@ -14,6 +14,7 @@ from pathlib import Path
 from ._cache import ExpertCache
 from ._expert_wire import STAGE_CONTEXT
 from ._remote import RemoteExperts, RemoteStage
+from ._resident import validate_cache
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
@@ -115,7 +116,7 @@ class LocalModel:
     """
 
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
-                 resident_layers=None, gpu_layers=0, threads=None):
+                 resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -134,6 +135,8 @@ class LocalModel:
             if not stream:
                 raise ValueError("A resident layer count requires expert streaming.")
         self._resident = resident_layers
+        validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts)
+        self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream
         if not path or str(path).startswith(("//", "\\\\")):
             raise ValueError("Select a trusted local checkpoint.")
@@ -162,6 +165,8 @@ class LocalModel:
             env=env, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         options = {} if self._resident is None else dict(resident_layers=self._resident)
+        if self._cache_mib:
+            options.update(expert_cache_mib=self._cache_mib, async_experts=self._async_experts)
         if self._layers:
             options["gpu_layers"] = self._layers
         if self._threads:
@@ -299,13 +304,35 @@ class LocalModel:
         result["token_ids"] = tuple(result["token_ids"])
         return Generation(**result)
 
+    def expert_cache_stats(self):
+        """Return cumulative local cache counters for this open worker."""
+        self._check()
+        if not self._cache_mib:
+            return {}
+        stats = self._run("expert_cache_stats")
+        if (type(stats) is not dict or set(stats) != {
+                "capacity_bytes", "resident_bytes", "peak_bytes", "hits", "misses",
+                "evictions", "bypassed", "overlap_batches"}
+                or any(type(v) is not int or v < 0 for v in stats.values())
+                or stats["capacity_bytes"] != self._cache_mib * MIB
+                or not stats["resident_bytes"] <= stats["peak_bytes"] <= stats["capacity_bytes"]
+                or (not self._async_experts and stats["overlap_batches"])):
+            self.close()
+            raise ProtocolError("Invalid local expert cache counters.")
+        return stats
+
+    def _check_delegation(self):
+        self._check()
+        if self._cache_mib:
+            raise RamoError("Open a separate model without local expert caching for peer operations.")
+
     @contextmanager
     def experts(self, lease: Lease, *, layer: int, share_weights=False, cache_mib=0, prefetch=0):
         """Move one quantized Qwen3 MoE layer's experts to an approved storage grant.
 
         Exiting stops the model worker. Open a new local session to resume.
         """
-        self._check()
+        self._check_delegation()
         if self._backend != "mlx" or share_weights is not True or self._storage is not None:
             raise RamoError("One MLX expert bank requires explicit permission to share weights.")
         if not isinstance(lease, Lease) or lease.terms.workload != "blocks":
@@ -326,7 +353,7 @@ class LocalModel:
     def remote_experts(self, lease: Lease, *, layer: int, share_weights=False, share_activations=False,
                        compare=False):
         """Delegate one Qwen3 feed-forward layer. The peer sees sensitive model inputs."""
-        self._check()
+        self._check_delegation()
         if (self._backend != "mlx" or self._storage is not None or type(compare) is not bool
                 or share_weights is not True or share_activations is not True):
             raise RamoError("Explicitly allow sharing both MLX weights and activations.")
@@ -340,7 +367,7 @@ class LocalModel:
     def remote_stage(self, lease: Lease, *, layer: int, layers: int, share_weights=False,
                      share_activations=False, compare=False):
         """Delegate consecutive full decoder layers. Hidden states can reveal tokens."""
-        self._check()
+        self._check_delegation()
         if (self._backend != "mlx" or self._storage is not None or type(compare) is not bool
                 or share_weights is not True or share_activations is not True):
             raise RamoError("Explicitly allow sharing both MLX weights and hidden states.")
