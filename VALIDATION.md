@@ -5,7 +5,7 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | Configuration | Evidence | Still required |
 | --- | --- | --- |
 | macOS, one Apple silicon Mac | Rust worker, two loopback TLS peers, Swift model and subprocess bridge. Two temporary identities also discovered each other on the Wi-Fi interface and verified a 1 MiB block on the same host. | Clean installation, local alert delivery, real lock, sleep and pressure |
-| macOS to macOS | Direct peer protocol implemented | Two physical Macs on Wi-Fi, Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
+| macOS to macOS | Two physical Macs on Wi-Fi with separate one-time storage and Qwen3 compute grants | Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
 | Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
 | Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
@@ -28,6 +28,8 @@ The full Qwen3 trial used the installed SDK, the packaged agent and the sandboxe
 On a 16 GiB Apple silicon provider, version 0.9.0 had refused even 1 MiB despite normal memory pressure. A separate local replay gave both agents the same plausible memory counters and a shorter Mach reply. Version 0.9.0 reproduced the zero limit. Version 0.10.0 retained the 2 GiB reserve and verified 1, 4 and 384 MiB in separate loopback sessions. The replay simulates an older kernel response. It does not record the word count returned on the second Mac.
 
 After the update the owner confirmed at least 384 MiB available to share. A 24 GB M5 requester checked the provider's full fingerprint before requesting temporary storage from the 16 GB M2 Pro. The owner granted one session. Three 4 MiB blocks were written and read back sequentially, verified byte for byte and released individually. Median write throughput was 4.51 MiB/s and median read throughput was 4.46 MiB/s. The selected Wi-Fi route reported 11.21 ms median round-trip time and 20.81 ms p95 over 21 samples. The requester closed with no outstanding grant. This run covers one-time memory access. Saved access, restart and mid-transfer revocation still need a separate physical test.
+
+A separate [paired Qwen3 run](MODELS.md#qwen3-computation-over-wi-fi) verified the same provider fingerprint and received a one-time 384 MiB compute grant. The requester used the release SDK's comparison routine with a temporary identity and a preverified provider. The bundled helper evaluated layer-zero experts on the M2 Pro. All ten local controls made zero peer calls. Each corresponding delegated generation made ten calls. Both prompts matched the local token IDs, including the final repeat after releasing the local bank. The requester checked the selected route, verified the 324 MiB allocation and its release, and closed with zero active grant bytes. Sampled memory pressure on the M5 stayed normal.
 
 ## Version 0.9.0 results
 

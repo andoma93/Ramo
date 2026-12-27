@@ -21,7 +21,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
 - **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
 - **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. For peer computation the lending Mac needs only Ramo, macOS 15 or later and explicit model, CPU and Metal approval. The requester supplies the model and uses the SDK. Activations can disclose prompt information.
-- **See the [two-Mac Wi-Fi test](MODELS.md#two-macs-over-wi-fi).** A warm cache nearly matched local decode on the repeated prompt. Moving to a different prompt required new network reads and slowed generation.
+- **See the [two-Mac compute test](MODELS.md#qwen3-computation-over-wi-fi).** The M5 decoded at 17.14 tokens/s alone and 12.34 with one expert bank on an M2 Pro over Wi-Fi. A separate [storage test](MODELS.md#two-macs-over-wi-fi) measured how cache misses affect generation.
 
 [Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
 
@@ -401,7 +401,8 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 - [x] Require explicit permissions for weights, activations, CPU and Metal. Accept one fixed-layout Qwen3 bank at a time. Run the router on the requesting Mac and combine the selected experts on the provider.
 - [x] Compare the returned IDs with local output, account for the full bank and release it. Test the installed MLX worker using two processes on one Mac.
-- [ ] Benchmark remote computation on two Macs over Wi-Fi and Thunderbolt. Compare with the fastest local runtime and a matched Infer Ring run before claiming any speed advantage.
+- [x] Benchmark remote computation on two Macs over Wi-Fi against the same local configuration.
+- [ ] Repeat over Thunderbolt. Compare with the fastest local runtime and a matched Infer Ring run before claiming any speed advantage.
 
 ### Step 17 — Set a live memory budget
 
@@ -442,7 +443,8 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 - [x] Upload one MLX expert bank once, alternate the order of local and delegated runs, check a new prompt and release the local control bank. Report startup, time to first token, decode, bytes, paired wins and the change in peak MLX allocation.
 - [x] Run all 48 Qwen3-30B-A3B layers on one Mac using two processes. [Read the measurements](MODELS.md#paired-placements-on-one-mac).
-- [ ] Repeat with a separate MLX provider on each physical link. Record upload, latency and memory savings before considering additional layers.
+- [x] Run [ten paired trials over Wi-Fi](MODELS.md#qwen3-computation-over-wi-fi) with a separate MLX provider. Record upload, latency and requester memory savings.
+- [ ] Repeat the paired experiment over Ethernet and Thunderbolt before considering additional layers.
 
 ### Step 24 — Compare CPU, partial GPU and full GPU execution
 
@@ -455,7 +457,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Read the Mach memory counters common to supported macOS versions. Explain a missing reading, low headroom and system pressure separately. Preserve the system reserve and repeat the check before approval.
 - [x] Include a fixed, sandboxed MLX worker in the Mac app. The requester sends one bank and bounded numerical inputs over an approved direct session. The provider needs no separate environment, checkpoint or runtime download. Require fresh consent after migration from the Python worker.
 - [x] Check native worker replies against the Python reference, including release, reload and invalid inputs.
-- [ ] Verify on a second Mac with only the packaged app installed. Start with a small memory grant and compare a full checkpoint with the same model on the requester alone.
+- [x] Verify the packaged provider on a second Mac without a separate Python environment. Check a [small memory grant](VALIDATION.md#two-macs-over-wi-fi) and compare the full checkpoint against the requester alone.
 
 ### Next placement decisions
 

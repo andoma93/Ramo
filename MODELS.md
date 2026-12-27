@@ -90,6 +90,23 @@ A paired trial temporarily holds the same bank on both sides. The requester need
 
 ## Measurements
 
+### Qwen3 computation over Wi-Fi
+
+Ramo 0.10.0 ran all 48 layers of `mlx-community/Qwen3-30B-A3B-4bit`. A 24 GB M5 ran the SDK with MLX 0.33.0 and MLX-LM 0.32.2. It started with 10 resident expert banks and 38 backed by local files. A 16 GB M2 Pro ran the bundled Metal helper under a one-time 384 MiB grant. Only the experts in layer zero ran on the M2 Pro. The M5 kept attention, routing, sampling and the rest of the model.
+
+The [paired trial](#alternate-local-and-delegated-runs) used the same loaded model and alternating order, five pairs in each order. Each generation started with fresh KV state. The table shows medians of ten eight-token completions per mode for `The capital of Italy is` after warm-up. Decode measures the seven intervals after the first token. Wall time includes the first token and excludes setup.
+
+| Placement | First token | Decode tokens/s | Wall time | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| M5 alone | 374 ms | 17.14 | 785 ms | 10/10 |
+| M5 with one bank on M2 Pro | 494 ms | 12.34 | 1,061 ms | 0/10 |
+
+Delegating one bank reduced median decode speed by 28.0% and increased median wall time by 35.2%. The single 324 MiB upload took 68.61 seconds (4.72 MiB/s). Each repeated completion made ten calls with 106,808 bytes of total tensor payload, excluding framing and TLS. The median cumulative wait was 193 ms per completion, including local messaging, peer computation and transport. The link probe measured 9.83 ms median RTT and 34.75 ms p95 over 21 samples. These measurements do not isolate network time.
+
+All compared output IDs matched. A single held-out prompt, `The largest planet in the Solar System is`, took 3.92 s locally and 1.19 s remotely. Local ran first and file caching was uncontrolled. This was a correctness check, outside the ten timed pairs. It cannot establish a speed advantage on new prompts.
+
+Both Macs retained the bank during the paired comparison. In one final delegated generation after removing the M5 copy, requester peak MLX allocation fell by 324 MiB. This excludes the M2 Pro, mapped files and process overhead. The provider reported zero payload bytes after release. For this short workload on this link, prefer local execution when the model fits. The experiment did not compare Thunderbolt, other layer placements or Infer Ring.
+
 ### Paired placements on one Mac
 
 A 24 GB Apple M5 ran both processes. The release candidate SDK used the same Qwen3-30B-A3B checkpoint, 48 layers and 10 resident expert banks as the earlier Wi-Fi test. A separate local MLX process held layer zero. This exercises peer execution with local sockets. No data crossed a physical network.
@@ -141,7 +158,7 @@ The predictor moved 34 reads ahead of demand. All were used. Both 64 MiB plans t
 
 The compute plan made 110 calls for 143 rows, including prefill and look-ahead. It sent 589,160 bytes and received 585,728 bytes in the 11 generations. All four plans reproduced the local output IDs for both the repeated input and a separate prompt, `The largest planet in the Solar System is`. Each provider confirmed a 324 MiB bank and zero used bytes after release. Peak MLX allocation on the requester fell from 4.06 GiB to 3.74 GiB. This figure excludes the provider, Python cache, mapped files and filesystem cache.
 
-Only the storage trials above used two physical computers. The compute plan here measures serialization, local IPC and MLX on one machine. A physical peer adds network latency, and changing the link or checkpoint can change the result. No matched Infer Ring or Thunderbolt benchmark was performed.
+These four plans measure serialization, local IPC and MLX on one machine. See [Qwen3 computation over Wi-Fi](#qwen3-computation-over-wi-fi) for the later two-computer trial. No matched Infer Ring or Thunderbolt benchmark was performed.
 
 ### Earlier storage baseline on one Mac (0.6.0)
 
