@@ -1,6 +1,6 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.17.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.18.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 

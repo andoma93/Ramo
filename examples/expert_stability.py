@@ -49,12 +49,18 @@ HELD_OUT = (
 )
 
 
-def decode_stats(model):
+def decode_stats(model, adaptive=False):
     values = dict(route_groups=0, route_hits=0, route_retries=0, prefetch_hints=0, prefetch_matches=0)
     for key in ("_router", "_predictor"):
         component = getattr(model, key, None)
         if component is not None:
             values.update(component.stats())
+    if adaptive:
+        values.update(spec_attempts=0, spec_proposed=0, spec_accepted=0, spec_rejected=0,
+                      auto_routed=0, auto_prefetched=0, auto_fused=0, auto_switches=0,
+                      topic_requests=0, topic_demotions=0, topic_promotions=0)
+        if hasattr(model, "decode_stats"):
+            values.update(model.decode_stats())
     return values
 
 
@@ -154,6 +160,10 @@ def main():
     parser.add_argument("--predictive-prefetch", action="store_true")
     parser.add_argument("--fused-experts", action="store_true")
     parser.add_argument("--experimental-metal", action="store_true", help="Enable all three decode experiments")
+    parser.add_argument("--adaptive-metal", action="store_true", help="Combine topic, speculation and path selection")
+    parser.add_argument("--topic-cache", action="store_true")
+    parser.add_argument("--speculative", action="store_true")
+    parser.add_argument("--automatic", action="store_true")
     parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
     parser.add_argument("--cpu", action="store_true", required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
@@ -168,6 +178,13 @@ def main():
     config = dict(device=args.device_routing or args.experimental_metal,
                   prefetch=args.predictive_prefetch or args.experimental_metal,
                   fused=args.fused_experts or args.experimental_metal)
+    adaptive = dict(topic=args.topic_cache or args.adaptive_metal,
+                    speculative=args.speculative or args.adaptive_metal,
+                    automatic=args.automatic or args.adaptive_metal)
+    if any(adaptive.values()):
+        if any(config.values()):
+            parser.error("Choose either fixed or adaptive Metal options.")
+        config["fused"] = True
     if any(config.values()) and not kwargs.get("expert_cache_mib"):
         parser.error("Decode experiments require a global cache.")
     if any(config.values()):
@@ -186,7 +203,9 @@ def main():
     start = time.monotonic_ns()
     model = MLXBackend(args.model.resolve(), 2048, **kwargs)
     try:
-        if any(config.values()):
+        if any(adaptive.values()):
+            model.adaptive_decode(**adaptive)
+        elif any(config.values()):
             model.experimental_decode(**config)
         load_ms = round((time.monotonic_ns() - start) / 1e6, 3)
         if args.policy.startswith("plain-"):
@@ -204,7 +223,7 @@ def main():
         for step, (case, index) in enumerate(plan):
             if snapshot()["pressure_level"] != 1:
                 raise SystemExit("Stopped under memory pressure.")
-            before = decode_stats(model) if args.decode_counters else None
+            before = decode_stats(model, True) if args.decode_counters else None
             result = measure(model, inputs[index], args.tokens, timer)
             if result["token_sha256"] != reference.setdefault(index, result["token_sha256"]):
                 raise SystemExit("Repeated prompt changed output. Discard these results.")
@@ -215,7 +234,9 @@ def main():
                 row["case"] = "held_" + case
             if before is not None:
                 row.update({name: int(value) for name, value in config.items()})
-                row.update({key: value - before[key] for key, value in decode_stats(model).items()})
+                row.update(adaptive=int(all(adaptive.values())))
+                row.update({name: int(value) for name, value in adaptive.items()})
+                row.update({key: value - before[key] for key, value in decode_stats(model, True).items()})
             rows.append(row)
     finally:
         model.close()

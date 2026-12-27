@@ -18,6 +18,19 @@ from ._resident import validate_cache
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
+def _metal_options(expert_cache_mib, experimental_metal, adaptive_metal):
+    """Only explicit opt-ins belong in a model worker's startup frame."""
+    if type(experimental_metal) is not bool or type(adaptive_metal) is not bool:
+        raise ValueError("Metal decode options must be booleans.")
+    if experimental_metal and adaptive_metal:
+        raise ValueError("Choose only one Metal decode mode.")
+    if not (experimental_metal or adaptive_metal):
+        return {}
+    if not expert_cache_mib:
+        raise ValueError("Metal decode options require an enabled local MLX expert cache.")
+    return {"adaptive_metal" if adaptive_metal else "experimental_metal": True}
+
+
 @dataclass(frozen=True)
 class Generation:
     """Greedy output, with wall-clock timings measured inside the model worker."""
@@ -117,7 +130,7 @@ class LocalModel:
 
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
                  resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False,
-                 adaptive_cache=False, experimental_metal: bool = False):
+                 adaptive_cache=False, experimental_metal: bool = False, adaptive_metal: bool = False):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -137,9 +150,7 @@ class LocalModel:
                 raise ValueError("A resident layer count requires expert streaming.")
         self._resident = resident_layers
         validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
-        if type(experimental_metal) is not bool or (experimental_metal and not expert_cache_mib):
-            raise ValueError("Experimental Metal requires an enabled local MLX expert cache.")
-        self._experimental_metal = experimental_metal
+        self._metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal)
         self._adaptive_cache = adaptive_cache
         self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream
@@ -174,8 +185,7 @@ class LocalModel:
             options.update(expert_cache_mib=self._cache_mib, async_experts=self._async_experts)
             if self._adaptive_cache:
                 options["adaptive_cache"] = True
-            if self._experimental_metal:
-                options["experimental_metal"] = True
+            options.update(self._metal)
         if self._layers:
             options["gpu_layers"] = self._layers
         if self._threads:

@@ -102,13 +102,19 @@ class DesktopSessionTests(unittest.TestCase):
         self.assertEqual(self.run_main(frame(request), "--other"), 1)
         self.load.assert_called_once()
 
-    def test_experimental_metal_is_opt_in_for_the_entire_session(self):
-        on = dict(REQUEST, experimental_metal=True)
-        self.assertEqual(self.run_main(frame(on)), 0)
-        self.load.assert_called_once_with("mlx", MODEL, 2048, True, expert_cache_mib=64,
-                                          async_experts=True, experimental_metal=True)
-        self.assertNotIn("experimental_metal", self.channel.records()[0])
-        for first, changed in ((on, REQUEST), (REQUEST, on)):
+    def test_metal_mode_is_opt_in_and_fixed_for_the_entire_session(self):
+        experimental = dict(REQUEST, experimental_metal=True)
+        adaptive = dict(REQUEST, adaptive_metal=True)
+        for flag in ("experimental_metal", "adaptive_metal"):
+            self.load.reset_mock()
+            self.channel = Output()
+            self.assertEqual(self.run_main(frame(REQUEST | {flag: True})), 0)
+            self.load.assert_called_once_with("mlx", MODEL, 2048, True, expert_cache_mib=64,
+                                              async_experts=True, **{flag: True})
+            self.assertNotIn(flag, self.channel.records()[0])
+        for first, changed in ((experimental, REQUEST), (REQUEST, experimental),
+                               (adaptive, REQUEST), (REQUEST, adaptive),
+                               (experimental, adaptive), (adaptive, experimental)):
             self.load.reset_mock()
             self.channel = Output()
             self.assertEqual(self.run_main(frame(first) * 2 + frame(changed), "--session"), 1)
@@ -125,7 +131,11 @@ class DesktopSessionTests(unittest.TestCase):
                         dict(REQUEST, adaptive_cache=1), dict(REQUEST, adaptive_cache="true"),
                         dict(base, stream=True, experimental_metal=True),
                         dict(REQUEST, experimental_metal=False), dict(REQUEST, experimental_metal=1),
-                        dict(REQUEST, experimental_metal="true"), dict(REQUEST, experimental_metal=None)):
+                        dict(REQUEST, experimental_metal="true"), dict(REQUEST, experimental_metal=None),
+                        dict(base, stream=True, adaptive_metal=True),
+                        dict(REQUEST, adaptive_metal=False), dict(REQUEST, adaptive_metal=1),
+                        dict(REQUEST, adaptive_metal="true"), dict(REQUEST, adaptive_metal=None),
+                        dict(REQUEST, experimental_metal=True, adaptive_metal=True)):
             with self.subTest(request=request):
                 self.assertEqual(self.run_main(frame(request), "--session"), 1)
         self.load.assert_not_called()

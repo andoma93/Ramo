@@ -1,6 +1,7 @@
 """Offline MLX-LM inference, expert paging and optional Qwen3 delegation."""
 
 import json
+import time
 from pathlib import Path
 
 import mlx.core as mx
@@ -46,6 +47,7 @@ class MLXBackend:
         self.files = []
         self._pool = None
         self._router = self._predictor = None
+        self._decode_policy = None
         self._advice = ReadAhead() if expert_cache_mib else None
         self._control = None
         self._stage_control = None
@@ -97,7 +99,7 @@ class MLXBackend:
 
     def experimental_decode(self, *, device=False, prefetch=False, fused=False):
         """Set up optional paths once, before the first local request."""
-        if (not self._pool or self._pool.cache.stats()["resident_bytes"] or self._router
+        if (not self._pool or self._pool.cache.stats()["resident_bytes"] or self._router or self._decode_policy
                 or self._predictor or any(type(v) is not bool for v in (device, prefetch, fused))):
             raise ValueError("Select decode experiments on a fresh expert pool.")
         blocks = self.model.model.layers
@@ -126,6 +128,29 @@ class MLXBackend:
                 if bank.kernel is None:
                     raise ValueError("Unsupported Metal expert layout.")
 
+    def adaptive_decode(self, *, automatic=True, speculative=True, topic=True):
+        """Enable local optimizations once. Individual switches are for measurement."""
+        from ._decode_policy import DecodePolicy
+        if any(type(v) is not bool for v in (automatic, speculative, topic)):
+            raise ValueError("Expected boolean adaptive decode options.")
+        if speculative and not automatic:
+            # The automatic path checks this in DeviceRouter. The isolated
+            # verifier also assumes normalized, non-sharded top-eight gates.
+            if any(not block.mlp.norm_topk_prob or block.mlp.sharding_group is not None
+                   for block in self.model.model.layers):
+                raise ValueError("Verification requires normalized single-device routes.")
+        self.experimental_decode(device=automatic, prefetch=automatic, fused=True)
+        self._decode_policy = DecodePolicy(automatic=automatic, speculative=speculative, topic=topic)
+        if automatic:
+            for bank in self._router.banks:
+                bank.predictor = None
+
+    def decode_stats(self):
+        """Counters for local instrumentation, separate from the cache protocol."""
+        if not self._decode_policy:
+            return {}
+        return self._decode_policy.counts | self._pool.cache.topic_stats()
+
     def expert_cache_stats(self):
         if not self._pool:
             return {}
@@ -136,7 +161,7 @@ class MLXBackend:
         return stats
 
     def _rebalance(self):
-        stats = self._pool.cache.stats()
+        stats = self._pool.cache.stats() | self._pool.cache.topic_stats()
         target = self._budget.choose(self.active_cache_mib, stats["resident_bytes"],
                                      evicted=stats["evictions"] > self._last_evictions)
         self._last_evictions = stats["evictions"]
@@ -176,12 +201,23 @@ class MLXBackend:
                     self._router.reset()
                 if self._predictor:
                     self._predictor.reset()
+                policy = self._decode_policy
+                if policy and policy.topic:
+                    self._pool.cache.begin_topic()
                 try:
-                    for token in _cached_decode(self.model, prompt, limit, self.eos, self._router):
+                    for token in _cached_decode(self.model, prompt, limit, self.eos, self._router,
+                                                policy, self._predictor):
                         if self._budget:
                             check_pressure(snapshot()["pressure_level"])
                         yield token
                 finally:
+                    if policy:
+                        if policy.topic:
+                            self._pool.cache.end_topic()
+                        if self._router:
+                            for bank in self._router.banks:
+                                bank.predictor = None
+                        policy.reset()
                     if self._predictor:
                         self._predictor.reset()
                     if self._router:
@@ -270,8 +306,8 @@ class MLXBackend:
             data.close()
 
 
-def _cached_decode(model, prompt, limit, eos, router=None):
-    """Greedy MLX-LM semantics with one forward pass per requested token."""
+def _cached_decode(model, prompt, limit, eos, router=None, policy=None, predictor=None):
+    """Fresh attention state, greedy sampling and optional target verification."""
     cache = make_prompt_cache(model)
     tokens = mx.array(prompt)
     # Match the pinned generator's chunking, final single-token input and
@@ -283,6 +319,9 @@ def _cached_decode(model, prompt, limit, eos, router=None):
             mx.eval([entry.state for entry in cache])
             mx.clear_cache()
         current = tokens[-1:]
+    if policy:
+        yield from _adaptive_tokens(model, prompt, limit, eos, cache, policy, router, predictor)
+        return
     for _ in range(limit):
         with mx.stream(generation_stream):
             outputs = router(model, current[None], cache) if router else model(current[None], cache=cache)
@@ -293,6 +332,91 @@ def _cached_decode(model, prompt, limit, eos, router=None):
         if token in eos:
             break
         yield token
+
+
+def _verify_positions(model, ids, cache):
+    """Share expert reads across positions, preserving the single-token math.
+
+    A native batched prefill can round differently. Advance each layer's
+    causal attention in order, then materialize the union of routes once.
+    No row can be evicted until all positions have consumed that layer.
+    """
+    core = model.model
+    states = [core.embed_tokens(mx.array([[t]])) for t in ids]
+    for i, block in enumerate(core.layers):
+        bank = block.mlp.switch_mlp
+        inputs, routes, weights = [], [], []
+        for j, h in enumerate(states):
+            h = h + block.self_attn(block.input_layernorm(h), None, cache[i])
+            states[j] = h
+            x = block.post_attention_layernorm(h)
+            gates = mx.softmax(block.mlp.gate(x), axis=-1, precise=True)
+            indices = mx.argpartition(gates, kth=-8, axis=-1)[..., -8:]
+            scores = mx.take_along_axis(gates, indices, axis=-1)
+            inputs.append(x)
+            routes.append(indices)
+            weights.append(scores / mx.sum(scores, axis=-1, keepdims=True))
+        rows = mx.concatenate(routes, axis=1).tolist()[0]
+        bank.pool.drain()
+        active = list(dict.fromkeys(expert for row in rows for expert in row))
+        if not active or min(active) < 0 or max(active) >= bank.count:
+            raise ValueError("Invalid verification route.")
+        records = bank.pool.cache.resolve(i, active, bank._read)
+        if records is None:
+            raise RuntimeError("Verification exceeded its reserved slot budget.")
+        for j, (row, x, scores) in enumerate(zip(rows, inputs, weights)):
+            slots = np.asarray([[[records[expert] for expert in row]]], np.uint32)
+            y = bank._run(x, slots)
+            states[j] = states[j] + (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+        bank.pool.pending = tuple(states)
+    return [model.lm_head(core.norm(h))[:, -1, :] for h in states]
+
+
+def _adaptive_tokens(model, prompt, limit, eos, cache, policy, router, predictor):
+    from ._decode_policy import PromptLookup, verify
+
+    bank = model.model.layers[0].mlp.switch_mlp
+    entries = bank.pool.cache
+    width = min(4, entries.slots // 8)
+    lookup = PromptLookup(prompt) if policy.speculative and width >= 2 else None
+    current, remaining = prompt[-1], limit
+    while remaining:
+        # Always deliver the first token on its own. Never verify past the
+        # output limit, even if the entire suffix is already in the prompt.
+        draft = lookup.propose(min(remaining, width)) if lookup and remaining < limit else []
+        with mx.stream(generation_stream):
+            if draft:
+                logits = _verify_positions(model, [current, *draft], cache)
+                choices = [greedy_sampler(x - mx.logsumexp(x, keepdims=True)) for x in logits]
+                tokens = verify(draft, mx.concatenate(choices).tolist(), eos, cache)
+                policy.record(len(draft), len(tokens) - 1)
+                lookup.feedback(len(draft), len(tokens) - 1)
+                # The verification pass may change the pool. Do not retain
+                # grouping or forecast evidence across speculative positions.
+                if router:
+                    router.reset()
+                    predictor.reset()
+            else:
+                start = time.perf_counter()
+                before, mode = entries._misses, policy.mode
+                ids = mx.array([[current]])
+                outputs = model(ids, cache=cache) if mode == "fused" else router(model, ids, cache)
+                logits = outputs[:, -1, :]
+                tokens = [greedy_sampler(logits - mx.logsumexp(logits, keepdims=True)).item()]
+                policy.observe(time.perf_counter() - start, entries._misses - before,
+                               bank.advice.enabled and entries.slots >= 1536)
+                if mode != policy.mode:
+                    router.reset()
+                    predictor.reset()
+                    for target in router.banks:
+                        target.predictor = predictor if policy.mode == "forecast" else None
+        for current in tokens:
+            if current in eos:
+                return
+            if lookup:
+                lookup.append(current)
+            remaining -= 1
+            yield current
 
 
 class _ExpertBank:

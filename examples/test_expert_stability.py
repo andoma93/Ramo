@@ -24,6 +24,17 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(decode_stats(model), dict(route_groups=2, route_hits=0, route_retries=0,
                                                   prefetch_hints=1, prefetch_matches=0))
 
+    def test_adaptive_counters_keep_the_control_schema(self):
+        from types import SimpleNamespace
+        control = decode_stats(object(), True)
+        self.assertEqual(sum(control.values()), 0)
+        model = SimpleNamespace(decode_stats=lambda: dict(spec_attempts=2, spec_accepted=4, topic_requests=1))
+        adaptive = decode_stats(model, True)
+        self.assertEqual(control.keys(), adaptive.keys())
+        self.assertEqual(adaptive["spec_attempts"], 2)
+        self.assertEqual(adaptive["topic_requests"], 1)
+        self.assertEqual(adaptive["auto_switches"], 0)
+
     def test_schedule(self):
         steps = list(schedule(4, 512))
         self.assertEqual(len(steps), 21)

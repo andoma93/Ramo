@@ -106,6 +106,8 @@ class GenerateCLI(unittest.TestCase):
             cached + ["--cache-mib", "32"], cached + ["--prefetch", "1"],
             stream + ["--experimental-metal"], ["--experimental-metal", "--expert-cache-mib", "32"],
             cached + ["--experimental-metal"] + SHARE, cached + ["--experimental-metal"] + REMOTE,
+            stream + ["--adaptive-metal"], ["--adaptive-metal", "--expert-cache-mib", "32"],
+            cached + ["--adaptive-metal"] + SHARE, cached + ["--adaptive-metal"] + REMOTE,
         ):
             with self.subTest(options=options):
                 self.run_cli(options, status=1)
@@ -125,14 +127,24 @@ class GenerateCLI(unittest.TestCase):
         self.model.expert_cache_stats.assert_not_called()
         self.Client.assert_not_called()
 
-    def test_experimental_metal_is_a_local_startup_flag(self):
+    def test_metal_modes_are_local_startup_flags(self):
         cache = ["--stream-experts", "--expert-cache-mib", "32"]
         self.model.expert_cache_stats.return_value = dict(hits=1, misses=1)
         self.run_cli(cache, "prompt")
         self.assertNotIn("experimental_metal", self.LocalModel.call_args.kwargs)
-        self.run_cli(cache + ["--experimental-metal", "--adaptive-cache"], "prompt")
-        self.assertIs(self.LocalModel.call_args.kwargs["experimental_metal"], True)
-        self.assertIs(self.LocalModel.call_args.kwargs["adaptive_cache"], True)
+        self.assertNotIn("adaptive_metal", self.LocalModel.call_args.kwargs)
+        for flag, key in (("--experimental-metal", "experimental_metal"), ("--adaptive-metal", "adaptive_metal")):
+            self.run_cli(cache + [flag, "--adaptive-cache"], "prompt")
+            self.assertIs(self.LocalModel.call_args.kwargs[key], True)
+            self.assertIs(self.LocalModel.call_args.kwargs["adaptive_cache"], True)
+        self.Client.assert_not_called()
+
+    def test_metal_modes_are_mutually_exclusive(self):
+        opts = ["--stream-experts", "--expert-cache-mib", "32", "--adaptive-metal", "--experimental-metal"]
+        with self.assertRaises(SystemExit) as exc:
+            self.run_cli(opts)
+        self.assertEqual(exc.exception.code, 2)
+        self.LocalModel.assert_not_called()
         self.Client.assert_not_called()
 
     def test_streamed_local_cache_reports_cumulative_counters_per_run(self):

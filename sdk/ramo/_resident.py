@@ -34,6 +34,57 @@ class GlobalExpertCache:
         self._hits = self._misses = self._evictions = self._bypassed = self._overlap = self._peak = 0
         self._closed = False
         self.slot_map = None
+        self._topic = None
+        self._topic_limit = count
+        self._default_protected = self._protected
+        self._admission_age = self.slots // 4 if 0 < 4 * round_size <= self.slots else 0
+        self._loaded_at = None
+        self._topic_requests = self._topic_demotions = self._topic_promotions = 0
+
+    def begin_topic(self):
+        """Start a new request without moving weights or reserving slots."""
+        if self._closed or self._topic is not None:
+            raise RuntimeError("Expected an idle expert cache.")
+        self._topic = {}
+        self._topic_room = self._topic_limit
+        self._topic_requests += 1
+        if self._admission_age:
+            self._protected = self.slots * 3 // 4
+        if self._previous is not None:
+            self._previous.clear()
+        # A recently loaded row may still be cheap to recover from the OS
+        # file cache. Use one pool turnover as a proxy for page age. Give
+        # older rows a second chance without pinning them or probing the OS.
+        if self._loaded_at is None:
+            self._loaded_at = [self._misses] * self.slots
+        cutoff = self._misses - self.slots
+        recent = [key for key, slot in self._hot.items() if self._loaded_at[slot] > cutoff]
+        older = [key for key, slot in self._cold.items() if self._loaded_at[slot] <= cutoff]
+        for key in recent:
+            self._cold[key] = self._hot.pop(key)
+        for key in older:
+            self._protect(key, self._cold.pop(key))
+        self._topic_demotions += len(recent)
+
+    def end_topic(self):
+        """Discard the first-pass routes, retaining only ordinary cache state."""
+        if self._topic is not None and self._previous is not None:
+            self._previous.clear()
+        self._topic = None
+        self._protected = self._default_protected
+
+    def topic_stats(self):
+        return dict(topic_requests=self._topic_requests, topic_demotions=self._topic_demotions,
+                    topic_promotions=self._topic_promotions)
+
+    def _topic_route(self, layer, ids):
+        # Remember only the first successful selection per layer. A long
+        # prefill can evict a selected record before decode reuses it.
+        first = self._topic.get(layer)
+        if first is None and ids and len(ids) <= self._topic_room:
+            self._topic[layer] = set(ids)
+            self._topic_room -= len(ids)
+        return first
 
     def enable_lookup(self, layers, experts):
         """Track resident indices for speculative, read-only Metal dispatch."""
@@ -52,6 +103,8 @@ class GlobalExpertCache:
         for i in unique:
             self._touch((layer, i))
         self._hits += len(unique)
+        if self._topic is not None and layer not in self._topic:
+            self._topic_route(layer, unique)
         if self._previous is not None:
             self._previous[layer] = set(unique)
         return True
@@ -68,11 +121,21 @@ class GlobalExpertCache:
         self._bypassed = previous["bypassed"]
         self._peak = previous["peak_bytes"]
         self._overlap = previous["overlap_batches"]
+        self._topic_requests = previous.get("topic_requests", 0)
+        self._topic_demotions = previous.get("topic_demotions", 0)
+        self._topic_promotions = previous.get("topic_promotions", 0)
 
     def _touch(self, key):
         if key in self._hot:
             self._hot.move_to_end(key)
             return self._hot[key]
+        if self._topic is not None and self._admission_age:
+            slot = self._cold.get(key)
+            if slot is not None and self._misses - self._loaded_at[slot] < self._admission_age:
+                # The OS may still hold the source pages. Refresh recency,
+                # but defer protection until the row survives a short scan.
+                self._cold.move_to_end(key)
+                return slot
         slot = self._cold.pop(key, None)
         if slot is not None:
             self._protect(key, slot)
@@ -117,6 +180,8 @@ class GlobalExpertCache:
         self._hits += len(records)
         self._misses += len(missing)
         if not missing:
+            if self._topic is not None and layer not in self._topic:
+                self._topic_route(layer, ids)
             if self._previous is not None:
                 self._previous[layer] = set(ids)
             return records
@@ -136,12 +201,23 @@ class GlobalExpertCache:
             self._free.extend(fresh.values())
             raise
         previous = self._previous.get(layer, ()) if self._previous is not None else ()
+        topic = self._topic_route(layer, ids) if self._topic is not None else None
+        if self._topic is None:
+            self._loaded_at = None
         for i, slot in fresh.items():
             records[i] = slot
+            if self._loaded_at is not None:
+                self._loaded_at[slot] = self._misses
             if self.slot_map is not None:
                 self.slot_map[layer][i] = slot
             if i in previous:
                 # This still counts as a miss and requires a complete read.
+                self._protect((layer, i), slot)
+            elif topic and i in topic:
+                # Only a successfully loaded repeat earns protection. Spend
+                # each prompt signal once, then let normal recency take over.
+                topic.remove(i)
+                self._topic_promotions += 1
                 self._protect((layer, i), slot)
             else:
                 self._cold[layer, i] = slot
@@ -151,6 +227,8 @@ class GlobalExpertCache:
 
     def close(self):
         self._closed = True
+        self.end_topic()
+        self._loaded_at = None
         self.slot_map = None
         if self._reader is not None:
             self._reader.shutdown(wait=True)

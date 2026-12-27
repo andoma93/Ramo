@@ -36,6 +36,147 @@ class GlobalCacheTests(unittest.TestCase):
         self.assertEqual(cache.stats(), dict(capacity_bytes=35, resident_bytes=32, peak_bytes=32,
                                              hits=4, misses=6, evictions=2, bypassed=0, overlap_batches=0))
 
+    def test_large_topic_window_delays_protection_but_never_forces_a_reload(self):
+        cache = GlobalExpertCache(20, 1, 128, round_size=4, adaptive=True)
+        self.addCleanup(cache.close)
+        self.assertEqual(cache._protected, 17)
+        cache.begin_topic()
+        self.assertEqual(cache._protected, 15)
+        slots = cache.resolve(0, [0], lambda _: None)
+        self.assertEqual(cache.resolve(0, [0], self.fail), slots)
+        self.assertIn((0, 0), cache._cold)
+        cache.resolve(1, list(range(5)), lambda _: None)
+        self.assertEqual(cache.resolve(0, [0], self.fail), slots)
+        self.assertIn((0, 0), cache._hot)
+        cache.end_topic()
+        self.assertEqual(cache._protected, 17)
+
+    def test_topic_keeps_older_hot_rows_without_changing_slots_or_lookup(self):
+        cache = self.cache()
+        cache.enable_lookup(2, 8)
+        cache.begin_topic()
+        original = cache.resolve(0, [0, 1], lambda fresh: None)
+        cache.resolve(0, [0, 1], self.fail)
+        cache.resolve(0, [2, 3], lambda fresh: None)
+        recent = cache.resolve(1, [0, 1], lambda fresh: None)
+        cache.resolve(1, [0], self.fail)
+        cache.end_topic()
+        before = cache.stats()
+        lookup = [row[:] for row in cache.slot_map]
+        cache.begin_topic()
+        self.assertEqual(cache.stats(), before)
+        self.assertEqual(cache.slot_map, lookup)
+        self.assertEqual(cache.topic_stats(), dict(topic_requests=2, topic_demotions=1, topic_promotions=0))
+        # A cold row goes first, then the recently loaded protected row.
+        self.assertEqual(cache.resolve(1, [4], lambda fresh: None)[4], recent[1])
+        self.assertEqual(cache.resolve(1, [5], lambda fresh: None)[5], recent[0])
+        self.assertTrue(cache.confirm_hits(0, [0, 1]))
+        self.assertFalse(cache.confirm_hits(1, [0]))
+        self.assertEqual(cache.resolve(0, [0, 1], self.fail), original)
+
+    def test_topic_gives_older_cold_row_a_second_chance_without_pinning_it(self):
+        cache = self.cache()
+        cache.begin_topic()
+        old = cache.resolve(0, [0, 1], lambda fresh: None)
+        cache.resolve(0, [0, 1], self.fail)
+        cache.resolve(0, [2, 3], lambda fresh: None)
+        cache.resolve(1, [0, 1], lambda fresh: None)
+        cache.resolve(1, [0, 1], self.fail)
+        self.assertIn((0, 0), cache._cold)
+        cache.end_topic()
+        cache.begin_topic()
+        self.assertIn((0, 0), cache._hot)
+        cache.resolve(1, [2, 3], lambda fresh: None)
+        self.assertEqual(cache.resolve(0, [0, 1], self.fail), old)
+        replacement = cache.resolve(2, [0, 1, 2, 3], lambda fresh: None)
+        self.assertEqual(set(replacement.values()), set(range(4)))
+        self.assertFalse(cache._hot)
+
+    def test_topic_promotes_reloaded_prefill_row_only_once_after_a_scan(self):
+        baseline, topic = self.cache(), self.cache()
+        topic.begin_topic()
+        for cache in (baseline, topic):
+            memory = {}
+            for layer, ids in ((0, [0, 1]), (1, [0, 1, 2, 3]), (0, [0]),
+                               (1, [4, 5, 6]), (1, [7]), (0, [0])):
+                def read(fresh):
+                    for i, slot in fresh.items():
+                        memory[slot] = (layer, i)
+
+                slots = cache.resolve(layer, ids, read)
+                self.assertEqual([memory[slots[i]] for i in ids], [(layer, i) for i in ids])
+                self.assertLessEqual(cache.stats()["peak_bytes"], 32)
+        # The first reactivation was a real miss. Only the next one is saved.
+        self.assertEqual(baseline.stats()["misses"], 12)
+        self.assertEqual(topic.stats()["misses"], 11)
+        self.assertEqual(topic.stats()["hits"], 1)
+        self.assertEqual(baseline.topic_stats(), dict(topic_requests=0, topic_demotions=0, topic_promotions=0))
+        self.assertEqual(topic.topic_stats()["topic_promotions"], 1)
+        topic.resolve(2, [0, 1, 2, 3], lambda fresh: None)
+        topic.resolve(0, [0], lambda fresh: None)
+        self.assertEqual(topic.topic_stats()["topic_promotions"], 1)
+        self.assertIn((0, 0), topic._cold)
+
+    def test_topic_ignores_rejected_routes_and_failed_reads(self):
+        cache = self.cache(asynchronous=True)
+        cache.enable_lookup(2, 8)
+        warm = cache.resolve(0, [0], lambda fresh: None)
+        cache.begin_topic()
+        self.assertFalse(cache.confirm_hits(0, [0, 1]))
+        self.assertIsNone(cache.resolve(0, [0, 1, 2, 3, 4], self.fail))
+
+        def partial(fresh):
+            self.assertNotIn(warm[0], fresh.values())
+            raise OSError("read failed")
+
+        with self.assertRaisesRegex(OSError, "read failed"):
+            cache.resolve(0, [0, 1], partial, lambda hits: self.assertEqual(hits, warm))
+        self.assertFalse(cache.confirm_hits(0, [1]))
+        cache.resolve(0, [1], lambda fresh: None)
+        self.assertEqual(cache.topic_stats()["topic_promotions"], 0)
+        self.assertTrue(cache.confirm_hits(0, [0, 1]))
+        cache.resolve(1, [0, 1, 2, 3], lambda fresh: None)
+        cache.resolve(0, [1], lambda fresh: None)
+        self.assertEqual(cache.topic_stats()["topic_promotions"], 1)
+
+    def test_topic_does_not_inherit_previous_short_pool_selection(self):
+        cache = GlobalExpertCache(2, 1, 12, round_size=4)
+        self.addCleanup(cache.close)
+        cache.resolve(0, [0], lambda fresh: None)
+        cache.resolve(1, [1, 2], lambda fresh: None)
+        cache.begin_topic()
+        cache.resolve(0, [0], lambda fresh: None)
+        self.assertIn((0, 0), cache._cold)
+        self.assertEqual(cache._previous[0], {0})
+        cache.end_topic()
+        self.assertFalse(cache._previous)
+        self.assertIsNone(cache._topic)
+
+    def test_topic_lifetime_and_counter_inheritance(self):
+        cache = self.cache(count=5)
+        cache.begin_topic()
+        with self.assertRaises(RuntimeError):
+            cache.begin_topic()
+        for layer in range(12):
+            cache.resolve(layer, [0, 1], lambda fresh: None)
+        self.assertLessEqual(sum(map(len, cache._topic.values())), 5)
+        cache.end_topic()
+        self.assertIsNone(cache._topic)
+        cache.begin_topic()
+        cache.resolve(0, [0, 1], lambda fresh: None)
+        self.assertEqual(cache.topic_stats()["topic_promotions"], 0)
+        self.assertEqual(cache.topic_stats()["topic_requests"], 2)
+        replacement = self.cache()
+        replacement.inherit_counters(cache.stats() | cache.topic_stats())
+        self.assertEqual(replacement.topic_stats(), cache.topic_stats())
+        self.assertIsNone(replacement._topic)
+        self.assertEqual(replacement.stats()["resident_bytes"], 0)
+        cache.close()
+        self.assertIsNone(cache._topic)
+        self.assertIsNone(cache._loaded_at)
+        with self.assertRaises(RuntimeError):
+            cache.begin_topic()
+
     def test_short_pool_remembers_reuse_after_eviction_without_claiming_false_hits(self):
         cache = GlobalExpertCache(32, 8, 24, round_size=6)
         self.addCleanup(cache.close)
@@ -211,27 +352,31 @@ class LocalCacheProtocolTests(unittest.TestCase):
             self.assertNotIn("expert_cache_mib", load)
             self.assertNotIn("async_experts", load)
             self.assertNotIn("experimental_metal", load)
+            self.assertNotIn("adaptive_metal", load)
         with self.assertRaises(Unavailable):
             model.expert_cache_stats()
 
-    def test_experimental_metal_requires_cached_local_mlx_and_explicit_consent(self):
-        for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(resident_layers=1),
-                        dict(expert_cache_mib=0), dict(experimental_metal=1), dict(experimental_metal="true"),
-                        dict(experimental_metal=None)):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                self.mlx(**(dict(experimental_metal=True) | invalid))
-        with self.assertRaises(ValueError):
-            LocalModel("llama", __file__, cpu=True, gpu=True, gpu_layers=-1, experimental_metal=True)
+    def test_metal_modes_require_cached_local_mlx_and_explicit_consent(self):
+        for flag in ("experimental_metal", "adaptive_metal"):
+            for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(resident_layers=1),
+                            dict(expert_cache_mib=0), {flag: 1}, {flag: "true"}, {flag: None},
+                            dict(experimental_metal=True, adaptive_metal=True)):
+                with self.subTest(flag=flag, invalid=invalid), self.assertRaises(ValueError):
+                    self.mlx(**({flag: True} | invalid))
+            with self.assertRaises(ValueError):
+                LocalModel("llama", __file__, cpu=True, gpu=True, gpu_layers=-1, **{flag: True})
         self.launch.assert_not_called()
-        child = self.script(frame(done=counters()))
-        with self.mlx(experimental_metal=True) as model:
-            self.assertEqual(model.expert_cache_stats(), counters())
-            load, stats = map(json.loads, child.stdin.getvalue().splitlines())
-            self.assertIs(load["experimental_metal"], True)
-            self.assertEqual(stats, dict(op="expert_cache_stats"))
-            with self.assertRaisesRegex(RamoError, "local expert caching"), model.remote_experts(
-                    Mock(), layer=0, share_weights=True, share_activations=True):
-                self.fail("Experimental decoding cannot delegate experts.")
+        for flag in ("experimental_metal", "adaptive_metal"):
+            child = self.script(frame(done=counters()))
+            with self.mlx(**{flag: True}) as model:
+                self.assertEqual(model.expert_cache_stats(), counters())
+                load, stats = map(json.loads, child.stdin.getvalue().splitlines())
+                self.assertEqual({k: v for k, v in load.items() if k.endswith("_metal")}, {flag: True})
+                self.assertIs(load[flag], True)
+                self.assertEqual(stats, dict(op="expert_cache_stats"))
+                with self.assertRaisesRegex(RamoError, "local expert caching"), model.remote_experts(
+                        Mock(), layer=0, share_weights=True, share_activations=True):
+                    self.fail("Local Metal decoding cannot delegate experts.")
 
     def test_cache_configuration_and_reports_remain_on_the_owner_thread(self):
         for size, asynchronous in ((32, False), (65536, True)):

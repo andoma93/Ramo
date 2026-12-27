@@ -100,5 +100,67 @@ class CachedDecodeTests(unittest.TestCase):
         self.assertEqual(list(actual), expected)
 
 
+    def test_isolated_verification_rejects_unnormalized_or_sharded_routing(self):
+        from ramo._mlx import MLXBackend
+        backend = MLXBackend.__new__(MLXBackend)
+        for normalized, group in ((False, None), (True, object())):
+            layer = SimpleNamespace(mlp=SimpleNamespace(norm_topk_prob=normalized, sharding_group=group))
+            backend.model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+            with self.assertRaisesRegex(ValueError, "normalized single-device"):
+                backend.adaptive_decode(automatic=False, topic=False)
+
+    def test_speculative_prefixes_use_real_cache_and_preserve_target(self):
+        from mlx_lm.models.cache import KVCache
+        from ramo._decode_policy import DecodePolicy
+        from ramo._mlx import _adaptive_tokens
+        from ramo._resident import GlobalExpertCache
+        mx = self.mx
+        entries = GlobalExpertCache(32, 1, 128)
+        self.addCleanup(entries.close)
+        pool = SimpleNamespace(cache=entries, pending=None, drain=lambda: mx.eval(pool.pending) if pool.pending else None)
+        bank = SimpleNamespace(pool=pool, advice=SimpleNamespace(enabled=False), count=128,
+                               _read=lambda _: None, _run=lambda x, slots: mx.zeros((1, 1, 8, 1)))
+
+        def attention(x, mask, cache):
+            cache.update_and_fetch(x[:, None], x[:, None])
+            return mx.zeros_like(x)
+
+        def embed(ids):
+            return ids[..., None].astype(mx.float32)
+
+        block = SimpleNamespace(mlp=SimpleNamespace(switch_mlp=bank, gate=lambda x: mx.zeros((1, 1, 128))),
+                                self_attn=attention, input_layernorm=lambda h: h, post_attention_layernorm=lambda h: h)
+
+        class Cyclic:
+            model = SimpleNamespace(layers=[block], embed_tokens=embed, norm=lambda h: h)
+
+            def lm_head(self, x):
+                return -mx.abs(mx.arange(8) - ((x + 1) % 7))
+
+            def __call__(self, ids, cache):
+                h = embed(ids)
+                attention(h, None, cache[0])
+                return self.lm_head(h)
+
+        for prefix, stop, count in (([0, 1, 2, 3, 4, 5, 6], set(), 8),
+                                    ([0, 1, 2, 3, 4, 5, 0], set(), 5),
+                                    ([0, 1, 2, 3, 4, 5, 6], {5}, 2)):
+            with self.subTest(prefix=prefix, stop=stop):
+                policy = DecodePolicy(automatic=False)
+                cache = [KVCache()]
+                prompt = prefix + [0, 1, 2]
+                tokens = _adaptive_tokens(Cyclic(), prompt, count + bool(stop), stop, cache, policy, None, None)
+                self.assertEqual(next(tokens), 3)
+                self.assertEqual(cache[0].offset, 1)
+                result = [3] + list(tokens)
+                self.assertEqual(result, [(3 + i) % 7 for i in range(count)])
+                self.assertEqual(cache[0].offset, count + bool(stop))
+                self.assertGreater(policy.counts["spec_attempts"], 0)
+                if prefix[-1] == 0:
+                    self.assertGreater(policy.counts["spec_rejected"], 0)
+                actual = cache[0].keys_and_values()[0].reshape(-1).tolist()
+                self.assertEqual(actual, ([2] + result)[:cache[0].offset])
+
+
 if __name__ == "__main__":
     unittest.main()

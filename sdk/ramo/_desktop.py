@@ -11,7 +11,7 @@ from pathlib import Path
 from ._model_worker import complete, load
 from ._macos_io import delta, snapshot
 
-_CACHE_FIELDS = {"expert_cache_mib", "async_experts", "adaptive_cache", "experimental_metal"}
+_CACHE_FIELDS = {"expert_cache_mib", "async_experts", "adaptive_cache", "experimental_metal", "adaptive_metal"}
 _FIELDS = {"backend", "path", "prompt", "limit", "stream", "gpu_layers"} | _CACHE_FIELDS
 _MAX_REQUEST = 65536
 _MAX_REPLY = 1048576
@@ -55,7 +55,9 @@ def _settings(request):
                 or type(asynchronous) is not bool):
             raise ValueError("Expert caching requires streamed MLX and a 32–65536 MiB budget.")
         options.update(expert_cache_mib=budget, async_experts=asynchronous)
-        for flag in ("adaptive_cache", "experimental_metal"):
+        if "experimental_metal" in request and "adaptive_metal" in request:
+            raise ValueError("Choose only one Metal decode mode.")
+        for flag in ("adaptive_cache", "experimental_metal", "adaptive_metal"):
             if flag in request:
                 if request[flag] is not True:
                     raise ValueError(f"Explicitly enable {flag} or omit it.")

@@ -8,18 +8,22 @@ from pathlib import Path
 
 
 def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None,
-         expert_cache_mib=0, async_experts=False, adaptive_cache=False, experimental_metal=False):
+         expert_cache_mib=0, async_experts=False, adaptive_cache=False, experimental_metal=False,
+         adaptive_metal=False):
     from ramo._resident import validate_cache
+    from ramo.model import _metal_options
     validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
-    if type(experimental_metal) is not bool or (experimental_metal and not expert_cache_mib):
-        raise ValueError("Experimental Metal requires an enabled local MLX expert cache.")
+    metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal)
     if backend == "mlx":
         from ramo._mlx import MLXBackend
         model = MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts,
                            adaptive_cache=adaptive_cache)
-        if experimental_metal:
+        if metal:
             try:
-                model.experimental_decode(device=True, prefetch=True, fused=True)
+                if adaptive_metal:
+                    model.adaptive_decode()
+                else:
+                    model.experimental_decode(device=True, prefetch=True, fused=True)
             except BaseException:
                 model.close()
                 raise
@@ -125,17 +129,19 @@ def run(channel, source):
         path, context = Path(request["path"]), request["context"]
         if request["op"] != "load" or not path.is_absolute():
             raise ValueError("Invalid local configuration.")
-        experimental = request.get("experimental_metal", False)
+        metal = {flag: request[flag] for flag in ("experimental_metal", "adaptive_metal") if flag in request}
+        if any(value is not True for value in metal.values()):
+            raise ValueError("Only enabled Metal options belong in the startup request.")
         model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"),
                      request.get("gpu_layers", 0), request.get("threads"),
                      request.get("expert_cache_mib", 0), request.get("async_experts", False),
-                     request.get("adaptive_cache", False), experimental_metal=experimental)
+                     request.get("adaptive_cache", False), **metal)
         send(done=True, offloaded=getattr(model, "offloaded", 0))
         for line in source:
             request = json.loads(line)
-            if ("experimental_metal" in request
-                    or experimental and request["op"] not in ("generate", "expert_cache_stats")):
-                raise ValueError("Experimental Metal is fixed at startup and local only.")
+            if ("experimental_metal" in request or "adaptive_metal" in request
+                    or metal and request["op"] not in ("generate", "expert_cache_stats")):
+                raise ValueError("Metal decode modes are fixed at startup and local only.")
             if request["op"] == "expert_cache_stats":
                 send(done=model.expert_cache_stats())
             elif request["op"] == "generate":

@@ -28,41 +28,53 @@ class ExperimentalWorkerTest(unittest.TestCase):
         self.addCleanup(fake.stop)
 
     def test_worker_validates_the_cache_before_load(self):
-        for options in (dict(expert_cache_mib=0), dict(experimental_metal=1), dict(resident_layers=1)):
+        for flag in ("experimental_metal", "adaptive_metal"):
+            for options in (dict(expert_cache_mib=0), {flag: 1}, dict(resident_layers=1),
+                            dict(experimental_metal=True, adaptive_metal=True)):
+                with self.subTest(flag=flag, options=options), self.assertRaises(ValueError):
+                    load("mlx", self.path, 2048, True, **({"expert_cache_mib": 32, flag: True} | options))
             with self.assertRaises(ValueError):
-                load("mlx", self.path, 2048, True,
-                     **(dict(expert_cache_mib=32, experimental_metal=True) | options))
-        with self.assertRaises(ValueError):
-            load("mlx", self.path, 2048, False, expert_cache_mib=32, experimental_metal=True)
+                load("mlx", self.path, 2048, False, expert_cache_mib=32, **{flag: True})
         self.backend.assert_not_called()
         self.assertIs(load("mlx", self.path, 2048, True, expert_cache_mib=32), self.model)
         self.model.experimental_decode.assert_not_called()
+        self.model.adaptive_decode.assert_not_called()
 
     def test_setup_failure_closes_without_falling_back(self):
-        self.model.experimental_decode.side_effect = ValueError("unavailable")
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            load("mlx", self.path, 2048, True, expert_cache_mib=32, experimental_metal=True)
-        self.model.close.assert_called_once_with()
-        self.backend.assert_called_once()
+        for flag, setup in (("experimental_metal", self.model.experimental_decode),
+                            ("adaptive_metal", self.model.adaptive_decode)):
+            self.backend.reset_mock(side_effect=True)
+            setup.side_effect = ValueError("unavailable")
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "unavailable"):
+                load("mlx", self.path, 2048, True, expert_cache_mib=32, **{flag: True})
+            self.model.close.assert_called_once_with()
+            self.backend.assert_called_once()
 
     def test_worker_configures_once_and_blocks_reconfiguration_and_peer_operations(self):
         start = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,
-                     expert_cache_mib=32, experimental_metal=True)
+                     expert_cache_mib=32)
         self.model.expert_cache_stats.return_value = {"hits": 2}
-        for change in (dict(op="generate", experimental_metal=False, prompt=[1], limit=2),
-                       dict(op="remote", layer=0), dict(op="stage", layer=0, layers=1), dict(op="attach", layer=0)):
-            self.backend.reset_mock()
-            channel = io.BytesIO()
-            requests = [start, dict(op="expert_cache_stats"), change]
-            run(channel, io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in requests)))
-            opened, stats, denied = map(json.loads, channel.getvalue().splitlines())
-            self.assertIs(opened["done"], True)
-            self.assertEqual(stats, {"done": {"hits": 2}})
-            self.assertIn("error", denied)
-            self.model.experimental_decode.assert_called_once_with(device=True, prefetch=True, fused=True)
-            self.model.close.assert_called_once_with()
-            for operation in (self.model.remote, self.model.attach, self.model.stage, self.model.tokens):
-                operation.assert_not_called()
+        for flag in ("experimental_metal", "adaptive_metal"):
+            for change in (dict(op="generate", experimental_metal=False, prompt=[1], limit=2),
+                           dict(op="generate", adaptive_metal=True, prompt=[1], limit=2),
+                           dict(op="remote", layer=0), dict(op="stage", layer=0, layers=1), dict(op="attach", layer=0)):
+                self.backend.reset_mock()
+                channel = io.BytesIO()
+                requests = [start | {flag: True}, dict(op="expert_cache_stats"), change]
+                run(channel, io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in requests)))
+                opened, stats, denied = map(json.loads, channel.getvalue().splitlines())
+                self.assertIs(opened["done"], True)
+                self.assertEqual(stats, {"done": {"hits": 2}})
+                self.assertIn("error", denied)
+                if flag == "adaptive_metal":
+                    self.model.adaptive_decode.assert_called_once_with()
+                    self.model.experimental_decode.assert_not_called()
+                else:
+                    self.model.experimental_decode.assert_called_once_with(device=True, prefetch=True, fused=True)
+                    self.model.adaptive_decode.assert_not_called()
+                self.model.close.assert_called_once_with()
+                for operation in (self.model.remote, self.model.attach, self.model.stage, self.model.tokens):
+                    operation.assert_not_called()
 
 
 class GenerationTest(unittest.TestCase):

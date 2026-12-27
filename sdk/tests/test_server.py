@@ -219,11 +219,12 @@ class ServerCacheOptions(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(), expected)
 
-    def test_http_cannot_enable_or_disable_experimental_metal(self):
+    def test_http_cannot_enable_or_disable_metal_modes(self):
         for chat, data in ((False, dict(prompt="test")), (True, dict(messages=[dict(role="user", content="test")]))):
-            for value in (True, False):
-                with self.assertRaises(ValueError):
-                    _input(dict(data, experimental_metal=value), chat, True)
+            for key in ("experimental_metal", "adaptive_metal"):
+                for value in (True, False):
+                    with self.assertRaises(ValueError):
+                        _input(data | {key: value}, chat, True)
 
     @patch("ramo.server.Runtime")
     @patch("ramo.server.Client")
@@ -236,13 +237,19 @@ class ServerCacheOptions(unittest.TestCase):
             cache + ["--backend", "llama"], stream + ["--expert-cache-mib", "1"],
             stream + ["--expert-cache-mib", "65537"], cache + ["--resident-layers", "1"],
             stream + ["--experimental-metal"],
+            stream + ["--adaptive-metal"],
             cache + ["--experimental-metal", "--auto-stage", "1", "--link", "test",
+                     "--share-weights", "--share-activations"],
+            cache + ["--adaptive-metal", "--auto-stage", "1", "--link", "test",
                      "--share-weights", "--share-activations"],
             cache + ["--auto-stage", "1", "--resident-layers", "10", "--link", "test",
                      "--share-weights", "--share-activations"],
         ):
             with self.subTest(options=options):
                 self.run_cli(options, 1)
+        with self.assertRaises(SystemExit) as exc:
+            self.run_cli(cache + ["--adaptive-metal", "--experimental-metal"], 1)
+        self.assertEqual(exc.exception.code, 2)
         model.assert_not_called()
         client.assert_not_called()
         runtime.assert_not_called()
@@ -260,8 +267,14 @@ class ServerCacheOptions(unittest.TestCase):
         self.assertTrue(runtime.call_args.kwargs["expert_cache"])
         runtime.return_value.__enter__.return_value.run.assert_called_once()
         self.assertNotIn("experimental_metal", model.call_args.kwargs)
+        self.assertNotIn("adaptive_metal", model.call_args.kwargs)
         self.run_cli(cache + ["--experimental-metal"], 0)
         self.assertIs(model.call_args.kwargs["experimental_metal"], True)
+        self.assertNotIn("adaptive_metal", model.call_args.kwargs)
+        self.run_cli(cache + ["--adaptive-metal", "--adaptive-cache"], 0)
+        self.assertIs(model.call_args.kwargs["adaptive_metal"], True)
+        self.assertIs(model.call_args.kwargs["adaptive_cache"], True)
+        self.assertNotIn("experimental_metal", model.call_args.kwargs)
         self.run_cli([], 0, model_type="qwen3")
         self.assertNotIn("expert_cache_mib", model.call_args.kwargs)
         self.assertNotIn("async_experts", model.call_args.kwargs)

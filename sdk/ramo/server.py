@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .client import Client, RamoError
 from .expert_trial import _auto_options, _check_auto, _choose, _request, _terms
-from .model import LocalModel
+from .model import LocalModel, _metal_options
 
 
 def _json(obj):
@@ -289,8 +289,11 @@ def configure_streaming(parser):
                         help="Overlap expert loading and computation with a positive --expert-cache-mib budget")
     parser.add_argument("--adaptive-cache", action="store_true",
                         help="Adjust local MLX memory between prompts, up to --expert-cache-mib")
-    parser.add_argument("--experimental-metal", action="store_true",
-                        help="Enable experimental Metal decoding for local cached MLX at startup")
+    metal = parser.add_mutually_exclusive_group()
+    metal.add_argument("--experimental-metal", action="store_true",
+                       help="Enable experimental Metal decoding for local cached MLX at startup")
+    metal.add_argument("--adaptive-metal", action="store_true",
+                       help="Choose Metal decoding automatically for local cached MLX with bounded token verification")
 
 
 def local_cache_options(args, *, sharing):
@@ -298,9 +301,11 @@ def local_cache_options(args, *, sharing):
     size = args.expert_cache_mib
     adaptive = getattr(args, "adaptive_cache", False)
     experimental = getattr(args, "experimental_metal", False)
+    adaptive_metal = getattr(args, "adaptive_metal", False)
     if size == 0:
-        if experimental:
-            raise ValueError("--experimental-metal requires a positive --expert-cache-mib budget.")
+        if experimental or adaptive_metal:
+            flag = "--adaptive-metal" if adaptive_metal else "--experimental-metal"
+            raise ValueError(f"{flag} requires a positive --expert-cache-mib budget.")
         if adaptive:
             raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")
         if args.async_experts:
@@ -315,8 +320,7 @@ def local_cache_options(args, *, sharing):
     options = dict(expert_cache_mib=size, async_experts=args.async_experts)
     if adaptive:
         options["adaptive_cache"] = True
-    if experimental:
-        options["experimental_metal"] = True
+    options.update(_metal_options(size, experimental, adaptive_metal))
     return options
 
 
