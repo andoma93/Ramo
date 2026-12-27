@@ -15,14 +15,16 @@ private struct Fingerprint: View {
             Text(verbatim: grouped).font(.system(.body, design: .monospaced))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(title) fingerprint"))
+        .accessibilityValue(Text(verbatim: grouped))
     }
 }
 
 private struct Limits: View {
     @Binding var mib: String
     @Binding var seconds: String
-    let maxMiB, maxSeconds: Int
+    let minMiB, maxMiB, maxSeconds: Int
 
     var body: some View {
         HStack(spacing: 8) {
@@ -34,15 +36,38 @@ private struct Limits: View {
             TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
             Text("sec")
         }
-        Text("Up to \(maxMiB) MiB for \(maxSeconds) seconds.")
+        Text(maxMiB < minMiB ? "This workload exceeds your sharing limit." :
+                "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
             .font(.callout).foregroundStyle(.secondary)
     }
 }
 
 private extension String {
-    func within(_ maximum: Int) -> Int? {
-        guard utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(self), n > 0, n <= maximum else { return nil }
+    func within(_ maximum: Int, minimum: Int = 1) -> Int? {
+        guard utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(self), n >= minimum, n <= maximum else { return nil }
         return n
+    }
+}
+
+private struct ComputeChecks: View {
+    @Binding var permissions: ComputeConsent
+    let requester: Bool
+    let adaptive: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(requester ? "Use CPU time on this Mac and the provider" : "Allow CPU use on this Mac", isOn: $permissions.cpu)
+            Toggle("Run Ramo Mini MoE v1 with synthetic inputs", isOn: $permissions.model)
+            if requester || adaptive {
+                Toggle(requester ? "Allow adaptive placement (optional)" : "Allow adaptive placement",
+                       isOn: $permissions.adaptive)
+            }
+            Text(requester ? "Adaptive placement can move work between the two CPUs. GPU access is disabled." :
+                    (adaptive ? "This request requires moving work between CPUs. Decline to keep it off. GPU access is disabled." :
+                                "Only the built-in benchmark runs. GPU access is disabled."))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .toggleStyle(.checkbox)
     }
 }
 
@@ -52,6 +77,8 @@ struct SessionCard: View {
     let session: Session
     let incoming: Bool
     @State private var compared = false
+    @State private var permissions = ComputeConsent()
+    @State private var repetitions = 3
     @State private var mib: String
     @State private var seconds: String
 
@@ -65,7 +92,7 @@ struct SessionCard: View {
 
     private var pending: Bool { incoming && session.state == "pending" }
     private var verify: Bool { !incoming && session.state == "verify" }
-    private var granted: Bool { ["active", "testing"].contains(session.state) }
+    private var granted: Bool { session.granted }
     private var title: String {
         switch session.state {
         case "pending": "Pending · Incoming request"
@@ -85,8 +112,12 @@ struct SessionCard: View {
                 Spacer()
                 Text("\(session.remaining) sec left").monospacedDigit().foregroundStyle(.secondary)
             }
+            if !incoming {
+                Text(verbatim: model.providerName(session)).fontWeight(.medium).textSelection(.enabled)
+            }
             Text("\(session.mib) MiB · \(session.seconds) seconds · \(model.label(session.route))")
                 .fontWeight(.medium)
+            workloadDetails
             if !session.reason.isEmpty {
                 Text(verbatim: session.reason).textSelection(.enabled).font(.callout).foregroundStyle(.secondary)
             }
@@ -112,18 +143,35 @@ struct SessionCard: View {
                 }
             }
             if granted {
-                Text("\(session.used) bytes in use · \(session.mib) MiB reserved")
-                    .monospacedDigit().font(.callout)
+                if session.workload == .moe {
+                    Text("\(session.mib) MiB compute budget. Process overhead can use additional memory.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("\(session.used) bytes in use · \(session.mib) MiB reserved")
+                        .monospacedDigit().font(.callout)
+                }
                 if session.state == "testing" {
-                    ProgressView("Testing memory · \(session.progress)%", value: Double(session.progress), total: 100)
+                    let task = session.workload == .moe ? "Benchmark" : "Testing memory"
+                    if session.progress == 0 {
+                        ProgressView("\(task) in progress…").controlSize(.small)
+                    } else {
+                        ProgressView("\(task) · \(session.progress)%", value: Double(session.progress), total: 100)
+                    }
+                } else if !incoming && session.workload == .moe {
+                    Stepper("Benchmark repetitions · \(repetitions)", value: $repetitions, in: 1...20)
+                        .monospacedDigit()
                 }
                 if !session.result.isEmpty {
                     Text(verbatim: session.result).textSelection(.enabled)
                 }
             }
             if pending {
-                Limits(mib: $mib, seconds: $seconds,
+                Limits(mib: $mib, seconds: $seconds, minMiB: session.workload.minimumMiB,
                        maxMiB: min(session.mib, model.snapshot?.limit ?? 0), maxSeconds: session.seconds)
+            }
+            if (verify && !model.canConfirm(session)) ||
+                (!incoming && session.state == "offer" && !model.canAccept(session)) {
+                Text("The review no longer matches your request. Cancel and try again.").foregroundStyle(.secondary)
             }
             Divider()
             actions
@@ -133,8 +181,28 @@ struct SessionCard: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    @ViewBuilder private var workloadDetails: some View {
+        switch session.workload {
+        case .memory:
+            Label(Workload.memory.title, systemImage: "memorychip").font(.callout)
+        case .blocks:
+            Label(Workload.blocks.title, systemImage: "shippingbox").fontWeight(.medium)
+            Text("An app on the other computer can store, read and release its own data in this grant. Only approve trusted applications.")
+                .font(.callout).foregroundStyle(.secondary)
+        case .moe:
+            if pending {
+                ComputeChecks(permissions: $permissions, requester: false, adaptive: session.adaptive)
+            } else {
+                Label(Workload.moe.title, systemImage: "cpu").fontWeight(.medium)
+                Text(session.adaptive ? "CPU only · Synthetic inputs · Adaptive placement" :
+                                        "CPU only · Synthetic inputs · Fixed placement")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var actions: some View {
-        let amount = mib.within(min(session.mib, model.snapshot?.limit ?? 0))
+        let amount = mib.within(min(session.mib, model.snapshot?.limit ?? 0), minimum: session.workload.minimumMiB)
         let duration = seconds.within(session.seconds)
         let reduced = amount != session.mib || duration != session.seconds
         let mustCompare = !session.known && !compared
@@ -146,26 +214,31 @@ struct SessionCard: View {
             Spacer()
             if granted {
                 Button(incoming ? "Stop sharing" : "Stop borrowing") { model.close(session) }
-                if !incoming {
-                    Button("Test memory") { model.test(session) }
-                        .buttonStyle(.borderedProminent).disabled(session.state != "active")
-                        .help("Write, read and verify synthetic data across this grant")
+                if !incoming && session.workload != .blocks {
+                    Button(session.workload == .moe ? "Run benchmark" : "Test memory") {
+                        model.test(session, repetitions: repetitions)
+                    }
+                    .buttonStyle(.borderedProminent).disabled(session.state != "active")
+                    .help(session.workload == .moe ? "Run the built-in CPU benchmark" :
+                                                    "Write, read and verify synthetic data across this grant")
                 }
             } else {
                 Button(pending || session.state == "offer" ? "Decline" : "Cancel") { model.close(session) }
                 if pending {
                     Button(reduced ? "Offer less" : "Allow once") {
                         if let amount, let duration {
-                            model.allow(session, mib: amount, seconds: duration, compared: compared)
+                            model.allow(session, mib: amount, seconds: duration, compared: compared, permissions: permissions)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(amount == nil || duration == nil || mustCompare || model.pending == nil)
+                    .disabled(amount == nil || duration == nil || mustCompare || model.pending == nil ||
+                              !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
                     Button("Confirm & request") { model.confirm(session, compared: compared) }
-                        .buttonStyle(.borderedProminent).disabled(mustCompare)
+                        .buttonStyle(.borderedProminent).disabled(mustCompare || !model.canConfirm(session))
                 } else if !incoming && session.state == "offer" {
-                    Button("Accept offer") { model.accept(session) }.buttonStyle(.borderedProminent)
+                    Button("Accept offer") { model.accept(session) }
+                        .buttonStyle(.borderedProminent).disabled(!model.canAccept(session))
                 }
             }
         }
@@ -237,7 +310,7 @@ struct QuotaSheet: View {
                 TextField("Sharing limit in MiB", text: $mib).frame(width: 80)
                 Text("MiB")
             }
-            if model.hasSessions { Text("Changing this limit ends both sessions.") }
+            if model.hasSessions { Text("Changing this limit ends all sessions.") }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -259,6 +332,8 @@ struct RequestSheet: View {
     @State private var selected: String
     @State private var address = ""
     @State private var port = ""
+    @State private var workload = Workload.memory
+    @State private var permissions = ComputeConsent()
     @State private var mib = "256"
     @State private var seconds = "600"
 
@@ -276,9 +351,10 @@ struct RequestSheet: View {
     private var ip: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var validIP: Bool { DiscoveryModel.numeric(ip, on: selected) }
     private var canRequest: Bool {
-        guard model.canRequest, !links.isEmpty, mib.within(1024) != nil, seconds.within(600) != nil else { return false }
+        guard model.canRequest, !links.isEmpty, mib.within(1024, minimum: workload.minimumMiB) != nil,
+              seconds.within(600) != nil, permissions.allows(workload, adaptive: permissions.adaptive) else { return false }
         let hasLink = links.contains { $0.id == selected }
-        if peer != nil { return selected.isEmpty || hasLink }
+        if let peer { return model.canRequest(peer) && (selected.isEmpty || hasLink) }
         return hasLink && validIP && port.within(65535) != nil
     }
 
@@ -319,16 +395,27 @@ struct RequestSheet: View {
                 Text("Enter a port between 1 and 65535.")
             }
             Divider()
-            Limits(mib: $mib, seconds: $seconds, maxMiB: 1024, maxSeconds: 600)
+            Picker("Workload", selection: $workload) {
+                Text("Memory test").tag(Workload.memory)
+                Text("CPU benchmark").tag(Workload.moe)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: workload) { _, _ in permissions = ComputeConsent() }
+            if workload == .moe {
+                ComputeChecks(permissions: $permissions, requester: true, adaptive: false)
+            }
+            Limits(mib: $mib, seconds: $seconds, minMiB: workload.minimumMiB, maxMiB: 1024, maxSeconds: 600)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Review connection") {
                     guard canRequest, let amount = mib.within(1024), let duration = seconds.within(600) else { return }
                     if let peer {
-                        model.request(peer.id, link: selected, mib: amount, seconds: duration)
+                        model.request(peer.id, link: selected, mib: amount, seconds: duration,
+                                      workload: workload, permissions: permissions)
                     } else if let number = port.within(65535) {
-                        model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration)
+                        model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration,
+                                     workload: workload, permissions: permissions)
                     }
                     dismiss()
                 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -255,22 +254,9 @@ func (l *lease) call(h header, b []byte) (response, error) {
 }
 
 func (a *agent) exercise(s *session, block uint64) {
-	if s.data == nil {
-		c, reason, link := a.openData(s)
-		if c == nil {
-			a.end(s, "No verified data route. Request again.")
-			return
-		}
-		context.AfterFunc(s.ctx, func() { c.Close() })
-		a.mu.Lock()
-		if !a.live(s) {
-			a.mu.Unlock()
-			return
-		}
-		s.Reason = reason
-		s.Route = link
-		s.data = c
-		a.mu.Unlock()
+	if s.Workload != "" || a.ensureData(s) != nil {
+		a.end(s, "No verified memory route. Request again.")
+		return
 	}
 	n := s.Mib * MiB
 	l := lease{s.data, n}

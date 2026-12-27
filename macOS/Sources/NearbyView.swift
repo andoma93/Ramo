@@ -45,6 +45,16 @@ struct NearbyView: View {
                         .help("Use an address and port on a selected network")
                     }
                     .padding(22)
+                    if !model.providers.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "memorychip").foregroundStyle(.teal)
+                            Text("\(model.borrowedMiB) MiB granted").fontWeight(.semibold)
+                            Spacer()
+                            Text("\(model.providers.count) of \(DiscoveryModel.providerLimit) provider slots")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        .monospacedDigit().padding(.horizontal, 22).padding(.bottom, 12)
+                    }
                     if !model.notice.isEmpty {
                         Label(model.notice, systemImage: "info.circle")
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -61,11 +71,11 @@ struct NearbyView: View {
                             LazyVStack(alignment: .leading, spacing: 14) {
                                 if let session = model.snapshot?.incoming {
                                     SessionCard(model: model, session: session, incoming: true)
-                                        .id(session.id + session.fingerprint + session.state)
+                                        .id(session.reviewKey)
                                 }
-                                if let session = model.snapshot?.outgoing {
+                                ForEach(model.providers.sorted { !$0.granted && $1.granted }) { session in
                                     SessionCard(model: model, session: session, incoming: false)
-                                        .id(session.id + session.fingerprint + session.state)
+                                        .id(session.reviewKey)
                                 }
                                 ForEach(model.peers) { peer in
                                     peerCard(peer)
@@ -76,13 +86,19 @@ struct NearbyView: View {
                         }
                     }
                     Divider()
-                    Label("Use synthetic data only. Each new request needs your approval.", systemImage: "lock")
+                    Label("Approve each request separately. Keep sensitive data off shared devices.", systemImage: "lock")
                         .foregroundStyle(.secondary).font(.callout)
                         .padding(.horizontal, 22).padding(.vertical, 14)
                 }
+                .onChange(of: model.providers.map(\.reviewKey)) { old, current in
+                    guard model.pending == nil, let review = current.first(where: {
+                        ["verify", "offer"].contains($0.state) && !old.contains($0)
+                    }) else { return }
+                    proxy.scrollTo(review, anchor: .top)
+                }
                 .onChange(of: model.review) { _, _ in
                     panel = nil
-                    if let s = model.pending { proxy.scrollTo(s.id + s.fingerprint + s.state, anchor: .top) }
+                    if let s = model.pending { proxy.scrollTo(s.reviewKey, anchor: .top) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -136,7 +152,7 @@ struct NearbyView: View {
                 }
             }
             .buttonStyle(.borderless).disabled(!model.ready)
-            Text(model.hasSessions ? "Changing network settings or the limit ends both sessions." :
+            Text(model.hasSessions ? "Changing network settings or the limit ends every session." :
                     "Offering makes this Mac visible on selected networks.")
                 .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
             if model.offering && model.notificationWarning {
@@ -175,7 +191,7 @@ struct NearbyView: View {
             if model.hasSessions || model.browsing || model.offering {
                 Button("Stop all & disconnect", role: .destructive) { model.reset() }
                     .frame(maxWidth: .infinity)
-                    .help("End both sessions and deselect every network")
+                    .help("End all sessions and deselect every network")
             } else {
                 Text("Select only networks you trust.").foregroundStyle(.secondary).font(.callout)
             }
@@ -221,7 +237,7 @@ struct NearbyView: View {
             }
             Spacer()
             Button("Request…") { panel = .request(peer) }
-                .disabled(!model.canRequest || !peer.available || !peer.compatible || peer.links.isEmpty)
+                .disabled(!model.canRequest(peer))
         }
         .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))

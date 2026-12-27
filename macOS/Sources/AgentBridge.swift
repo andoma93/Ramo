@@ -19,17 +19,77 @@ struct DeviceInfo: Decodable, Identifiable {
     var id: String { fingerprint }
 }
 
+enum Workload: String, Codable {
+    case memory = ""
+    case blocks
+    case moe
+
+    var minimumMiB: Int { self == .moe ? 16 : 1 }
+
+    var title: String {
+        switch self {
+        case .memory: "Synthetic memory test"
+        case .blocks: "Application data · SDK"
+        case .moe: "Ramo Mini MoE v1"
+        }
+    }
+
+    var notificationTitle: String {
+        switch self {
+        case .memory: "Memory request"
+        case .blocks: "Application data storage request"
+        case .moe: "CPU benchmark request"
+        }
+    }
+}
+
+struct ComputeConsent: Equatable {
+    var cpu = false
+    var model = false
+    var adaptive = false
+
+    func allows(_ workload: Workload, adaptive: Bool) -> Bool {
+        guard workload == .moe else { return self == ComputeConsent() && !adaptive }
+        return cpu && model && self.adaptive == adaptive
+    }
+}
+
 struct Session: Decodable, Identifiable {
     let id, state, fingerprint: String
     let known: Bool
     let mib, seconds, remaining, used, progress: Int
     let route, reason, result: String
+    let workload: Workload
+    let adaptive: Bool
+    let peer: String
 
-    // A view or notification may still refer to the previous request.
-    func matches(_ other: Session?) -> Bool {
-        guard let other else { return false }
-        return id == other.id && state == other.state && fingerprint == other.fingerprint &&
-            known == other.known && mib == other.mib && seconds == other.seconds && route == other.route
+    var granted: Bool { state == "active" || state == "testing" }
+
+    // Consent survives progress and countdown updates. Any change to the terms
+    // also replaces the SwiftUI card, clearing its identity and permission checks.
+    struct ReviewKey: Hashable {
+        let id, state, fingerprint, peer, route: String
+        let mib, seconds: Int
+        let known, adaptive: Bool
+        let workload: Workload
+    }
+
+    var reviewKey: ReviewKey {
+        ReviewKey(id: id, state: state, fingerprint: fingerprint, peer: peer, route: route,
+                  mib: mib, seconds: seconds, known: known, adaptive: adaptive, workload: workload)
+    }
+
+    func matches(_ other: Session?) -> Bool { reviewKey == other?.reviewKey }
+
+    var notificationBody: String {
+        let terms = "\(mib) MiB for \(seconds) seconds"
+        switch workload {
+        case .memory: return "A nearby computer requested \(terms)."
+        case .blocks: return "An app wants to store application data on this Mac using \(terms)."
+        case .moe:
+            return adaptive ? "A synthetic CPU benchmark requests adaptive placement and \(terms)." :
+                              "A synthetic CPU benchmark requests \(terms)."
+        }
     }
 }
 
@@ -42,9 +102,10 @@ struct Snapshot: Decodable {
     let peers: [PeerInfo]
     let known: [DeviceInfo]
     let notice: String
-    let incoming, outgoing: Session?
+    let incoming: Session?
+    let outgoings: [Session]
 
-    var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoing == nil }
+    var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty }
 }
 
 struct AgentCommand: Encodable {
@@ -61,6 +122,11 @@ struct AgentCommand: Encodable {
     var mib: Int?
     var seconds: Int?
     var fingerprint: String?
+    var workload: Workload?
+    var cpu: Bool?
+    var model: Bool?
+    var adaptive: Bool?
+    var repetitions: Int?
 }
 
 @MainActor

@@ -95,7 +95,7 @@ func TestOneIncomingRequest(t *testing.T) {
 	r := provide(t, b)
 	in := review(t, a, b, r, 1)
 	c.mu.Lock()
-	c.startReviewLocked([]route{r}, 1, 30)
+	c.startReviewLocked([]route{r}, command{Mib: 1, Seconds: 30})
 	c.mu.Unlock()
 	out := waitFor(t, c, func(v screen) bool { return v.Outgoing != nil }).Outgoing
 	c.action(command{Op: "confirm", Id: out.Id})

@@ -16,12 +16,17 @@ import (
 const serviceType = "_ramo._tcp"
 
 type network struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	listeners []net.Listener
 	listening string
 	iface     net.Interface
 	prefixes  []netip.Prefix
 	port      int
 }
 type route struct {
+	// Each selection has its own lifetime, even when the OS reuses an interface name.
+	scope  context.Context
 	link   string
 	index  int
 	source netip.Addr
@@ -87,7 +92,7 @@ func (n *network) find(ip netip.Addr, port int, run string) (route, bool) {
 				}
 			}
 			id := n.iface.Name
-			return route{id, n.iface.Index, scoped(p.Addr(), id), netip.AddrPortFrom(scoped(ip, id), uint16(port)), run}, true
+			return route{n.ctx, id, n.iface.Index, scoped(p.Addr(), id), netip.AddrPortFrom(scoped(ip, id), uint16(port)), run}, true
 		}
 	}
 	return route{}, false
@@ -106,38 +111,75 @@ func (r route) dial(ctx context.Context) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", r.target.String())
 }
 
+func (n *network) stop() {
+	if n.cancel != nil {
+		n.cancel()
+		n.ctx, n.cancel = nil, nil
+	}
+	for _, listener := range n.listeners {
+		listener.Close()
+	}
+	n.listeners = nil
+	n.port, n.listening = 0, ""
+}
+
 func (a *agent) refreshLocked() {
-	next := inventory()
+	a.reconcileLocked(inventory())
+}
+
+func (a *agent) reconcileLocked(next map[string]*network) {
 	for id := range a.enabled {
 		old, n := a.links[id], next[id]
-		if old == nil || n == nil || old.iface.Index != n.iface.Index || !slices.Equal(old.prefixes, n.prefixes) {
-			a.resetLocked("Network changed. Select a trusted link again.")
-			break
+		if old != nil && n != nil && old.iface.Index == n.iface.Index && slices.Equal(old.prefixes, n.prefixes) {
+			next[id] = old
+			continue
 		}
-		n.port, n.listening = old.port, old.listening
+		if old != nil {
+			old.stop()
+		}
+		delete(a.enabled, id)
+		if a.connecting != nil {
+			a.connecting()
+			a.connecting = nil
+		}
+		for _, peer := range a.candidates {
+			for r := range peer.routes {
+				if r.link == id {
+					delete(peer.routes, r)
+				}
+			}
+		}
+		reason := "Network changed. " + id + " was deselected."
+		for _, s := range append([]*session{a.in}, a.out...) {
+			if s != nil && (s.controlLink == id || s.Route == id) {
+				a.endLocked(s, reason)
+			}
+		}
+		a.notice = reason
+		if len(a.enabled) == 0 {
+			a.browse, a.offer = false, false
+			a.candidates = make(map[string]*candidate)
+		}
 	}
 	a.links = next
 }
+
 func (a *agent) resetLocked(reason string) {
-	a.networkCancel()
 	if a.connecting != nil {
 		a.connecting()
 		a.connecting = nil
 	}
-	for _, l := range a.listeners {
-		l.Close()
-	}
-	a.listeners = nil
 	for _, l := range a.links {
-		l.port = 0
-		l.listening = ""
+		l.stop()
 	}
 	a.enabled = make(map[string]bool)
 	a.browse = false
 	a.offer = false
 	a.candidates = make(map[string]*candidate)
 	a.endLocked(a.in, reason)
-	a.endLocked(a.out, reason)
+	for len(a.out) > 0 {
+		a.endLocked(a.out[len(a.out)-1], reason)
+	}
 	a.notice = reason
 }
 
@@ -155,10 +197,10 @@ func (a *agent) configureLocked(c command) {
 	if len(a.enabled) == 0 {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.networkCancel = cancel
 	a.browse, a.offer, a.notice = c.Browse, c.Offer, ""
 	for id := range a.enabled {
+		ctx, cancel := context.WithCancel(context.Background())
+		a.links[id].ctx, a.links[id].cancel = ctx, cancel
 		n := *a.links[id]
 		if a.browse {
 			for _, v := range []mdns.IPType{mdns.IPv4, mdns.IPv6} {
@@ -180,7 +222,7 @@ func (a *agent) configureLocked(c command) {
 			}
 			n.port = l.Addr().(*net.TCPAddr).Port
 			ips = append(ips, p.Addr().String())
-			a.listeners = append(a.listeners, l)
+			a.links[id].listeners = append(a.links[id].listeners, l)
 			go a.listen(ctx, l, n)
 		}
 		a.links[id].port = n.port
@@ -203,7 +245,7 @@ func (a *agent) discoveryError(ctx context.Context) {
 	}
 }
 func (a *agent) announce(ctx context.Context, n network, ips []string) {
-	srv, e := mdns.RegisterProxy(alias(a.run), serviceType, "local", n.port, "ramo-"+strings.ToLower(a.run), ips, []string{"v=2", "run=" + a.run}, []net.Interface{n.iface}, mdns.TTL(12))
+	srv, e := mdns.RegisterProxy(alias(a.run), serviceType, "local", n.port, "ramo-"+strings.ToLower(a.run), ips, []string{"v=3", "run=" + a.run}, []net.Interface{n.iface}, mdns.TTL(12))
 	if e != nil {
 		a.discoveryError(ctx)
 		return
@@ -256,7 +298,7 @@ func (a *agent) recordLocked(n network, v *mdns.ServiceEntry) {
 			version = strings.TrimPrefix(s, "v=")
 		}
 	}
-	if run == a.run || !validID(run, 32) || version != "2" {
+	if run == a.run || !validID(run, 32) || version != "3" {
 		return
 	}
 	for _, ip := range append(slices.Clone(v.AddrIPv4), v.AddrIPv6...) {

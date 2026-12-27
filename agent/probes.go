@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"time"
 )
 
@@ -35,6 +37,8 @@ func (a *agent) measure(s *session, r route) *score {
 		return nil
 	}
 	defer c.Close()
+	stop := context.AfterFunc(r.scope, func() { c.NetConn().Close() })
+	defer stop()
 	if send(c, packet{Op: "probe", Id: s.wire, Run: r.run}) != nil {
 		return nil
 	}
@@ -68,43 +72,64 @@ func (a *agent) measure(s *session, r route) *score {
 	m.jitter = high - low
 	return &m
 }
-func (a *agent) openData(s *session) (net.Conn, string, string) {
-	var best *score
-	tested := 0
+
+// Small inference calls wait on each round trip. Penalize variable delay
+// by adding the measured spread. Large memory transfers favor bandwidth.
+func (m score) betterThan(other score, workload string) bool {
+	left, right := m.delay+m.jitter, other.delay+other.jitter
+	if workload == "moe" && left != right {
+		return left < right
+	}
+	if m.speed != other.speed {
+		return m.speed > other.speed
+	}
+	return left < right
+}
+
+func (a *agent) openData(s *session) (net.Conn, string, route) {
+	var scores []score
 	for _, r := range s.routes {
 		if s.ctx.Err() != nil {
-			return nil, "", ""
+			return nil, "", route{}
 		}
-		m := a.measure(s, r)
-		if m == nil {
-			continue
-		}
-		tested++
-		if best == nil || m.speed > best.speed {
-			best = m
+		if m := a.measure(s, r); m != nil {
+			scores = append(scores, *m)
 		}
 	}
-	if best == nil {
-		return nil, "", ""
+	// A faster link can disappear while a slower one is being measured.
+	scores = slices.DeleteFunc(scores, func(m score) bool { return m.route.scope.Err() != nil })
+	if len(scores) == 0 {
+		return nil, "", route{}
+	}
+	best := scores[0]
+	for _, m := range scores[1:] {
+		if m.betterThan(best, s.Workload) {
+			best = m
+		}
 	}
 	r := best.route
 	c, _, e := a.connect(s.ctx, r, s.Fingerprint)
 	if e != nil {
-		return nil, "", ""
+		return nil, "", route{}
 	}
+	stop := context.AfterFunc(r.scope, func() { c.NetConn().Close() })
+	defer stop()
 	if send(c, packet{Op: "data", Id: s.wire, Run: r.run}) != nil {
 		c.Close()
-		return nil, "", ""
+		return nil, "", route{}
 	}
 	p, e := receive(c)
-	if e != nil || p.Op != "data" {
+	if e != nil || p.Op != "data" || r.scope.Err() != nil {
 		c.Close()
-		return nil, "", ""
+		return nil, "", route{}
 	}
 	reason := "Only measured link"
-	if tested > 1 {
-		reason = fmt.Sprintf("Fastest of %d links", tested)
+	if len(scores) > 1 {
+		reason = fmt.Sprintf("Highest throughput of %d links", len(scores))
+		if s.Workload == "moe" {
+			reason = fmt.Sprintf("Lowest RTT plus spread of %d links", len(scores))
+		}
 	}
 	reason += fmt.Sprintf(" · %.1f MiB/s probe · %.2f ms RTT · %.2f ms spread", best.speed, float64(best.delay)/1e6, float64(best.jitter)/1e6)
-	return c, reason, r.link
+	return c, reason, r
 }

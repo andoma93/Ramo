@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -29,36 +30,39 @@ type agent struct {
 	links          map[string]*network
 	enabled        map[string]bool
 	candidates     map[string]*candidate
-	listeners      []net.Listener
-	networkCancel  context.CancelFunc
 	slots          chan struct{}
 	browse, offer  bool
 	limit          int
 	notice, worker string
-	in, out        *session
+	in             *session
+	out            []*session
+	ended          map[string]string
+	order          []string
 	connecting     context.CancelFunc
 	updates        chan struct{}
 	lastPrompt     time.Time
 }
 type session struct {
 	sessionView
-	ctx       context.Context
-	cancel    context.CancelFunc
-	deadline  time.Time
-	wire      string // Local notification IDs are independent of peer-chosen IDs.
-	routes    []route
-	send      chan packet
-	worker    *worker
-	attempts  int
-	attached  bool
-	accepted  bool
-	nextBlock uint64
-	data      net.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	deadline    time.Time
+	wire        string // Local notification IDs are independent of peer-chosen IDs.
+	controlLink string // The data channel may later choose another link.
+	routes      []route
+	send        chan packet
+	worker      *worker
+	attempts    int
+	attached    bool
+	accepted    bool
+	nextBlock   uint64
+	data        net.Conn
+	compute     *engine
 }
 
 func newAgent(me *identity, path string) *agent {
-	a := &agent{me: me, run: randomID(), known: me.peers(), links: inventory(), limit: 1024, networkCancel: func() {},
-		worker: path, updates: make(chan struct{}, 1), slots: make(chan struct{}, 16)}
+	a := &agent{me: me, run: randomID(), known: me.peers(), links: inventory(), limit: 1024,
+		worker: path, ended: make(map[string]string), updates: make(chan struct{}, 1), slots: make(chan struct{}, 16)}
 	a.resetLocked("")
 	if a.known == nil {
 		a.notice = "Cannot read local pairing decisions. Sharing is disabled."
@@ -75,21 +79,28 @@ func (a *agent) newSession(pin, link string, mib, seconds int) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	_, known := a.known[pin]
 	return &session{sessionView: sessionView{Id: randomID(), Fingerprint: pin, Known: known, Route: link, Mib: mib, Seconds: seconds},
-		ctx: ctx, cancel: cancel, deadline: time.Now().Add(reviewTime), send: make(chan packet, 4)}
+		ctx: ctx, cancel: cancel, controlLink: link, deadline: time.Now().Add(reviewTime), send: make(chan packet, 4)}
 }
 func (a *agent) live(s *session) bool {
-	return s != nil && (s == a.in || s == a.out) && s.ctx.Err() == nil && time.Now().Before(s.deadline)
+	return s != nil && (s == a.in || slices.Contains(a.out, s)) && s.ctx.Err() == nil && time.Now().Before(s.deadline)
 }
 func (a *agent) endLocked(s *session, reason string) {
-	if s == nil || (s != a.in && s != a.out) {
+	if s == nil || (s != a.in && !slices.Contains(a.out, s)) {
 		return
 	}
 	if s == a.in {
 		a.in = nil
 	} else {
-		a.out = nil
+		index := slices.Index(a.out, s)
+		a.out = slices.Delete(a.out, index, index+1)
 	}
 	s.cancel()
+	if len(a.order) >= 32 {
+		delete(a.ended, a.order[0])
+		a.order = a.order[1:]
+	}
+	a.ended[s.Id] = reason
+	a.order = append(a.order, s.Id)
 	a.notice = reason
 	a.changed()
 }
@@ -151,14 +162,22 @@ func (a *agent) snapshot() screen {
 		u.Remaining = max(0, int(math.Ceil(time.Until(s.deadline).Seconds())))
 		return &u
 	}
-	v.Incoming, v.Outgoing = view(a.in), view(a.out)
+	v.Incoming = view(a.in)
+	v.Outgoings = make([]sessionView, 0, len(a.out))
+	for _, s := range a.out {
+		v.Outgoings = append(v.Outgoings, *view(s))
+	}
+	if len(v.Outgoings) > 0 {
+		v.Outgoing = &v.Outgoings[0]
+	}
+	v.Ended = maps.Clone(a.ended)
 	return v
 }
 func (a *agent) tick() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.refreshLocked()
-	for _, s := range []*session{a.in, a.out} {
+	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
 			a.endLocked(s, "Time expired. Request again.")
 		}
@@ -188,7 +207,7 @@ func (a *agent) action(c command) {
 		if !validID(c.Fingerprint, 64) {
 			return
 		}
-		for _, s := range []*session{a.in, a.out} {
+		for _, s := range append([]*session{a.in}, a.out...) {
 			if s != nil && s.Fingerprint == c.Fingerprint {
 				a.endLocked(s, "Device removed. Access ended.")
 			}
@@ -203,8 +222,8 @@ func (a *agent) action(c command) {
 		}
 		return
 	case "request", "manual":
-		if a.out != nil || a.connecting != nil {
-			a.notice = "Finish the current request first."
+		if len(a.out) >= 8 || a.connecting != nil {
+			a.notice = "Wait for the connection check or close a provider. The limit is eight."
 			return
 		}
 		if c.Mib == 0 {
@@ -217,15 +236,19 @@ func (a *agent) action(c command) {
 			a.notice = "Choose 1–1024 MiB and 1–600 seconds."
 			return
 		}
+		if !c.permits(c.Workload, c.Adaptive, c.Mib) {
+			a.notice = "Unsupported workload or missing model and CPU consent."
+			return
+		}
 		routes := a.routesLocked(c)
 		if len(routes) == 0 {
 			a.notice = "Select an available private address and port on an enabled local link."
 			return
 		}
-		a.startReviewLocked(routes, c.Mib, c.Seconds)
+		a.startReviewLocked(routes, c)
 		return
 	}
-	s := a.out
+	s := a.outgoingLocked(c.Id)
 	if a.in != nil && a.in.Id == c.Id {
 		s = a.in
 	}
@@ -233,31 +256,47 @@ func (a *agent) action(c command) {
 		a.notice = "This request is no longer available."
 		return
 	}
+	if c.Op == "confirm" || c.Op == "allow" || c.Op == "accept" {
+		if !c.permits(s.Workload, s.Adaptive, s.Mib) {
+			a.notice = "Check this workload and explicitly approve its permissions."
+			return
+		}
+	}
 	switch {
 	case c.Op == "close":
 		a.endLocked(s, "Access ended by the owner.")
-	case c.Op == "confirm" && s == a.out && s.State == "verify":
+	case c.Op == "confirm" && s != a.in && s.State == "verify":
 		s.State = "waiting"
 		s.deadline = time.Now().Add(reviewTime)
 		go a.request(s)
 	case c.Op == "allow" && s == a.in && s.State == "pending":
-		if !validTerms(c.Mib, c.Seconds) || c.Mib > s.Mib || c.Seconds > s.Seconds || c.Mib > a.limit {
+		if !validTerms(c.Mib, c.Seconds) || !validWork(s.Workload, s.Adaptive, c.Mib) || c.Mib > s.Mib || c.Seconds > s.Seconds || c.Mib > a.limit {
 			a.notice = "Choose limits within the request and your local quota."
 			return
 		}
 		s.Mib, s.Seconds = c.Mib, c.Seconds
 		s.State = "waiting"
-		s.send <- packet{Op: "offer", Mib: s.Mib, Seconds: s.Seconds}
-	case c.Op == "accept" && s == a.out && s.State == "offer":
+		s.send <- s.terms("offer")
+	case c.Op == "accept" && s != a.in && s.State == "offer":
 		s.accepted = true
 		s.State = "waiting"
-		s.send <- packet{Op: "accept", Mib: s.Mib, Seconds: s.Seconds}
-	case c.Op == "test" && s == a.out && s.State == "active":
+		s.send <- s.terms("accept")
+	case c.Op == "test" && s != a.in && s.State == "active":
+		if s.Workload == "blocks" || c.Repetitions < 0 || c.Repetitions > 20 {
+			return
+		}
 		s.State = "testing"
 		s.Result = ""
 		s.Progress = 0
-		s.nextBlock++
-		go a.exercise(s, s.nextBlock)
+		if s.Workload == "moe" {
+			if c.Repetitions == 0 {
+				c.Repetitions = 3
+			}
+			go a.demoCompute(s, c.Repetitions)
+		} else {
+			s.nextBlock++
+			go a.exercise(s, s.nextBlock)
+		}
 	}
 }
 
@@ -301,6 +340,30 @@ func main() {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	a := newAgent(device(), filepath.Join(filepath.Dir(path), name))
+	workerPath := filepath.Join(filepath.Dir(path), name)
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--sdk":
+			if len(os.Args) != 2 {
+				os.Exit(2)
+			}
+			newAgent(loadRecord(generate()), workerPath).runSDK(os.Stdin, os.Stdout)
+		case "--inference-worker":
+			os.Exit(childMain(os.Args[2:]))
+		default:
+			os.Exit(2)
+		}
+		return
+	}
+	a := newAgent(device(), workerPath)
 	a.runDesktop(os.Stdin, os.Stdout)
+}
+
+func (a *agent) outgoingLocked(id string) *session {
+	for _, s := range a.out {
+		if id == s.Id {
+			return s
+		}
+	}
+	return nil
 }

@@ -62,6 +62,17 @@ def replace_rows(tree, rows):
         tree.see(old)
 
 
+def work_name(session):
+    return {"": "Synthetic memory test", "blocks": "SDK application data",
+            "moe": "Ramo Mini MoE v1 · CPU only"}[session.get("workload", "")]
+
+
+def providers(state):
+    if "outgoings" in state:
+        return state["outgoings"]
+    return [state["outgoing"]] if state.get("outgoing") else []
+
+
 class SessionPane:
     def __init__(self, app, page, incoming):
         self.app, self.page, self.incoming = app, page, incoming
@@ -69,7 +80,7 @@ class SessionPane:
 
     def render(self, session, limit):
         fields = ("id", "state", "fingerprint", "known", "mib", "seconds")
-        signature = tuple(session[k] for k in fields) if session else ()
+        signature = tuple(session[k] for k in fields) + (work_name(session), session.get("adaptive")) if session else ()
         if signature != self.signature:
             self.signature = signature
             for child in self.page.winfo_children():
@@ -94,8 +105,13 @@ class SessionPane:
         heading = {"pending": "Review incoming request", "verify": "Verify this computer",
                    "waiting": "Waiting for a decision", "offer": "Review reduced offer",
                    "active": "Sharing now" if self.incoming else "Borrowing now",
-                   "testing": "Testing memory"}.get(state, "Session")
+                   "testing": "Running test"}.get(state, "Session")
         line(self.page, heading, "Heading.TLabel")
+        compute = session.get("workload") == "moe"
+        detail = work_name(session)
+        if session.get("adaptive"):
+            detail += " · adaptive"
+        line(self.page, detail, "Quiet.TLabel")
         self.status = line(self.page)
         verified = "Remembered" if session["known"] else "Compare on both screens"
         line(self.page, "Other computer's fingerprint   •   " + verified, "Quiet.TLabel")
@@ -104,6 +120,14 @@ class SessionPane:
         if state in ("verify", "pending") and not session["known"]:
             ttk.Checkbutton(self.page, text="I compared the other computer’s full fingerprint with its screen.",
                             variable=checked).pack(anchor="w", pady=4)
+        checks = {}
+        if compute and state in ("verify", "pending", "offer"):
+            choices = row(self.page)
+            for name, title in (("model", "Use model"), ("cpu", "Use CPU"), ("adaptive", "Move experts")):
+                if name == "adaptive" and not session["adaptive"]:
+                    continue
+                checks[name] = tk.BooleanVar()
+                ttk.Checkbutton(choices, text=title, variable=checks[name]).pack(side="left", padx=(0, 10))
         mib, secs = None, None
         if state == "pending":
             edit = row(self.page)
@@ -113,7 +137,8 @@ class SessionPane:
         def approve(op):
             def send():
                 cmd = decision(op, session, checked.get(), limit,
-                               mib.get() if mib else None, secs.get() if secs else None)
+                               mib.get() if mib else None, secs.get() if secs else None,
+                               **{name: value.get() for name, value in checks.items()})
                 self.app.send(cmd, grant=cmd.get("mib", 0))
             self.app.try_action(send)
 
@@ -125,7 +150,7 @@ class SessionPane:
         elif state == "offer":
             button(actions, "Accept offer", lambda: approve("accept"), "Primary.TButton")
         elif state == "active" and not self.incoming:
-            button(actions, "Test memory", lambda: self.app.send({"op": "test", "id": key}), "Primary.TButton")
+            button(actions, "Run benchmark" if compute else "Test memory", lambda: self.app.send({"op": "test", "id": key}), "Primary.TButton")
         close = "Stop sharing" if self.incoming else "Close session"
         if state in ("pending", "offer"):
             close = "Decline"
@@ -134,8 +159,11 @@ class SessionPane:
         button(actions, close, lambda: self.app.send({"op": "close", "id": key}))
         button(actions, "Block", lambda: self.app.send({"op": "block", "fingerprint": session["fingerprint"]}))
         self.progress = ttk.Progressbar(self.page, maximum=100)
-        if state in ("testing", "active"):
+        if state == "testing":
             self.progress.pack(fill="x", pady=5)
+            if compute:
+                self.progress.configure(mode="indeterminate")
+                self.progress.start()
         self.note = line(self.page, wraplength=480)
 
 
@@ -151,8 +179,8 @@ class Desktop:
         self.ended = False
 
         root.title("Ramo")
-        root.minsize(890, 600)
-        root.geometry("1000x660")
+        root.minsize(930, 690)
+        root.geometry("1050x735")
         root.protocol("WM_DELETE_WINDOW", self.exit)
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -201,7 +229,7 @@ class Desktop:
         prefs = row(left)
         self.limit = field(prefs, "Limit in MiB", 1024)
         button(prefs, "Apply", lambda: self.try_action(self.configure), "Primary.TButton")
-        line(left, "Choose trusted links only. Offering publishes a temporary name. Applying changes ends both sessions.",
+        line(left, "Choose trusted links only. Offering publishes a temporary name. Applying changes ends all sessions.",
              "Quiet.TLabel", wraplength=310)
 
         self.tabs = ttk.Notebook(outer)
@@ -212,7 +240,13 @@ class Desktop:
             self.tabs.add(page, text=label)
             self.pages.append(page)
         self.incoming = SessionPane(self, self.pages[1], True)
-        self.outgoing = SessionPane(self, self.pages[2], False)
+        self.selection = ttk.Combobox(self.pages[2], state="readonly", width=48)
+        self.selection.pack(fill="x", pady=(0, 6))
+        self.selection.bind("<<ComboboxSelected>>", self.show_provider)
+        self.provider_ids = []
+        detail = ttk.Frame(self.pages[2])
+        detail.pack(fill="both", expand=True)
+        self.outgoing = SessionPane(self, detail, False)
         nearby = self.pages[0]
         line(nearby, "Nearby computers", "Heading.TLabel")
         line(nearby, "Names are unverified. Confirm the full fingerprints before sharing.", "Quiet.TLabel", wraplength=465)
@@ -220,6 +254,10 @@ class Desktop:
         terms = row(nearby)
         self.mib = field(terms, "Request MiB", 256)
         self.seconds = field(terms, "Seconds", 600)
+        modes = row(nearby)
+        self.compute, self.adaptive = tk.BooleanVar(), tk.BooleanVar()
+        ttk.Checkbutton(modes, text="Mini MoE v1 on both CPUs", variable=self.compute).pack(side="left")
+        ttk.Checkbutton(modes, text="Adaptive placement", variable=self.adaptive).pack(side="left", padx=12)
         target = row(nearby)
         ttk.Label(target, text="Link").pack(side="left", padx=(0, 6))
         self.route = ttk.Combobox(target, state="readonly", width=15, values=["Automatic"])
@@ -275,10 +313,16 @@ class Desktop:
         self.send(cmd)
 
     def request(self, manual):
-        if self.state.get("outgoing"):
-            raise ValueError("Close the current borrowing session first.")
+        if len(providers(self.state)) >= 8 or self.state.get("connecting"):
+            raise ValueError("Wait for review or close one of the eight providers.")
         route = self.route.get() if self.route.current() > 0 else ""
         cmd = dict(link=route, mib=number(self.mib.get(), 1024), seconds=number(self.seconds.get(), 600))
+        if self.compute.get():
+            if cmd["mib"] < 16:
+                raise ValueError("This model needs at least 16 MiB.")
+            cmd.update(workload="moe", model=True, cpu=True, adaptive=self.adaptive.get())
+        elif self.adaptive.get():
+            raise ValueError("Adaptive placement requires a model and CPU permission.")
         if manual:
             if not route or not self.address.get().strip():
                 raise ValueError("Choose a specific enabled link and enter an IP address.")
@@ -292,6 +336,31 @@ class Desktop:
             cmd.update(op="request", peer=peer["id"])
         if self.send(cmd):
             self.tabs.select(2)
+
+    def show_provider(self, _event=None):
+        sessions = providers(self.state)
+        index = self.selection.current()
+        self.outgoing.render(sessions[index] if 0 <= index < len(sessions) else None, self.state["limit"])
+
+    def render_providers(self):
+        sessions = providers(self.state)
+        previous = self.selection.current()
+        old = self.provider_ids[previous] if 0 <= previous < len(self.provider_ids) else None
+        new_ids = [s["id"] for s in sessions]
+        fresh = [key for key in new_ids if key not in self.provider_ids]
+        focus = fresh[-1] if fresh else old
+        self.provider_ids = new_ids
+        labels = [f"{i + 1} · {s['fingerprint'][:12]} · {s['mib']} MiB · {s['state']}"
+                  for i, s in enumerate(sessions)]
+        self.selection.configure(values=labels)
+        if sessions:
+            self.selection.current(new_ids.index(focus) if focus in new_ids else 0)
+        else:
+            self.selection.set("")
+        self.show_provider()
+        total = sum(s["mib"] for s in sessions
+                    if s["state"] in ("active", "testing") and s.get("workload") != "moe")
+        self.tabs.tab(2, text=f"Borrowing ({len(sessions)}) · {total} MiB" if sessions else "Borrowing")
 
     def show_identity(self, _event=None):
         key = selected(self.known)
@@ -363,11 +432,10 @@ class Desktop:
             )) for p in self.known_rows])
             self.show_identity()
         self.incoming.render(state["incoming"], state["limit"])
-        self.outgoing.render(state["outgoing"], state["limit"])
+        self.render_providers()
         incoming = state["incoming"]
         pending = incoming and incoming["state"] == "pending"
         self.tabs.tab(1, text="Pending (1)" if pending else "Sharing" if incoming else "Pending")
-        self.tabs.tab(2, text="Borrowing (1)" if state["outgoing"] else "Borrowing")
         next_id = incoming["id"] if pending else None
         if self.alert_id != next_id:
             self.clear_alert()
@@ -403,6 +471,8 @@ class Desktop:
         self.agent.close()
         self.summary.configure(text="Agent stopped")
         self.notice.configure(text="The local agent stopped. Close and reopen Ramo.")
+        self.state = {"limit": 0}
+        self.selection.configure(values=[], state="disabled")
         self.incoming.render(None, 0)
         self.outgoing.render(None, 0)
 

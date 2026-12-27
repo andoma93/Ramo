@@ -121,8 +121,8 @@ final class DesktopEvents: NSObject, UNUserNotificationCenterDelegate {
         pendingID = request.id
         let content = UNMutableNotificationContent()
         content.categoryIdentifier = "MemoryRequest"
-        content.title = "Memory request"
-        content.body = "A nearby computer requested \(request.mib) MiB for \(request.seconds) seconds."
+        content.title = request.workload.notificationTitle
+        content.body = request.notificationBody
         content.sound = .default
         center.add(UNNotificationRequest(identifier: request.id, content: content, trigger: nil)) { [weak self] error in
             guard error != nil else { return }

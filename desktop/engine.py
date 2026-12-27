@@ -94,7 +94,7 @@ def fingerprint(value):
                      for j in (0, 32))
 
 
-def decision(op, session, checked, limit, mib=None, seconds=None):
+def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False, cpu=False, adaptive=False):
     if not session or session["state"] != {"confirm": "verify", "allow": "pending", "accept": "offer"}[op]:
         raise ValueError("The request is no longer available.")
     fingerprint(session["fingerprint"])
@@ -104,4 +104,17 @@ def decision(op, session, checked, limit, mib=None, seconds=None):
     if op == "allow":
         command.update(mib=number(mib, min(limit, session["mib"])),
                        seconds=number(seconds, session["seconds"]))
+    workload = session.get("workload", "")
+    if workload not in ("", "moe", "blocks"):
+        raise ValueError("Unknown workload.")
+    if workload:
+        command["workload"] = workload
+    if workload == "moe":
+        if not (model and cpu) or adaptive != session["adaptive"]:
+            raise ValueError("Approve the model, CPU and any requested expert moves separately.")
+        if command.get("mib", session["mib"]) < 16:
+            raise ValueError("This model needs at least 16 MiB.")
+        command.update(model=True, cpu=True, adaptive=adaptive)
+    elif model or cpu or adaptive or session.get("adaptive"):
+        raise ValueError("Memory grants cannot include computation.")
     return command

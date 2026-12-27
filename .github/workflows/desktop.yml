@@ -54,6 +54,13 @@ jobs:
           go-version: '1.27.x'
           cache: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Test the Python SDK
+        run: python -B -m unittest discover -s sdk/tests -v
+
       - name: Test the agent with the release worker
         working-directory: agent
         env:
@@ -68,21 +75,19 @@ jobs:
         run: sh macOS/test.sh
 
       - name: Build the desktop agent
-        if: matrix.archive != ''
         working-directory: agent
         run: go build -trimpath -buildvcs=false -ldflags='-s -w' -o ../dist/ramo-agent${{ matrix.exe }} .
+
+      - name: Run the local CPU model through the SDK
+        working-directory: sdk
+        run: |
+          printf 'yes\nyes\n' | python -B -m ramo --agent ../dist/ramo-agent${{ matrix.exe }} local 1 2 3 | grep -F 'Predictions [26, 30, 15]'
 
       - name: Install Linux display and Tk dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends tk xauth xvfb
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.archive != ''
-        with:
-          python-version: '3.13'
-          architecture: x64
 
       - name: Test the desktop and collect notices
         if: matrix.archive != ''

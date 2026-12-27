@@ -1,16 +1,34 @@
 # Ramo for Linux and Windows
 
-This desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and the supervised `ramo-worker`. Closing the window closes the pipe. A new launch starts with sharing off.
+**Developer preview 0.4.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
+
+The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 
 ## Try it on a trusted network
 
 1. Keep the entire extracted **Ramo** directory together, including `_internal`. Open **Ramo** on Linux or **Ramo.exe** on Windows as an ordinary desktop user.
-2. On each computer, choose a trusted link under **Trusted links**, then click **Toggle selected link**. On the lender, enable **Offer memory** and set a limit in MiB. On the requester, enable **Browse nearby**. Click **Apply** on each. Either machine can do both jobs. Applying changed settings ends both sessions.
-3. In **Nearby**, select the other computer, choose the amount and duration, and click **Request memory**. If discovery is unavailable, choose an enabled link instead of **Automatic**. Enter the other computer's local IP address and port and click **Review**. Select the corresponding link on the other computer to see its address.
+2. On each computer, choose a trusted link under **Trusted links**, then click **Toggle selected link**. On the lender, enable **Offer memory** and set a limit in MiB. On the requester, enable **Browse nearby**. Click **Apply** on each. Either machine can do both jobs. Applying changed settings ends all sessions in the app.
+3. In **Nearby**, select the other computer, choose the amount and duration, leave the CPU and adaptive options off, then click **Request memory**. If discovery is unavailable, choose an enabled link instead of **Automatic**. Enter the other computer's local IP address and port and click **Review**. Select the corresponding link on the other computer to see its address.
 4. In **Borrowing**, compare the entire remote fingerprint with **This computer's fingerprint** on the other screen. Verify the reverse direction as well. If the values differ, cancel. The requester chooses **Confirm and request**. The lender opens **Pending**, verifies the identity and chooses **Allow once** or **Decline**. Reduced limits require **Accept offer** on the requester.
 5. On the requester, use **Test memory** to test the grant. Use synthetic data only. On the lender, use **Sharing → Stop sharing** to end one grant. **Stop all** also turns off discovery and offering. In **Devices**, select a saved record to see the full fingerprint before blocking or forgetting it.
 
 The window always exposes incoming decisions. Linux uses `notify-send` when available. Windows uses a temporary [notification area icon](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-notifyicondataw) for a local alert. Neither alert includes peer details or approves a request. Notifications may be suppressed. The window shows whether the local identity is temporary.
+
+## Use several providers
+
+Leave the first lease open and request a different computer in **Nearby**. In **Borrowing**, use the selector to inspect each provider, its approved amount, remaining time and route. The tab shows the combined memory quota. Each desktop agent can have up to eight outgoing providers and one incoming grant at a time.
+
+For a two-provider check, request 256 MiB from each. Have one owner reduce the offer to 128 MiB. Accept the new limits and check for 384 MiB total. Stop sharing on the second provider and test the first again. Its 256 MiB grant should remain available. A lost interface ends sessions using that link. Changing settings explicitly still resets all sessions.
+
+A request labelled **SDK application data** permits blocks supplied by the calling program. Approve only a trusted requester. Each [Python SDK](../sdk/) client has a fresh temporary fingerprint. The SDK's `demo --providers 2 --partial --hold` keeps test blocks open across checks so you can verify a surviving read after revocation.
+
+## Try the CPU benchmark
+
+1. In **Nearby**, select **Mini MoE v1 on both CPUs** and request at least 16 MiB. Select **Adaptive placement** only if you want to test expert moves. Start the request and compare fingerprints.
+2. On each review screen, inspect the amount, duration and workload. Confirm **Use model** and **Use CPU** separately. If adaptive placement was requested, both owners must also consent to **Move experts**. Decline if you do not want that permission. The requester must accept any reduced terms.
+3. Choose **Run benchmark** on the active provider. Use **Cancel** or **Stop sharing** to end the session. A memory-only grant cannot run a model.
+
+The [synthetic model](../agent/inference/) uses generated weights, eight experts and integer IDs. The experiment compares one pair of CPUs at a time. GPU access is disabled. See the [benchmark notes](../BENCHMARKS.md) for the selection rule and the [separate local backend experiments](../backends/README.md) for MLX and llama.cpp. No trained model is included.
 
 ## Desktop requirements and limits
 
@@ -21,7 +39,7 @@ The window always exposes incoming decisions. Linux uses `notify-send` when avai
 
 ## Run from source
 
-Use Python 3.13 with Tk, Go and Rust. On Linux, install the distribution's Tk support for Python and `libnotify-bin` if you want notifications. Run commands from the repository root. Start the regular desktop build only in a local graphical session.
+Use Python 3.13 with Tk, Go 1.26 or later and Rust. On Linux, install the distribution's Tk support for Python and `libnotify-bin` if you want notifications. Run commands from the repository root. Start the regular desktop build only in a local graphical session.
 
 Linux
 

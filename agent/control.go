@@ -31,7 +31,7 @@ func receive(c net.Conn) (packet, error) {
 	if _, e := io.ReadFull(c, b); e != nil {
 		return p, e
 	}
-	err := json.Unmarshal(b, &p)
+	err := strictJSON(b, &p)
 	return p, err
 }
 func send(c net.Conn, p packet) error {
@@ -45,13 +45,20 @@ func send(c net.Conn, p packet) error {
 }
 
 func (a *agent) connect(ctx context.Context, r route, pin string) (*tls.Conn, string, error) {
-	raw, e := r.dial(ctx)
+	if r.scope == nil || r.scope.Err() != nil {
+		return nil, "", context.Canceled
+	}
+	dial, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.scope, cancel)
+	defer stop()
+	raw, e := r.dial(dial)
 	if e != nil {
 		return nil, "", e
 	}
 	c := tls.Client(raw, a.me.config(false, pin))
 	c.SetDeadline(time.Now().Add(4 * time.Second))
-	if e = c.HandshakeContext(ctx); e != nil {
+	if e = c.HandshakeContext(dial); e != nil {
 		raw.Close()
 		return nil, "", e
 	}
@@ -81,13 +88,14 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		a.mu.Unlock()
 		send(c, packet{Op: "identity", Run: a.run})
 	case "request":
-		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
+		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
 		}
 		a.lastPrompt = time.Now()
 		s := a.newSession(pin, link, p.Mib, p.Seconds)
+		s.Workload, s.Adaptive = p.Workload, p.Adaptive
 		s.wire = p.Id
 		s.State = "pending"
 		a.in = s
@@ -97,7 +105,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		a.control(c, s, true)
 	case "probe", "data":
 		s := a.in
-		if !a.live(s) || s.State != "active" || s.worker == nil || p.Id != s.wire || s.Fingerprint != pin || s.attached {
+		if !a.live(s) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
 			a.mu.Unlock()
 			return
 		}
@@ -121,7 +129,11 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
 		defer stop()
 		if send(c, packet{Op: "data"}) == nil {
-			a.forward(c, s)
+			if s.Workload == "moe" {
+				a.serveCompute(c, s)
+			} else {
+				a.forward(c, s)
+			}
 		}
 		a.end(s, "Data connection lost. Memory released.")
 	default:
@@ -129,7 +141,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 	}
 }
 
-func (a *agent) startReviewLocked(routes []route, mib, seconds int) {
+func (a *agent) startReviewLocked(routes []route, request command) {
 	ctx, stop := context.WithCancel(context.Background())
 	a.connecting = stop
 	a.notice = "Checking peer identities on selected links…"
@@ -153,6 +165,8 @@ func (a *agent) startReviewLocked(routes []route, mib, seconds int) {
 					return
 				}
 				defer c.Close()
+				stop := context.AfterFunc(ctx, func() { c.NetConn().Close() })
+				defer stop()
 				if send(c, packet{Op: "identify", Run: r.run}) != nil {
 					return
 				}
@@ -192,11 +206,18 @@ func (a *agent) startReviewLocked(routes []route, mib, seconds int) {
 			a.notice = "No eligible Ramo peer responded. Check the link, port and version."
 			return
 		}
-		s := a.newSession(pin, verified[0].link, mib, seconds)
+		for _, open := range a.out {
+			if open.Fingerprint == pin {
+				a.notice = "This provider already has a request or lease."
+				return
+			}
+		}
+		s := a.newSession(pin, verified[0].link, request.Mib, request.Seconds)
+		s.Workload, s.Adaptive, s.Peer = request.Workload, request.Adaptive, verified[0].run
 		s.wire = randomID()
 		s.routes = verified
 		s.State = "verify"
-		a.out = s
+		a.out = append(a.out, s)
 		a.notice = ""
 	}()
 }
@@ -212,7 +233,10 @@ func (a *agent) request(s *session) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	if send(c, packet{Op: "request", Run: r.run, Id: s.wire, Mib: s.Mib, Seconds: s.Seconds}) != nil {
+	req := s.terms("request")
+	req.Id = s.wire
+	req.Run = r.run
+	if send(c, req) != nil {
 		a.end(s, "Could not send this request.")
 		return
 	}
@@ -272,7 +296,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	defer a.changed()
-	if !a.live(s) || s.State != "waiting" || !validTerms(p.Mib, p.Seconds) {
+	if !a.live(s) || s.State != "waiting" || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() || p.Workload != s.Workload || p.Adaptive != s.Adaptive {
 		return false
 	}
 	if provider {
@@ -281,15 +305,20 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		}
 		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
 		a.mu.Unlock()
-		w := a.launch(s)
+		ok := false
+		if s.Workload == "moe" {
+			ok = a.startCompute(s)
+		} else {
+			ok = a.launch(s) != nil
+		}
 		a.mu.Lock()
-		if w == nil || !a.live(s) {
+		if !ok || !a.live(s) {
 			a.endLocked(s, "Worker unavailable. No memory granted.")
 			return false
 		}
 		s.State = "active"
 		a.rememberLocked(s)
-		s.send <- packet{Op: "ready", Mib: s.Mib, Seconds: s.Seconds}
+		s.send <- s.terms("ready")
 		return true
 	}
 	switch p.Op {
@@ -303,7 +332,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 			return true
 		}
 		s.accepted = true
-		s.send <- packet{Op: "accept", Mib: s.Mib, Seconds: s.Seconds}
+		s.send <- s.terms("accept")
 	case "ready":
 		if !s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds {
 			return false

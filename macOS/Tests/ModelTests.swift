@@ -23,19 +23,21 @@ struct ModelTests {
     static let newKey = String(repeating: "C", count: 64)
 
     static func session(_ id: String, _ state: String, key: String = peerKey, known: Bool = false,
-                        mib: Int = 256, remaining: Int = 60) -> Session {
+                        mib: Int = 256, remaining: Int = 60, workload: Workload = .memory,
+                        adaptive: Bool = false, peer: String = "a") -> Session {
         Session(id: id, state: state, fingerprint: key, known: known, mib: mib, seconds: 600,
-                remaining: remaining, used: 0, progress: 0, route: "wifi", reason: "", result: "")
+                remaining: remaining, used: 0, progress: 0, route: "wifi", reason: "", result: "",
+                workload: workload, adaptive: adaptive, peer: peer)
     }
 
     static func screen(_ incoming: Session? = nil, _ outgoing: Session? = nil,
                        enabled: Bool = true, offer: Bool = true, connecting: Bool = false,
-                       known: [DeviceInfo] = []) -> Snapshot {
+                       known: [DeviceInfo] = [], providers: [Session] = []) -> Snapshot {
         let link = LinkInfo(id: "wifi", title: "wifi", address: "10.0.0.1", enabled: enabled, port: offer ? 1234 : 0)
         let peer = PeerInfo(id: "a", name: "Ramo Test", links: [link.id], available: true, compatible: true)
         return Snapshot(alias: "Ramo Local", fingerprint: ourKey, persistent: false, browse: false,
                         offer: offer, limit: 128, connecting: connecting, links: [link], peers: [peer],
-                        known: known, notice: "", incoming: incoming, outgoing: outgoing)
+                        known: known, notice: "", incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 })
     }
 
     @MainActor static func modelTests() throws {
@@ -78,7 +80,7 @@ struct ModelTests {
         precondition(!model.canRequest && !model.idle)
 
         let incoming = session("in", "pending")
-        let outgoing = session("out", "verify")
+        let outgoing = session("out", "verify", mib: 1024)
         update(screen(incoming, outgoing))
         model.reviewPending()
         precondition(model.review == 1 && agent.commands.isEmpty)
@@ -136,6 +138,12 @@ struct ModelTests {
 
         let lending = session("lending", "active")
         let borrowing = session("borrowing", "active")
+        model.request("a", link: "", mib: 256, seconds: 600)
+        _ = agent.take("request")
+        let verify = session("borrowing", "verify")
+        update(screen(lending, verify))
+        model.confirm(verify, compared: true)
+        _ = agent.take("confirm")
         update(screen(lending, borrowing))
         model.test(lending)
         model.test(borrowing)
@@ -163,12 +171,129 @@ struct ModelTests {
         precondition(agent.stopped && !model.ready && !model.notice.isEmpty)
     }
 
+    @MainActor static func workloadTests() throws {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { 1024 })
+        model.start(monitorSystem: false)
+        let update = agent.receive!
+        update(screen())
+        let dynamic = ComputeConsent(cpu: true, model: true, adaptive: true)
+        let fixed = ComputeConsent(cpu: true, model: true)
+        let compute = session("job", "pending", known: true, workload: .moe, adaptive: true)
+        let storage = session("job", "pending", known: true, workload: .blocks)
+        precondition(compute.workload.notificationTitle.contains("CPU"))
+        precondition(compute.notificationBody.contains("adaptive") && storage.notificationBody.contains("application data"))
+        precondition(!storage.notificationBody.contains(storage.fingerprint))
+        for incomplete in [ComputeConsent(), ComputeConsent(cpu: true), ComputeConsent(model: true), ComputeConsent(adaptive: true)] {
+            model.request("a", link: "", mib: 16, seconds: 600, workload: .moe, permissions: incomplete)
+            model.manual("10.2.3.4", port: 12, on: "wifi", mib: 16, seconds: 1, workload: .moe, permissions: incomplete)
+        }
+        model.request("a", link: "", mib: 15, seconds: 600, workload: .moe, permissions: fixed)
+        model.request("a", link: "", mib: 16, seconds: 600, workload: .memory, permissions: fixed)
+        model.request("a", link: "", mib: 16, seconds: 600, workload: .blocks)
+        precondition(agent.commands.isEmpty)
+        update(screen(compute))
+        model.allow(compute, mib: 16, seconds: 10, compared: false)
+        model.allow(compute, mib: 16, seconds: 10, compared: false, permissions: fixed)
+        model.allow(compute, mib: 15, seconds: 10, compared: false, permissions: dynamic)
+        model.allow(storage, mib: 16, seconds: 10, compared: false)
+        precondition(agent.commands.isEmpty)
+        model.allow(compute, mib: 16, seconds: 10, compared: false, permissions: dynamic)
+        let grant = agent.take("allow")
+        precondition(grant.workload == .moe && grant.cpu == true && grant.model == true && grant.adaptive == true)
+        update(screen(storage))
+        model.allow(storage, mib: 1, seconds: 10, compared: false, permissions: fixed)
+        precondition(agent.commands.isEmpty)
+        model.allow(storage, mib: 1, seconds: 10, compared: false)
+        let blocks = agent.take("allow")
+        precondition(blocks.workload == .blocks && blocks.cpu == false && blocks.model == false && blocks.adaptive == false)
+        model.request("a", link: "", mib: 64, seconds: 600, workload: .moe, permissions: fixed)
+        _ = agent.take("request")
+        let stronger = session("stale", "verify", mib: 64, workload: .moe, adaptive: true)
+        update(screen(nil, stronger))
+        model.confirm(stronger, compared: true)
+        precondition(!model.canConfirm(stronger) && agent.commands.isEmpty)
+        update(screen())
+
+        model.manual("10.2.3.4", port: 1234, on: "wifi", mib: 64, seconds: 600, workload: .moe, permissions: dynamic)
+        let manual = agent.take("manual")
+        precondition(manual.workload == .moe && manual.cpu == true && manual.model == true && manual.adaptive == true)
+        let verify = session("run", "verify", mib: 64, workload: .moe, adaptive: true)
+        update(screen(nil, verify))
+        model.confirm(verify, compared: true)
+        let approved = agent.take("confirm")
+        precondition(approved.workload == .moe && approved.adaptive == true && approved.model == true && approved.cpu == true)
+        let offer = session("run", "offer", mib: 16, workload: .moe, adaptive: true)
+        update(screen(nil, offer))
+        model.accept(offer)
+        let accepted = agent.take("accept")
+        precondition(accepted.workload == .moe && accepted.adaptive == true && accepted.model == true && accepted.cpu == true)
+        let job = session("run", "active", mib: 16, workload: .moe, adaptive: true)
+        update(screen(nil, job))
+        model.test(job, repetitions: 0)
+        model.test(job, repetitions: 21)
+        model.test(session("run", "active", mib: 16))
+        precondition(agent.commands.isEmpty)
+        model.test(job)
+        precondition(agent.take("test").repetitions == 3)
+        model.test(job, repetitions: 20)
+        precondition(agent.take("test").repetitions == 20)
+        let check = try JSONSerialization.jsonObject(with: JSONEncoder().encode(accepted)) as! [String: Any]
+        precondition(check["workload"] as? String == "moe" && check["gpu"] == nil)
+        let changed = session("run", "active", mib: 16, workload: .memory)
+        update(screen(nil, changed))
+        model.test(changed)
+        precondition(agent.commands.isEmpty)
+        model.stop()
+    }
+
+    @MainActor static func providersTest() {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, canApprove: { true })
+        model.start(monitorSystem: false)
+        let update = agent.receive!
+        let incoming = session("share", "active")
+        var providers: [Session] = []
+        update(screen(incoming))
+        for index in 1...8 {
+            let id = String(index)
+            let key = String(repeating: id, count: 64)
+            model.manual("10.2.3.4", port: UInt16(1234 + index), on: "wifi", mib: 64, seconds: 600)
+            _ = agent.take("manual")
+            let verify = session(id, "verify", key: key, mib: 64, peer: id)
+            update(screen(incoming, verify, providers: providers))
+            precondition(model.borrowedMiB == providers.count * 64)
+            model.confirm(verify, compared: true)
+            precondition(agent.take("confirm").id == id)
+            providers.append(session(id, "active", key: key, mib: 64, peer: id))
+            update(screen(incoming, providers: providers))
+        }
+        precondition(model.borrowedMiB == 512 && !model.canRequest && !model.idle)
+        model.request("a", link: "", mib: 1, seconds: 60)
+        model.manual("10.2.3.4", port: 1234, on: "wifi", mib: 1, seconds: 60)
+        precondition(agent.commands.isEmpty)
+        let ended = providers.remove(at: 3)
+        model.close(ended)
+        precondition(agent.take("close").id == ended.id)
+        update(screen(incoming, providers: providers))
+        precondition(model.borrowedMiB == 448 && model.canRequest)
+        model.test(ended)
+        model.close(ended)
+        model.test(providers[5])
+        precondition(agent.take("test").id == providers[5].id)
+        update(screen(offer: false, providers: [providers.last!]))
+        precondition(!model.idle)
+        update(screen(offer: false))
+        precondition(model.idle && model.borrowedMiB == 0)
+        model.stop()
+    }
+
     // The test executable doubles as the local child without touching the network,
     // a credential store, user notifications or the production helper.
     static func fakeProcess() {
         let value = """
         {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":false,"browse":false,"offer":false,
-        "links":[],"peers":[],"known":[],"limit":1024,"incoming":null,"outgoing":null,"notice":""}
+        "links":[],"peers":[],"known":[],"limit":1024,"incoming":null,"outgoing":null,"outgoings":[],"notice":""}
         """.replacingOccurrences(of: "\n", with: "")
         let output = FileHandle.standardOutput
         output.write(Data(value.prefix(40).utf8))
@@ -181,6 +306,8 @@ struct ModelTests {
     @MainActor static func main() async throws {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         try modelTests()
+        try workloadTests()
+        providersTest()
         let bridge = AgentBridge()
         var received = 0
         var failed = false
@@ -196,6 +323,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, consent, safety reset, two-way sessions and local agent bridge")
+        print("Passed · macOS controls, eight providers, consent, SDK storage, CPU benchmark, safety reset and local agent bridge")
     }
 }

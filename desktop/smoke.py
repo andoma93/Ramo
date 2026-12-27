@@ -81,6 +81,21 @@ def run(root, desktop):
             approve(app.pages[1], "Allow once")
             check(stub.commands[-1] == dict(op="allow", id="two", mib=16, seconds=60))
     check(len(stub.commands) == 5)
+    compute = dict(session, id="three", state="verify", workload="moe", adaptive=True)
+    state["outgoings"] = [dict(session, state="active"), compute]
+    app.render(state)
+    check(app.selection.current() == 1 and "16 MiB" in app.tabs.tab(2, "text"))
+    for widget in widgets(app.pages[2]):
+        if isinstance(widget, ttk.Checkbutton):
+            widget.invoke()
+    next(w for w in widgets(app.pages[2]) if isinstance(w, ttk.Button) and
+         w.cget("text") == "Confirm and request").invoke()
+    check(stub.commands[-1] == dict(op="confirm", id="three", workload="moe",
+                                    model=True, cpu=True, adaptive=True))
+    state["outgoings"] = [state["outgoings"][0]]
+    app.render(state)
+    check(app.selection.current() == 0)
+    state["outgoings"] = []
     stub.check = lambda grant=0: "Locked"
     check(not app.send(dict(op="test", id="one")))
     check(stub.commands[-1] == dict(op="reset"))

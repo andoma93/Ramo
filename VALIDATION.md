@@ -11,6 +11,12 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.4.0 results
+
+The [capacity and placement measurements](BENCHMARKS.md) used local processes. The Go suite includes the actual Python client talking over private pipes to a test agent, two real TLS connections and two Rust workers. Discovery and the interface inventory are synthetic in that test. It checks a reduced offer, writes a multi-chunk block to each provider and verifies the surviving grant after one revocation. Another test simulates interface removal while the remaining TLS session continues. The opt-in Wi-Fi test on a single Mac confirmed mutual discovery, a 1 MiB round trip and withdrawal with protocol v3.
+
+Local checks also covered the SDK, Swift consent and session controls, Tk UI smoke test, separate CPU subprocesses, revocation during compute, exact model comparisons and the [optional local backends](backends/README.md). See the [physical run sheet](#physical-run-sheet) before claiming cross-device support.
+
 ## Version 0.3.0 results
 
 The [release build checks](https://github.com/andoma93/Ramo/actions/runs/52090039584) passed for Apple silicon macOS, Ubuntu x64 and Windows x64. All three ran the Rust tests and Go peer suite using a real local worker. The Linux and Windows archives passed the synthetic desktop smoke tests. The native Mac client also ran on a development Mac with its protected identity and a separate temporary local provider.
@@ -27,6 +33,8 @@ Both endpoints used the Wi-Fi interface on **one computer**. These measurements 
 From the repository root, use stable Rust and Go 1.26 or later. Download Go modules once before going offline. The desktop integration tests require the release worker. Omitting `RAMO_WORKER` skips those tests. See [the workflow](.github/workflows/desktop.yml) for Windows paths.
 
 ```sh
+python3 -B -m unittest discover -s sdk/tests -v
+python3 -B -m unittest discover -s desktop/tests -v
 cargo test --locked --offline
 cargo build --release --locked --offline --bin ramo-worker
 export RAMO_WORKER="$PWD/target/release/ramo-worker"

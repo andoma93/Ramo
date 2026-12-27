@@ -1,13 +1,19 @@
 package main
 
 type command struct {
+	Workload    string   `json:"workload"`
+	Adaptive    bool     `json:"adaptive"`
+	Model       bool     `json:"model"`
+	Cpu         bool     `json:"cpu"`
+	Gpu         bool     `json:"gpu"`
+	Repetitions int      `json:"repetitions"`
 	Op          string   `json:"op"`
 	Id          string   `json:"id"`
 	Peer        string   `json:"peer"`
 	Link        string   `json:"link"`
 	Address     string   `json:"address"`
 	Port        int      `json:"port"`
-	Links       []string `json:"links"`
+	Links       []string `json:"links,omitempty"`
 	Browse      bool     `json:"browse"`
 	Offer       bool     `json:"offer"`
 	Limit       int      `json:"limit"`
@@ -16,19 +22,21 @@ type command struct {
 	Fingerprint string   `json:"fingerprint"`
 }
 type screen struct {
-	Connecting  bool         `json:"connecting"`
-	Alias       string       `json:"alias"`
-	Fingerprint string       `json:"fingerprint"`
-	Persistent  bool         `json:"persistent"`
-	Browse      bool         `json:"browse"`
-	Offer       bool         `json:"offer"`
-	Limit       int          `json:"limit"`
-	Links       []linkView   `json:"links"`
-	Peers       []peerView   `json:"peers"`
-	Known       []person     `json:"known"`
-	Notice      string       `json:"notice"`
-	Incoming    *sessionView `json:"incoming"`
-	Outgoing    *sessionView `json:"outgoing"`
+	Outgoings   []sessionView     `json:"outgoings"`
+	Ended       map[string]string `json:"ended"`
+	Connecting  bool              `json:"connecting"`
+	Alias       string            `json:"alias"`
+	Fingerprint string            `json:"fingerprint"`
+	Persistent  bool              `json:"persistent"`
+	Browse      bool              `json:"browse"`
+	Offer       bool              `json:"offer"`
+	Limit       int               `json:"limit"`
+	Links       []linkView        `json:"links"`
+	Peers       []peerView        `json:"peers"`
+	Known       []person          `json:"known"`
+	Notice      string            `json:"notice"`
+	Incoming    *sessionView      `json:"incoming"`
+	Outgoing    *sessionView      `json:"outgoing"`
 }
 type linkView struct {
 	Id      string `json:"id"`
@@ -49,6 +57,9 @@ type person struct {
 	Blocked     bool   `json:"blocked"`
 }
 type sessionView struct {
+	Workload    string `json:"workload"`
+	Adaptive    bool   `json:"adaptive"`
+	Peer        string `json:"peer"`
 	Id          string `json:"id"`
 	State       string `json:"state"`
 	Fingerprint string `json:"fingerprint"`
@@ -63,9 +74,12 @@ type sessionView struct {
 	Result      string `json:"result"`
 }
 type packet struct {
-	Op      string `json:"op"`
-	Id      string `json:"id"`
-	Mib     int    `json:"mib"`
-	Seconds int    `json:"seconds"`
-	Run     string `json:"run"`
+	Workload string `json:"workload"`
+	Adaptive bool   `json:"adaptive"`
+	Revision string `json:"revision"`
+	Op       string `json:"op"`
+	Id       string `json:"id"`
+	Mib      int    `json:"mib"`
+	Seconds  int    `json:"seconds"`
+	Run      string `json:"run"`
 }

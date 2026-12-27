@@ -35,6 +35,17 @@ class ConsentTests(unittest.TestCase):
             row["known"] = True
             self.assertEqual(engine.decision(op, row, False, 64, 32, 90)["op"], op)
 
+    def test_compute_permissions_are_separate(self):
+        row = dict(self.row, workload="moe", adaptive=True)
+        for kwargs in ({}, {"cpu": True}, {"cpu": True, "model": True}, {"model": True, "adaptive": True}):
+            with self.assertRaises(ValueError):
+                engine.decision("allow", row, True, 128, 16, 50, **kwargs)
+        consent = dict(model=True, cpu=True, adaptive=True)
+        self.assertTrue(engine.decision("allow", row, True, 128, 16, 50, **consent)["adaptive"])
+        for session in (row, dict(row, workload="blocks")):
+            with self.assertRaises(ValueError):
+                engine.decision("allow", session, True, 128, 15, 50, **consent)
+
     def test_offer_needs_the_correct_phase(self):
         with self.assertRaises(ValueError):
             engine.decision("accept", self.row, True, 64)

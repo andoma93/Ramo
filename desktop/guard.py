@@ -138,7 +138,7 @@ def _linux_alert():
     try:
         if shutil.which("notify-send"):
             subprocess.run(
-                ["notify-send", "--app-name=Ramo", "Ramo", "Open Pending to review a memory request."],
+                ["notify-send", "--app-name=Ramo", "Ramo", "Open Pending to review a resource request."],
                 env=system_env(), timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
     except (OSError, subprocess.SubprocessError):
@@ -171,7 +171,7 @@ def _windows_alert(hwnd):
     item.flags = 0x10  # NIF_INFO
     item.info_flags = 0x81  # NIIF_INFO | NIIF_RESPECT_QUIET_TIME
     item.title = "Ramo"
-    item.info = "Open Pending to review a memory request."
+    item.info = "Open Pending to review a resource request."
     notify(1, ctypes.byref(item))  # NIM_MODIFY
     return lambda: notify(2, ctypes.byref(item))  # NIM_DELETE
 

@@ -49,3 +49,7 @@ __pycache__/
 /agent/agent
 /agent/agent.exe
 /agent/*.test
+
+# Python SDK packaging
+/sdk/build/
+/sdk/*.egg-info/

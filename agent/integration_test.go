@@ -42,7 +42,7 @@ func provide(t *testing.T, a *agent) route {
 		}
 	}()
 	addr := l.Addr().(*net.TCPAddr).AddrPort()
-	return route{"test", 0, addr.Addr(), addr, a.run}
+	return route{ctx, "test", 0, addr.Addr(), addr, a.run}
 }
 func waitFor(t *testing.T, a *agent, done func(screen) bool) screen {
 	t.Helper()
@@ -61,7 +61,7 @@ func waitFor(t *testing.T, a *agent, done func(screen) bool) screen {
 func review(t *testing.T, a, b *agent, r route, mib int) *sessionView {
 	t.Helper()
 	a.mu.Lock()
-	a.startReviewLocked([]route{r}, mib, 600)
+	a.startReviewLocked([]route{r}, command{Mib: mib, Seconds: 600})
 	a.mu.Unlock()
 	out := waitFor(t, a, func(v screen) bool { return v.Outgoing != nil && v.Outgoing.State == "verify" }).Outgoing
 	if out.Fingerprint != b.me.fingerprint {
@@ -155,7 +155,7 @@ func TestNetworkFrames(t *testing.T) {
 	a, b := testAgent(t), testAgent(t)
 	grant(t, a, b, provide(t, b), 1)
 	a.mu.Lock()
-	s := a.out
+	s := a.out[0]
 	a.mu.Unlock()
 	c, _, _ := a.openData(s)
 	if c == nil {

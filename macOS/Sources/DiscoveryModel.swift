@@ -19,7 +19,23 @@ final class DiscoveryModel: ObservableObject {
     private var started = false
     private var wifiTest = false
     private var lastSnapshotTime = 0.0
-    private var confirmed: Session?
+    // A single identification can be in flight while earlier providers remain
+    // connected. Bind each subsequent confirmation to its own local selection.
+    private struct Review {
+        let session: Session
+        let permissions: ComputeConsent
+        var confirmed = false
+
+        func covers(_ current: Session) -> Bool {
+            session.id == current.id && session.fingerprint == current.fingerprint &&
+            session.peer == current.peer && session.workload == current.workload &&
+            session.adaptive == current.adaptive && current.mib >= current.workload.minimumMiB &&
+            current.mib <= session.mib && current.seconds > 0 && current.seconds <= session.seconds
+        }
+    }
+
+    private var requested: AgentCommand?
+    private var reviews: [String: Review] = [:]
     private var interfaceNames: [String: String] = [:]
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
@@ -35,9 +51,20 @@ final class DiscoveryModel: ObservableObject {
     var networks: [LinkInfo] { snapshot?.links ?? [] }
     var enabled: [LinkInfo] { networks.filter { $0.enabled && !$0.address.isEmpty } }
     var peers: [PeerInfo] { snapshot?.peers ?? [] }
-    var hasSessions: Bool { snapshot?.incoming != nil || snapshot?.outgoing != nil }
+    static let providerLimit = 8
+    var providers: [Session] { snapshot?.outgoings ?? [] }
+    var borrowedMiB: Int { providers.filter(\.granted).reduce(0) { $0 + $1.mib } }
+    var hasSessions: Bool { snapshot?.incoming != nil || !providers.isEmpty }
+    func canRequest(_ peer: PeerInfo) -> Bool {
+        canRequest && peer.available && peer.compatible && !peer.links.isEmpty &&
+        !providers.contains { $0.peer == peer.id }
+    }
+    func providerName(_ session: Session) -> String {
+        let alias = peers.first { $0.id == session.peer }?.name ?? "Provider"
+        return "\(alias) · \(session.fingerprint.prefix(8))"
+    }
     var ready: Bool { started && snapshot != nil && !resetting && !pressure }
-    var canRequest: Bool { ready && !enabled.isEmpty && snapshot?.outgoing == nil && snapshot?.connecting != true }
+    var canRequest: Bool { ready && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
     var notice: String { message.isEmpty ? (snapshot?.notice ?? "") : message }
     var pending: Session? {
         guard ready, let request = snapshot?.incoming, request.state == "pending", validTime(request) else { return nil }
@@ -70,6 +97,8 @@ final class DiscoveryModel: ObservableObject {
         events?.stop()
         events = nil
         agent.stop()
+        requested = nil
+        reviews.removeAll()
         snapshot = nil
         idle = true
     }
@@ -88,12 +117,10 @@ final class DiscoveryModel: ObservableObject {
         if events != nil, networks.map(\.id) != next.links.map(\.id) { interfaceNames = MacSafety.linkNames() }
         lastSnapshotTime = ProcessInfo.processInfo.systemUptime
         let previous = snapshot
+        updateReviews(previous, next)
         snapshot = next
-        if next.outgoing?.id != confirmed?.id || next.outgoing?.fingerprint != confirmed?.fingerprint {
-            confirmed = nil
-        }
         idle = next.idle
-        if previous?.incoming?.id != next.incoming?.id || previous?.outgoing?.id != next.outgoing?.id {
+        if previous?.incoming?.id != next.incoming?.id || previous?.outgoings.map(\.id) != next.outgoings.map(\.id) {
             message = ""
         }
         events?.updatePending(pending)
@@ -118,7 +145,8 @@ final class DiscoveryModel: ObservableObject {
         guard started else { return }
         wifiTest = false
         resetting = true
-        confirmed = nil
+        requested = nil
+        reviews.removeAll()
         snapshot = nil
         events?.updatePending(nil)
         message = reason
@@ -174,22 +202,51 @@ final class DiscoveryModel: ObservableObject {
         }
     }
 
-    private func validRequest(_ mib: Int, _ seconds: Int) -> Bool {
-        canRequest && (1...1024).contains(mib) && (1...600).contains(seconds)
+    private func updateReviews(_ old: Snapshot?, _ next: Snapshot) {
+        reviews = reviews.filter { id, review in
+            next.outgoings.contains { $0.id == id && review.covers($0) }
+        }
+        guard let command = requested else { return }
+        let existing = Set(old?.outgoings.map(\.id) ?? [])
+        if let session = next.outgoings.first(where: { !existing.contains($0.id) && $0.state == "verify" }) {
+            requested = nil
+            let permissions = ComputeConsent(cpu: command.cpu == true, model: command.model == true,
+                                             adaptive: command.adaptive == true)
+            guard command.mib == session.mib, command.seconds == session.seconds, command.workload == session.workload,
+                  command.peer == nil || command.peer == session.peer,
+                  command.link == "" || command.link == session.route,
+                  permissions.allows(session.workload, adaptive: session.adaptive) else { return }
+            reviews[session.id] = Review(session: session, permissions: permissions)
+        } else if old?.connecting == true && next.connecting != true {
+            requested = nil
+        }
     }
 
-    func manual(_ ip: String, port: UInt16, on link: String, mib: Int, seconds: Int) {
-        guard validRequest(mib, seconds), port > 0, enabled.contains(where: { $0.id == link }),
+    private func validRequest(_ mib: Int, _ seconds: Int, _ workload: Workload, _ permissions: ComputeConsent) -> Bool {
+        canRequest && workload != .blocks && (workload.minimumMiB...1024).contains(mib) &&
+        (1...600).contains(seconds) && permissions.allows(workload, adaptive: permissions.adaptive)
+    }
+
+    func manual(_ ip: String, port: UInt16, on link: String, mib: Int, seconds: Int,
+                workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent()) {
+        guard validRequest(mib, seconds, workload, permissions), port > 0, enabled.contains(where: { $0.id == link }),
               Self.numeric(ip, on: link) else { return }
-        send(AgentCommand(op: "manual", link: link, address: ip, port: port, mib: mib, seconds: seconds))
+        let command = AgentCommand(op: "manual", link: link, address: ip, port: port, mib: mib, seconds: seconds,
+                                   workload: workload, cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive)
+        requested = command
+        send(command)
     }
 
-    func request(_ id: String, link: String, mib: Int, seconds: Int) {
-        guard validRequest(mib, seconds), let peer = peers.first(where: { $0.id == id }),
-              peer.available, peer.compatible, enabled.contains(where: {
+    func request(_ id: String, link: String, mib: Int, seconds: Int,
+                 workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent()) {
+        guard validRequest(mib, seconds, workload, permissions), let peer = peers.first(where: { $0.id == id }),
+              canRequest(peer), enabled.contains(where: {
                   (link.isEmpty || link == $0.id) && peer.links.contains($0.id)
               }) else { return }
-        send(AgentCommand(op: "request", peer: id, link: link, mib: mib, seconds: seconds))
+        let command = AgentCommand(op: "request", peer: id, link: link, mib: mib, seconds: seconds,
+                                   workload: workload, cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive)
+        requested = command
+        send(command)
     }
 
     private func validTime(_ session: Session) -> Bool {
@@ -211,41 +268,57 @@ final class DiscoveryModel: ObservableObject {
         return true
     }
 
-    func confirm(_ session: Session, compared: Bool) {
-        guard session.state == "verify", session.matches(snapshot?.outgoing),
-              consent(session, compared: compared) else { return }
-        confirmed = session
-        send(AgentCommand(op: "confirm", id: session.id))
+    private func currentProvider(_ session: Session) -> Bool {
+        providers.contains { session.matches($0) && validTime($0) }
     }
 
-    func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool) {
+    func canConfirm(_ session: Session) -> Bool {
+        session.state == "verify" && currentProvider(session) && reviews[session.id]?.session.matches(session) == true
+    }
+
+    func confirm(_ session: Session, compared: Bool) {
+        guard canConfirm(session), let review = reviews[session.id], !review.confirmed,
+              consent(session, compared: compared) else { return }
+        reviews[session.id]?.confirmed = true
+        send(AgentCommand(op: "confirm", id: session.id, workload: session.workload,
+                          cpu: review.permissions.cpu, model: review.permissions.model, adaptive: session.adaptive))
+    }
+
+    func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool,
+               permissions: ComputeConsent = ComputeConsent()) {
         guard offering, let snapshot, session.matches(pending), consent(session, compared: compared),
-              mib > 0, mib <= min(1024, snapshot.limit, session.mib),
+              permissions.allows(session.workload, adaptive: session.adaptive),
+              mib >= session.workload.minimumMiB, mib <= min(1024, snapshot.limit, session.mib),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
         guard availableMiB() >= mib + 256 else {
             message = "Insufficient available memory. Reduce the grant or free memory. Ramo keeps 256 MiB in reserve."
             return
         }
-        send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds))
+        send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
+                          cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive))
+    }
+
+    func canAccept(_ session: Session) -> Bool {
+        guard ready, session.state == "offer", currentProvider(session),
+              let review = reviews[session.id] else { return false }
+        return review.confirmed && review.covers(session)
     }
 
     func accept(_ session: Session) {
-        // The outgoing owner has already confirmed this certificate at review.
-        guard ready, session.state == "offer", session.matches(snapshot?.outgoing),
-              let confirmed, confirmed.id == session.id, confirmed.fingerprint == session.fingerprint,
-              session.mib > 0, session.mib <= confirmed.mib, session.seconds > 0, session.seconds <= confirmed.seconds,
-              consent(session, compared: true) else { return }
-        send(AgentCommand(op: "accept", id: session.id))
+        guard canAccept(session), let review = reviews[session.id], consent(session, compared: true) else { return }
+        send(AgentCommand(op: "accept", id: session.id, workload: session.workload,
+                          cpu: review.permissions.cpu, model: review.permissions.model, adaptive: session.adaptive))
     }
 
-    func test(_ session: Session) {
-        guard session.state == "active", session.matches(snapshot?.outgoing),
-              validTime(session), canApprove() else { return }
-        send(AgentCommand(op: "test", id: session.id))
+    func test(_ session: Session, repetitions: Int = 3) {
+        guard session.state == "active", currentProvider(session), session.workload != .blocks,
+              (1...20).contains(repetitions), let review = reviews[session.id], review.confirmed,
+              review.covers(session), consent(session, compared: true) else { return }
+        send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? repetitions : nil))
     }
 
     func close(_ session: Session) {
-        guard session.matches(snapshot?.incoming) || session.matches(snapshot?.outgoing) else { return }
+        guard session.matches(snapshot?.incoming) || providers.contains(where: { session.matches($0) }) else { return }
         send(AgentCommand(op: "close", id: session.id))
     }
 
@@ -260,7 +333,7 @@ final class DiscoveryModel: ObservableObject {
 
     func block(_ fingerprint: String) {
         guard !fingerprint.isEmpty, snapshot?.incoming?.fingerprint == fingerprint ||
-                snapshot?.outgoing?.fingerprint == fingerprint ||
+                providers.contains(where: { $0.fingerprint == fingerprint }) ||
                 snapshot?.known.contains(where: { $0.fingerprint == fingerprint }) == true else { return }
         send(AgentCommand(op: "block", fingerprint: fingerprint))
     }
