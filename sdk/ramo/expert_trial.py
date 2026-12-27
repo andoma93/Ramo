@@ -25,9 +25,14 @@ def _measure(model, prompt, limit, reference=None, storage=None):
     wall = (time.perf_counter() - start) * 1000
     ids = result.token_ids
     if (not isinstance(ids, tuple) or not 2 <= len(ids) <= limit or
-            any(type(i) is not int or not 0 <= i < 2**31 for i in ids) or
-            (reference is not None and ids != reference)):
-        raise RamoError("Missing or different token IDs. No speed comparison is valid.")
+            any(type(i) is not int or not 0 <= i < 2**31 for i in ids)):
+        raise RamoError("Missing, short or invalid generation. No speed comparison is valid.")
+    if reference is not None and ids != reference:
+        # A mismatch invalidates the run. Never log the prompt or generated IDs.
+        common = next((i for i, (a, b) in enumerate(zip(ids, reference)) if a != b),
+                      min(len(ids), len(reference)))
+        raise RamoError(f"Different outputs after {common} matching tokens "
+                        f"(expected {len(reference)}, got {len(ids)}). No speed comparison is valid.")
     row = dict(ttft_ms=result.ttft_ms, elapsed_ms=result.elapsed_ms, decode_tps=result.decode_tps,
                peak_bytes=result.peak_bytes, wall_ms=wall)
     if (any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in row.values())

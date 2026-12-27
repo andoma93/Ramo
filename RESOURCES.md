@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.20.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.21.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Read the cluster dashboard
 

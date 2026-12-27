@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.20.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.21.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.20.0/ramo_sdk-0.20.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.21.0/ramo_sdk-0.21.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.20.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.21.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.20.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.20.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.21.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -87,7 +87,9 @@ The local expert cache menu also offers **Mapped Metal**, **Native Metal** and *
 
 ### Protect the cache and try packed expert rows
 
-Select **Streamlined Metal** in the Mac global expert cache controls. The reserve and prompt protection switches start enabled in this mode. Mapped layers, Native Metal and a local `.ramopack` file are optional. Start with the two switches alone if you want to avoid preparing another file or building the native module. The equivalent CLI flags are `--reserve-round` and `--prefill-guard`. See the [streaming guide](STREAMING.md) for requirements, controls and benchmarks.
+Select **Streamlined Metal** in the Mac global expert cache controls. **Decode reserve** starts at **Fixed** and **Protect cache during prefill** starts enabled. The equivalent CLI flags are `--reserve-round` and `--prefill-guard`. Choose **Dynamic** to reserve space only after repeated misses. Use `--dynamic-reserve` in place of `--reserve-round`, or pass `dynamic_reserve=True` to `LocalModel`. The two reserve modes are mutually exclusive.
+
+To map the first eight experts per streamed layer, select a trusted [packed file](STREAMING.md#pack-the-original-rows) and set **Direct groups** to **1**. For `generate` or `serve`, use `--packed-experts experts.ramopack --direct-groups 1`. In Python pass `packed_experts="experts.ramopack", direct_groups=1`. You can map up to eight consecutive groups starting at the first expert. Each group costs 20.25 MiB per streamed layer. With no fully mapped layers, one group uses 972 MiB across 48 layers. Leave at least 32 MiB for the cache pool. Native Metal is optional. See the [streaming guide](STREAMING.md) for requirements, controls and benchmarks.
 
 ### Measure decode stability
 
@@ -109,7 +111,7 @@ for policy in fixed-10 sync-3240 async-3240; do
 done
 ```
 
-For a control without read hints use `plain-3240` on 0.20.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
+For a control without read hints use `plain-3240` on 0.21.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
 
 The schedule includes first use in a fresh worker, immediate repeats, changes of subject, returns after intervening prompts, code, narrative and a final longer prompt. It does not flush the OS file cache. Compare `token_sha256` at each prompt and output length across runs. A mismatch invalidates a timing comparison. The script stops if a repeated input changes its generated IDs within a worker.
 
@@ -182,7 +184,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.20.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+1. Install Ramo 0.21.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 
@@ -274,6 +276,31 @@ Each row compares ten alternating pairs of eight-token completions within one mo
 All 40 pairs and the separate held-out checks matched token IDs. Each timed helper generation made ten calls with 52 KiB sent and 52 KiB returned, independent of the number of layers. Each provider session ended with zero payload bytes. Sampled host memory pressure stayed normal.
 
 More layers moved more memory out of the requester with the same per-generation traffic. This does not measure a reduction in total physical RAM. Both processes used the same GPU. Compare each row with its own local control because cache, load and clock speed can vary between sessions. A two-Mac trial is needed to measure physical link costs and independent GPUs.
+
+### Qwen3 computation over USB networking
+
+Two physical Macs established a link-local IP network through a USB cable. The M5 reported the Mac USB device on the active network interface. The Thunderbolt bridge was inactive and none of the Thunderbolt ports reported an attached device. Ramo discovered a single provider, checked the previously confirmed fingerprint and used only the USB network interface. The [paired trial](#alternate-local-and-delegated-runs) checked the route again after generation. No Thunderbolt throughput can be inferred from this run.
+
+The requester used the 0.20.0 SDK and agent on a 24 GiB Apple M5, with MLX and MLX Metal 0.33.0 (macOS 15 builds) and MLX-LM 0.32.2. The 16 GiB M2 Pro granted a temporary 384 MiB session. Its app version was not independently verified. We used the same two public prompts, 10 resident banks, layer-zero expert delegation and ten alternating eight-token pairs as the [earlier Wi-Fi run](#qwen3-computation-over-wi-fi). Both sides retained the bank during the paired trial. The local control used no peer calls. The held-out prompt was a separate correctness check.
+
+| Placement | First token | Decode tokens/s | Wall time | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| M5 alone | 377 ms | 17.81 | 772 ms | 10/10 |
+| M5 with one bank on M2 Pro | 412 ms | 15.89 | 850 ms | 0/10 |
+
+The [USB measurements](examples/results/usb-bank-m5-m2pro.json) show a **10.7% drop** in median decode speed and a 10.1% increase in median wall time versus this session's local control. The one-time upload is excluded. It took **14.18 s** for 324 MiB (22.85 MiB/s). Median cumulative wait for the ten peer calls in a repeated answer was 41.34 ms. Each answer transferred 106,808 bytes of tensor data after startup. All token IDs matched, including the other prompt and the final reply after dropping the M5 copy. This last run reduced the requester's peak MLX allocation by 324 MiB. The provider reported zero payload bytes after release.
+
+| Measurement | Historical Wi-Fi | USB IP |
+| --- | ---: | ---: |
+| Median round trip, 21 samples | 9.83 ms | 0.41 ms |
+| P95 round trip | 34.75 ms | 0.55 ms |
+| Upload of 324 MiB | 68.61 s | 14.18 s |
+| Delegated decode | 12.34 tokens/s | 15.89 tokens/s |
+| Paired local decode | 17.14 tokens/s | 17.81 tokens/s |
+
+The upload was 4.84 times as fast and the measured delegated decode rate was 28.8% higher than in the earlier session. Software versions, OS file caches, system activity and trial times differed. These ratios describe two observations. They cannot isolate the effect of replacing Wi-Fi with the cable. This trial also uses a different generation and caching path from the [local M5 streaming experiments](DECODE.md).
+
+A separate 768 MiB grant uploaded two complete layers. The first remote reply failed the token comparison. We discarded those timings. Two requests for a single complete layer expired without a grant. A diagnostic using the same native helper on the **M5 alone** matched the local token IDs on both inputs for one and two complete layers. The cross-device discrepancy is unresolved. The updated trial distinguishes invalid generations from divergent sequences and reports the matching prefix length without logging tokens.
 
 ### Qwen3 computation over Wi-Fi
 

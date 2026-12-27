@@ -931,7 +931,8 @@ struct ModelTests {
                          request["adaptive_metal"] == nil && request["mapped_layers"] == nil &&
                          request["native_metal"] == nil && request["mixed_experts"] == nil &&
                          request["reserve_round"] == nil && request["prefill_guard"] == nil &&
-                         request["packed_experts"] == nil)
+                         request["packed_experts"] == nil && request["dynamic_reserve"] == nil &&
+                         request["direct_groups"] == nil)
         }
         for invalid in ["", "31", "65537", "0", "33.0", " 32", "+32", "1e2", "32 MiB"] {
             precondition(LocalExpertCache(invalid, asynchronous: true) == nil)
@@ -951,7 +952,8 @@ struct ModelTests {
                          request["adaptive_metal"] == nil && request["mapped_layers"] == nil &&
                          request["native_metal"] == nil && request["mixed_experts"] == nil &&
                          request["reserve_round"] == nil && request["prefill_guard"] == nil &&
-                         request["packed_experts"] == nil)
+                         request["packed_experts"] == nil && request["dynamic_reserve"] == nil &&
+                         request["direct_groups"] == nil)
             precondition(LocalGeneration.parse(frame, limit: 2, cache: cache) == nil)
         }
         let files = FileManager.default
@@ -979,11 +981,45 @@ struct ModelTests {
                                       streamlined: LocalStreamlined(packedExperts: sidecar)) == nil)
         precondition(LocalStreamlined().roundMiB == 972)
         precondition(LocalStreamlined(mappedLayers: 3).roundMiB == 1884)
+        func streamlinedCache(_ options: LocalStreamlined, budget: Int = 65536) -> LocalExpertCache? {
+            LocalExpertCache(String(budget), asynchronous: false, decode: .streamlined, streamlined: options)
+        }
+        var dynamic = LocalStreamlined(prefillGuard: false)
+        precondition(dynamic.reserve == .fixed)
+        dynamic.reserve = .dynamic
+        precondition(dynamic.dynamicReserve && !dynamic.reserveRound)
+        let dynamicRequest = try fields(input(.mlx, metal: true, stream: true, cache: streamlinedCache(dynamic)!)!)
+        precondition(dynamicRequest["dynamic_reserve"] as? Bool == true && dynamicRequest["reserve_round"] == nil &&
+                     dynamicRequest["prefill_guard"] == nil && dynamicRequest["direct_groups"] == nil)
+        dynamic.reserveRound = true
+        precondition(streamlinedCache(dynamic) == nil)
+        dynamic.reserve = .off
+        precondition(!dynamic.reserveRound && !dynamic.dynamicReserve && streamlinedCache(dynamic) == nil)
+        dynamic.reserve = .fixed
+        precondition(dynamic.reserveRound && !dynamic.dynamicReserve && streamlinedCache(dynamic) != nil)
+        precondition(streamlinedCache(LocalStreamlined(directGroups: 1)) == nil)
+        for groups in [-1, 9, Int.min, Int.max] {
+            precondition(streamlinedCache(LocalStreamlined(packedExperts: packed, directGroups: groups)) == nil)
+        }
+        for (layers, groups, minimum) in [(0, 1, 1004), (3, 1, 1916), (3, 2, 2827), (47, 8, 15422)] {
+            var options = LocalStreamlined(reserveRound: false, prefillGuard: false, mappedLayers: layers,
+                                           packedExperts: packed, dynamicReserve: true, directGroups: groups)
+            precondition(options.minimumMiB == minimum)
+            precondition(streamlinedCache(options, budget: minimum - 1) == nil)
+            let cache = streamlinedCache(options, budget: minimum)!
+            let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
+            precondition(request["dynamic_reserve"] as? Bool == true && request["reserve_round"] == nil &&
+                         request["direct_groups"] as? Int == groups && request["packed_experts"] as? String == packed.path &&
+                         request["native_metal"] == nil)
+            if layers == 3 && groups == 1 { precondition(options.roundMiB == 2795) }
+            options.packedExperts = nil
+            precondition(options.directGroups == 0 && options.minimumMiB == 324 * layers + 32)
+        }
         for layers in [-1, 48, Int.max] {
             precondition(LocalExpertCache("65536", asynchronous: false, decode: .streamlined,
                                           streamlined: LocalStreamlined(mappedLayers: layers)) == nil)
         }
-        // Every combination of the five controls, including mapped or native alone.
+        // Every combination of the original five controls, including mapped or native alone.
         for mask in 0..<32 {
             let reserve = mask & 1 != 0, protect = mask & 2 != 0, pack = mask & 4 != 0
             let layers = mask & 8 == 0 ? 0 : 47, native = mask & 16 != 0
@@ -1000,6 +1036,7 @@ struct ModelTests {
             precondition(reserve ? request["reserve_round"] as? Bool == true : request["reserve_round"] == nil)
             precondition(protect ? request["prefill_guard"] as? Bool == true : request["prefill_guard"] == nil)
             precondition(pack ? request["packed_experts"] as? String == packed.path : request["packed_experts"] == nil)
+            precondition(request["dynamic_reserve"] == nil && request["direct_groups"] == nil)
             precondition(native ? request["native_metal"] as? Bool == true : request["native_metal"] == nil)
             precondition(layers > 0 ? request["mapped_layers"] as? Int == layers : request["mapped_layers"] == nil)
             precondition(request["mixed_experts"] == nil && request["experimental_metal"] == nil &&
@@ -1053,7 +1090,8 @@ struct ModelTests {
                                 request["reserve_round"] == nil)
                 precondition(mode == .streamlined ? request["prefill_guard"] as? Bool == true :
                                 request["prefill_guard"] == nil)
-                precondition(request["packed_experts"] == nil)
+                precondition(request["packed_experts"] == nil && request["dynamic_reserve"] == nil &&
+                             request["direct_groups"] == nil)
                 precondition((request["adaptive_cache"] as? Bool) == (keep ? true : nil))
                 precondition(input(.mlx, metal: true, cache: config) == nil)
                 precondition(input(.mlx, stream: true, cache: config) == nil)
@@ -1161,9 +1199,16 @@ struct ModelTests {
             if prompt == "exit" { exit(1) }
             let modes = ["experimental_metal", "adaptive_metal", "mapped_layers", "native_metal", "mixed_experts"]
             let keys = modes.filter { request[$0] != nil }
-            let extra = ["reserve_round", "prefill_guard", "packed_experts"].filter { request[$0] != nil }
+            let extra = ["reserve_round", "dynamic_reserve", "prefill_guard", "packed_experts", "direct_groups"]
+                .filter { request[$0] != nil }
             var suffix = ""
-            if !extra.isEmpty {
+            if request["direct_groups"] != nil {
+                guard extra == ["dynamic_reserve", "packed_experts", "direct_groups"], keys.isEmpty,
+                      request["dynamic_reserve"] as? Bool == true, request["direct_groups"] as? Int == 1,
+                      let model = request["path"] as? String,
+                      request["packed_experts"] as? String == model + "/fixture.ramopack" else { exit(1) }
+                suffix = "|direct"
+            } else if !extra.isEmpty {
                 guard extra.count == 3, keys == ["mapped_layers", "native_metal"],
                       request["reserve_round"] as? Bool == true, request["prefill_guard"] as? Bool == true,
                       request["mapped_layers"] as? Int == 3, request["native_metal"] as? Bool == true,
@@ -1188,7 +1233,9 @@ struct ModelTests {
                 "expert_cache": ["hits": index - 1, "misses": 1, "peak_bytes": 100, "overlap_batches": 0]
             ]
             if keep { reply["request_index"] = prompt == "stale" ? 1 : index }
-            if request["adaptive_cache"] as? Bool == true { reply["active_cache_mib"] = 32 }
+            if request["adaptive_cache"] as? Bool == true {
+                reply["active_cache_mib"] = request["direct_groups"] != nil ? 1004 : 32
+            }
             let data = try JSONSerialization.data(withJSONObject: reply) + Data([10])
             output.write(data.prefix(20))
             output.write(data.dropFirst(20))
@@ -1219,14 +1266,17 @@ struct ModelTests {
         defer { runner.cancel() }
 
         func launch(_ runner: LocalModelRunner, keep: Bool = true, adaptive: Bool = true,
-                    decode: LocalMetalDecode = .standard) {
+                    decode: LocalMetalDecode = .standard, direct: Bool = false) {
+            let options = direct
+                ? LocalStreamlined(reserveRound: false, prefillGuard: false, packedExperts: packed,
+                                   dynamicReserve: true, directGroups: 1)
+                : LocalStreamlined(mappedLayers: 3, nativeMetal: true, packedExperts: packed)
             runner.start(model: model, environment: folder, backend: .mlx, checkpoint: folder,
                          prompt: "first", limit: 2, allowCPU: true, allowMetal: true, stream: true,
                          cache: LocalExpertCache("1004", asynchronous: false, adaptive: adaptive, keepLoaded: keep,
                                                  decode: decode, mappedLayers: decode == .mapped ? 3 : nil,
                                                  mixedExperts: decode == .mixed ? sidecar : nil,
-                                                 streamlined: decode == .streamlined ? LocalStreamlined(
-                                                     mappedLayers: 3, nativeMetal: true, packedExperts: packed) : nil))
+                                                 streamlined: decode == .streamlined ? options : nil))
         }
         func wait(_ done: () -> Bool) async throws {
             for _ in 0..<300 {
@@ -1256,12 +1306,13 @@ struct ModelTests {
         try Data([1]).write(to: packed)
         let modes: [(LocalMetalDecode, String)] = [(.experimental, "experimental_metal"), (.adaptive, "adaptive_metal"),
                                                   (.mapped, "mapped_layers"), (.native, "native_metal"), (.mixed, "mixed_experts"),
-                                                  (.streamlined, "streamlined")]
+                                                  (.streamlined, "streamlined"), (.streamlined, "direct")]
         for (mode, flag) in modes {
-            launch(runner, decode: mode)
+            let direct = flag == "direct"
+            launch(runner, decode: mode, direct: direct)
             try await wait { !runner.running }
             precondition(runner.loaded && model.localRunActive && !model.idle &&
-                         runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == 32 &&
+                         runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == (direct ? 1004 : 32) &&
                          runner.result?.text.hasSuffix("|first|2|\(flag)") == true)
             let first = pid(runner)
             runner.clear()

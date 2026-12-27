@@ -300,6 +300,10 @@ def configure_streaming(parser):
                         help="Enable native Metal execution locally, optionally with --mapped-layers")
     parser.add_argument("--reserve-round", action="store_true",
                         help="Reserve expert cache space for one decode pass")
+    parser.add_argument("--dynamic-reserve", action="store_true",
+                        help="Reserve a decode pass only when repeated evictions are detected")
+    parser.add_argument("--direct-groups", type=int, default=0, choices=range(9),
+                        help="Directly map this many eight-row groups per streamed layer from --packed-experts")
     parser.add_argument("--prefill-guard", action="store_true",
                         help="Limit eviction of reusable experts during prompt processing")
     parser.add_argument("--packed-experts", metavar="PATH",

@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.20.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.21.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -42,7 +42,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.20.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.20.0/Ramo-0.20.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.21.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.21.0/Ramo-0.21.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -591,12 +591,16 @@ On an [M5 with 24 GiB](STREAMING.md#m5-measurements), reserving one decode step 
 
 ### Step 35.6 — Test where the remaining decode time goes
 
+The [decode guide](DECODE.md) covers the optional dynamic reserve and direct groups in **Streamlined Metal**. The [profiling guide](examples/STREAM_PROFILE.md) explains how to time ordinary generation, file access, copies and sampled Metal command buffers separately.
+
 - [ ] Measure per-token file waits, slot copies and GPU execution on the same inputs. Include a warm replay to estimate how much time is recoverable by improving storage alone.
-- [ ] Trigger the reserve only when recent selections repeatedly miss at the current budget. Check both recovery and the cost of switching back on new topics.
+- [x] Trigger the reserve only when recent selections repeatedly miss at the current budget. Check both recovery and the cost of switching back on new topics.
 - [ ] Compare direct views of small, aligned groups of packed rows against copying into the cache. Limit mapped bytes, verify every output and measure first-token and worst-response latency.
 
 ### Step 36 — Evaluate placement on physical computers
 
+- [x] Measure a [USB network between two Macs](MODELS.md#qwen3-computation-over-usb-networking) with a one-bank control. Check which interface carried the traffic.
+- [ ] Resolve the two-layer token discrepancy on the physical M2 Pro before using its timings.
 - [ ] Compare the best local policy against approved distributed runs over Wi-Fi and Thunderbolt. Include upload, prompt processing, decoding and revocation.
 
 ### Next placement decisions

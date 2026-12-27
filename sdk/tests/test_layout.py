@@ -183,6 +183,41 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(high.buffers, [])
             self.assertEqual(layout.stats()["evictions"], 3 * (attempt + 1))
 
+    def test_packed_group_routes_share_bytes_and_charge_their_budget(self):
+        first, second = self.bank(), self.bank(layer=1)
+        backend, packed = self.backend(first, second), self.packed(first, second)
+        layout = self.layout.ExpertLayout(backend, packed=packed, direct_groups=1, dynamic_reserve=True)
+        with patch.object(self.layout, "MIB", first.size // 2):
+            with self.assertRaises(MemoryError):
+                layout.allocate(backend, 63)
+            pool = layout.allocate(backend, 64)
+        try:
+            self.assertEqual(pool.cache.slots, 16)
+            self.assertEqual(layout.stats()["resident_bytes"], 16 * first.size)
+            for i, current in enumerate(layout.bound):
+                raw = self.np.frombuffer(packed.data, self.np.uint8)
+                for _, key, start, n, _, dtype, name in first.fields:
+                    field = current.direct[name][key]
+                    data = self.np.asarray(field.view(self.mx.uint8))
+                    self.assertTrue(self.np.shares_memory(raw, data))
+                    for j in (0, 7):
+                        at = packed.offset + (128 * i + j) * first.size + start
+                        self.assertEqual(data[j].tobytes(), packed.data[at:at + n])
+            self.check_route(layout.bound[0], [[0, 7, 0, 2]])
+            self.check_route(layout.bound[1], [[7, 8, 127, 0]])
+            self.assertEqual(pool.cache.dynamic_stats()["dynamic_rounds"], 1)
+            self.assertEqual(layout.counters()["mapped_routes"], 6)
+            self.assertEqual(layout.stats()["misses"], 2)
+            self.check_route(layout.bound[0], [[3, 5, 9], [127, 2, 1], [4, 17, 0]])
+            self.check_route(layout.bound[1], [[15, 16], [9, 21]])
+            self.assertEqual(layout.stats()["misses"], 9)
+            self.check_route(layout.bound[0], [[0, 1], [1, 23]])
+            self.check_route(layout.bound[1], [[0, 1]])
+            self.assertEqual(pool.cache.dynamic_stats()["dynamic_rounds"], 1)
+            self.assertLessEqual(layout.stats()["peak_bytes"], layout.capacity)
+        finally:
+            layout.release()
+
     def test_python_packed_partial_read_and_bad_geometry_are_rejected(self):
         bank = self.bank()
         backend, packed = self.backend(bank), self.packed(bank)

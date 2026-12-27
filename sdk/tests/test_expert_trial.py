@@ -70,6 +70,16 @@ class PairTests(unittest.TestCase):
                     self.run_pair()
                 self.assertNotIn("release_control", self.placements)
 
+    def test_mismatch_reports_only_prefix_and_lengths(self):
+        self.fault = PROMPT
+        with self.assertRaisesRegex(RamoError, "after 0 matching tokens") as error:
+            self.run_pair()
+        self.assertNotIn(PROMPT, str(error.exception))
+        self.assertNotIn("private output", str(error.exception))
+        self.fault = ""
+        with self.assertRaisesRegex(RamoError, "after 2 matching tokens .*expected 3, got 2"):
+            compare(self.model, self.bank, (2, 4, 9), limit=3, repetitions=2)
+
     def test_no_retry_after_loss(self):
         self.fault = "revoked"
         with self.assertRaisesRegex(RamoError, "Revoked"):

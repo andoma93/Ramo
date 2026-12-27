@@ -1,0 +1,332 @@
+{
+  "pairs": 10,
+  "paired_wins": 0,
+  "same_ids": true,
+  "tokens": 8,
+  "unseen_tokens": 8,
+  "load_ms": 1770.4525832086802,
+  "upload_ms": 14179.086999967694,
+  "bank_bytes": 339738624,
+  "first_remote": {
+    "ttft_ms": 746.2764997035265,
+    "elapsed_ms": 1250.803249888122,
+    "decode_tps": 13.951283281011841,
+    "peak_bytes": 4360337872,
+    "wall_ms": 1251.0228748433292,
+    "calls": 10,
+    "sent": 53560,
+    "received": 53248,
+    "wait_ms": 63.75912623479962
+  },
+  "remote_start_ms": 17200.562458019704,
+  "local": {
+    "ttft_ms": 377.13337573222816,
+    "elapsed_ms": 771.9369374681264,
+    "decode_tps": 17.807288589451566,
+    "peak_bytes": 4360337872.0,
+    "wall_ms": 772.0923540182412,
+    "calls": 0.0,
+    "sent": 0.0,
+    "received": 0.0,
+    "wait_ms": 0.0
+  },
+  "remote": {
+    "ttft_ms": 411.98914591223,
+    "elapsed_ms": 850.2859999425709,
+    "decode_tps": 15.894822235654296,
+    "peak_bytes": 4360337872.0,
+    "wall_ms": 850.4258752800524,
+    "calls": 10.0,
+    "sent": 53560.0,
+    "received": 53248.0,
+    "wait_ms": 41.33516550064087
+  },
+  "held_out": {
+    "local": {
+      "ttft_ms": 1980.1312079653144,
+      "elapsed_ms": 3552.904791198671,
+      "decode_tps": 4.458915513256127,
+      "peak_bytes": 4386296530,
+      "wall_ms": 3553.067959379405,
+      "calls": 0,
+      "sent": 0,
+      "received": 0,
+      "wait_ms": 0.0
+    },
+    "remote": {
+      "ttft_ms": 600.6011660210788,
+      "elapsed_ms": 1059.4575833529234,
+      "decode_tps": 15.334862712709976,
+      "peak_bytes": 4386296530,
+      "wall_ms": 1059.619416948408,
+      "calls": 10,
+      "sent": 65920,
+      "received": 65536,
+      "wait_ms": 60.9489562921226
+    }
+  },
+  "payload_per_output_token": 13351.0,
+  "wall_change_percent": 10.145615463504587,
+  "after_drop": {
+    "ttft_ms": 411.4773329347372,
+    "elapsed_ms": 841.0723330453038,
+    "decode_tps": 16.38868498213834,
+    "peak_bytes": 4020599248,
+    "wall_ms": 841.2145832553506,
+    "calls": 10,
+    "sent": 53560,
+    "received": 53248,
+    "wait_ms": 37.77666622772813
+  },
+  "mlx_peak_reduction_bytes": 339738624.0,
+  "samples": {
+    "local": [
+      {
+        "ttft_ms": 403.4003745764494,
+        "elapsed_ms": 799.4735827669501,
+        "decode_tps": 17.7775633171764,
+        "peak_bytes": 4360337872,
+        "wall_ms": 799.6253329329193,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 377.02729227021337,
+        "elapsed_ms": 772.3845420405269,
+        "decode_tps": 17.81402225586235,
+        "peak_bytes": 4360337872,
+        "wall_ms": 772.5186659954488,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 379.24970872700214,
+        "elapsed_ms": 770.5181245692074,
+        "decode_tps": 18.001184888743968,
+        "peak_bytes": 4360337872,
+        "wall_ms": 770.6541251391172,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 372.3696246743202,
+        "elapsed_ms": 765.0903747417033,
+        "decode_tps": 17.935450309021363,
+        "peak_bytes": 4360337872,
+        "wall_ms": 765.220208093524,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 383.34633270278573,
+        "elapsed_ms": 794.2902906797826,
+        "decode_tps": 17.13478105403872,
+        "peak_bytes": 4360337872,
+        "wall_ms": 794.420541729778,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 377.23945919424295,
+        "elapsed_ms": 772.9809172451496,
+        "decode_tps": 17.795122866649645,
+        "peak_bytes": 4360337872,
+        "wall_ms": 773.1307921931148,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 377.46558291837573,
+        "elapsed_ms": 771.489332895726,
+        "decode_tps": 17.87213699441566,
+        "peak_bytes": 4360337872,
+        "wall_ms": 771.6660420410335,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 371.39412527903914,
+        "elapsed_ms": 766.2956663407385,
+        "decode_tps": 17.834336249367094,
+        "peak_bytes": 4360337872,
+        "wall_ms": 766.420875210315,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 370.921665802598,
+        "elapsed_ms": 766.5720409713686,
+        "decode_tps": 17.800554923040778,
+        "peak_bytes": 4360337872,
+        "wall_ms": 766.7072918266058,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      },
+      {
+        "ttft_ms": 374.9276250600815,
+        "elapsed_ms": 782.3065840639174,
+        "decode_tps": 17.291851112997193,
+        "peak_bytes": 4360337872,
+        "wall_ms": 782.4481250718236,
+        "calls": 0,
+        "sent": 0,
+        "received": 0,
+        "wait_ms": 0.0
+      }
+    ],
+    "remote": [
+      {
+        "ttft_ms": 419.4824588485062,
+        "elapsed_ms": 906.8116247653961,
+        "decode_tps": 14.469028012500823,
+        "peak_bytes": 4360337872,
+        "wall_ms": 907.0502500981092,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 40.69962352514267
+      },
+      {
+        "ttft_ms": 411.62833385169506,
+        "elapsed_ms": 878.4489170648158,
+        "decode_tps": 15.073953908442585,
+        "peak_bytes": 4360337872,
+        "wall_ms": 878.5905842669308,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 40.08099902421236
+      },
+      {
+        "ttft_ms": 411.0566657036543,
+        "elapsed_ms": 840.7346247695386,
+        "decode_tps": 16.383421984678385,
+        "peak_bytes": 4360337872,
+        "wall_ms": 840.8846668899059,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 57.871000841259956
+      },
+      {
+        "ttft_ms": 397.0757080242038,
+        "elapsed_ms": 838.8560409657657,
+        "decode_tps": 15.930869126355633,
+        "peak_bytes": 4360337872,
+        "wall_ms": 838.999958243221,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 39.40887516364455
+      },
+      {
+        "ttft_ms": 412.34995797276497,
+        "elapsed_ms": 856.1460408382118,
+        "decode_tps": 15.85877534495296,
+        "peak_bytes": 4360337872,
+        "wall_ms": 856.2844167463481,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 62.75066640228033
+      },
+      {
+        "ttft_ms": 395.71112487465143,
+        "elapsed_ms": 830.2485840395093,
+        "decode_tps": 16.201614409806716,
+        "peak_bytes": 4360337872,
+        "wall_ms": 830.3924594074488,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 36.72633459791541
+      },
+      {
+        "ttft_ms": 414.4915002398193,
+        "elapsed_ms": 866.3407922722399,
+        "decode_tps": 15.57773505980671,
+        "peak_bytes": 4360337872,
+        "wall_ms": 866.503834258765,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 56.97546014562249
+      },
+      {
+        "ttft_ms": 417.70079219713807,
+        "elapsed_ms": 843.9497919753194,
+        "decode_tps": 16.51343896965199,
+        "peak_bytes": 4360337872,
+        "wall_ms": 844.0964999608696,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 37.82625123858452
+      },
+      {
+        "ttft_ms": 418.6315000988543,
+        "elapsed_ms": 959.191707894206,
+        "decode_tps": 13.029149229626151,
+        "peak_bytes": 4360337872,
+        "wall_ms": 959.3567498959601,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 53.6370393820107
+      },
+      {
+        "ttft_ms": 403.1310840509832,
+        "elapsed_ms": 844.4259590469301,
+        "decode_tps": 15.94804281279786,
+        "peak_bytes": 4360337872,
+        "wall_ms": 844.5673338137567,
+        "calls": 10,
+        "sent": 53560,
+        "received": 53248,
+        "wait_ms": 41.97070747613907
+      }
+    ]
+  },
+  "cold_local": {
+    "ttft_ms": 2178.1191658228636,
+    "elapsed_ms": 4437.895500101149,
+    "decode_tps": 3.1030296714610857,
+    "peak_bytes": 4360337872,
+    "wall_ms": 4438.805832993239
+  },
+  "local_start_ms": 6209.258416201919,
+  "layer": 0,
+  "resident_layers": 10,
+  "workload": "qwen",
+  "stage_layers": null,
+  "grant_mib": 384,
+  "unlimited": false,
+  "route_metrics": [
+    {
+      "selected": true,
+      "samples": 21,
+      "rttMs": 0.408208,
+      "p95Ms": 0.55475,
+      "mibPerSec": 33.31945022907122
+    }
+  ],
+  "released_bytes_in_use": 0
+}

@@ -5,11 +5,11 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | Configuration | Evidence | Still required |
 | --- | --- | --- |
 | macOS, one Apple silicon Mac | Rust worker, two loopback TLS peers, Swift model and subprocess bridge. Two temporary identities also discovered each other on the Wi-Fi interface and verified a 1 MiB block on the same host. | Clean installation, local alert delivery, real lock, sleep and pressure |
-| macOS to macOS | Two physical Macs on Wi-Fi with separate one-time storage and Qwen3 compute grants | Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
+| macOS to macOS | Two physical Macs on Wi-Fi with separate one-time storage and Qwen3 compute grants. [USB networking](MODELS.md#qwen3-computation-over-usb-networking) passed a single expert bank trial. | Full layer parity, Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
 | Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
 | Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
-| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+| Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
 ## Version 0.20.0 results
 

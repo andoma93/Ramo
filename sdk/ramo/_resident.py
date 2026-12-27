@@ -23,7 +23,7 @@ def prefill_priority(route, limit):
 class GlobalExpertCache:
     """Assign fixed-size slots in a single pool. Only the owner changes metadata."""
 
-    # Optional benchmark observer. Production workers retain no extra routes.
+    # Optional benchmark observer. Production workers do not record a route trace.
     observer = None
 
     def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0, adaptive=False):
@@ -44,18 +44,31 @@ class GlobalExpertCache:
         self.slot_map = None
         self._topic = None
         self._topic_limit = count
+        self._initial_protected = self._protected
         self._default_protected = self._protected
         self._admission_age = self.slots // 4 if 0 < 4 * round_size <= self.slots else 0
         self._loaded_at = None
         self._topic_requests = self._topic_demotions = self._topic_promotions = 0
         self.prefill_limit = 0
+        self._dynamic_layers = 0
+        self._dynamic_active = False
+        self._dynamic_rounds = self._dynamic_active_rounds = 0
+        self._dynamic_activations = self._dynamic_releases = self._dynamic_reloads = 0
 
-    def configure_streaming(self, layers, *, reserve_round=False, prefill_guard=False):
+    def configure_streaming(self, layers, *, reserve_round=False, prefill_guard=False, dynamic_reserve=False):
         """Set the partition before the first load, including after an adaptive resize."""
         if (self._closed or self._hot or self._cold or type(layers) is not int or layers < 1
-                or type(reserve_round) is not bool or type(prefill_guard) is not bool):
+                or type(reserve_round) is not bool or type(prefill_guard) is not bool
+                or type(dynamic_reserve) is not bool):
             raise ValueError("Configure a fresh cache with a positive streamed layer count.")
+        if reserve_round and dynamic_reserve:
+            raise ValueError("Choose either a fixed or a dynamic decode reserve.")
         routes = layers * 8
+        self._protected = self._default_protected = self._initial_protected
+        self.prefill_limit = 0
+        # Skip tracking if one round cannot fit or the default split already leaves room.
+        self._dynamic_layers = layers if dynamic_reserve and 0 <= self.slots - routes < self._protected else 0
+        self.reset_dynamic()
         if reserve_round and self.slots >= routes:
             self._protected = min(self._protected, self.slots - routes)
             self._default_protected = self._protected
@@ -64,10 +77,78 @@ class GlobalExpertCache:
             # The other half stays available to earlier and later decode rows.
             self.prefill_limit = max(1, self.slots // (2 * layers))
 
+    def dynamic_stats(self):
+        """Cumulative counts for this pool, independent of the worker protocol."""
+        return dict(dynamic_rounds=self._dynamic_rounds, dynamic_active_rounds=self._dynamic_active_rounds,
+                    dynamic_activations=self._dynamic_activations, dynamic_releases=self._dynamic_releases,
+                    dynamic_reloads=self._dynamic_reloads)
+
+    def reset_dynamic(self):
+        """Forget the last decode pass at a request boundary without flushing rows."""
+        if self._dynamic_layers:
+            self._dynamic_start = None
+            self._last_routes = {}
+            self._layer_count = self._reloads = self._round_misses = 0
+            if self._dynamic_active:
+                self._release_dynamic()
+
+    def _release_dynamic(self):
+        self._dynamic_active = False
+        self._protected = self._default_protected
+        self._dynamic_releases += 1
+
+    def direct_pass(self, layer, single):
+        """A fully mapped selection still completes one layer of the sweep."""
+        if self._dynamic_layers:
+            if single:
+                self._track_decode(layer, (), ())
+            else:
+                self.reset_dynamic()
+
+    def _track_decode(self, layer, ids, missing):
+        # A mapped prefix shifts the first streamed layer. Only compare complete,
+        # consecutive sweeps and retain at most eight IDs per streamed layer.
+        if self._dynamic_start is None:
+            self._dynamic_start = layer
+        if layer != self._dynamic_start + self._layer_count or len(ids) > 8:
+            self.reset_dynamic()
+            return
+        previous = self._last_routes.get(layer)
+        if missing and previous:
+            self._reloads += len(previous.intersection(missing))
+        self._last_routes[layer] = set(ids)
+        self._round_misses += len(missing)
+        self._layer_count += 1
+        if self._layer_count < self._dynamic_layers:
+            return
+
+        self._dynamic_rounds += 1
+        self._dynamic_reloads += self._reloads
+        if self._dynamic_active:
+            self._dynamic_active_rounds += 1
+            # A reserve suppresses immediate reloads by design. Release only
+            # after three passes with at most two misses per layer on average.
+            self._quiet = self._quiet + 1 if self._round_misses <= 2 * self._dynamic_layers else 0
+            if self._quiet >= 3:
+                self._release_dynamic()
+        elif self._reloads >= self._dynamic_layers:
+            # At least one row per layer on average was selected again but
+            # already evicted. Demote old protected rows without moving bytes.
+            self._dynamic_active = True
+            self._quiet = 0
+            self._dynamic_activations += 1
+            self._protected = self.slots - 8 * self._dynamic_layers
+            while len(self._hot) > self._protected:
+                key, slot = self._hot.popitem(last=False)
+                self._cold[key] = slot
+                self._cold.move_to_end(key, last=False)
+        self._layer_count = self._reloads = self._round_misses = 0
+
     def begin_topic(self):
         """Start a new request without moving weights or reserving slots."""
         if self._closed or self._topic is not None:
             raise RuntimeError("Expected an idle expert cache.")
+        self.reset_dynamic()
         self._topic = {}
         self._topic_room = self._topic_limit
         self._topic_requests += 1
@@ -190,6 +271,9 @@ class GlobalExpertCache:
         """
         if self._closed:
             raise RuntimeError("The expert cache is closed.")
+        # Only single-position dispatch provides on_hits, even with synchronous reads.
+        if self._dynamic_layers and on_hits is None and self._dynamic_start is not None:
+            self.reset_dynamic()
         if len(ids) > self.slots:
             self._bypassed += len(ids)
             return None
@@ -212,6 +296,8 @@ class GlobalExpertCache:
         if self.observer is not None:
             self.observer(layer, records, missing, on_hits is None, promote)
         if not missing:
+            if self._dynamic_layers and on_hits is not None and self._topic is None:
+                self._track_decode(layer, ids, missing)
             if self._topic is not None and layer not in self._topic:
                 self._topic_route(layer, ids)
             if self._previous is not None:
@@ -262,10 +348,13 @@ class GlobalExpertCache:
                 self._cold[layer, i] = slot
         if self._previous is not None:
             self._previous[layer] = set(ids)
+        if self._dynamic_layers and on_hits is not None and self._topic is None:
+            self._track_decode(layer, ids, missing)
         return records
 
     def close(self):
         self._closed = True
+        self.reset_dynamic()
         self.end_topic()
         self._loaded_at = None
         self.slot_map = None

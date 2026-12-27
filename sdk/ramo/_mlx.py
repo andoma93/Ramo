@@ -132,19 +132,22 @@ class MLXBackend:
                     raise ValueError("Unsupported Metal expert layout.")
 
     def accelerate(self, *, mapped_layers=0, native=False, reserve_round=False, prefill_guard=False,
-                   packed_experts=None):
+                   packed_experts=None, dynamic_reserve=False, direct_groups=0):
         """Configure a lossless combination of local expert storage and admission options."""
+        from .model import _streaming_minimum
+        minimum = _streaming_minimum(mapped_layers, direct_groups, packed_experts, reserve_round, dynamic_reserve)
         self.experimental_decode()
-        if (type(mapped_layers) is not int or not 0 <= mapped_layers <= 47
-                or any(type(v) is not bool for v in (native, reserve_round, prefill_guard))
-                or not (mapped_layers or native or reserve_round or prefill_guard or packed_experts is not None)
-                or self.active_cache_mib < 324 * mapped_layers + 32):
+        if (any(type(v) is not bool for v in (native, reserve_round, prefill_guard, dynamic_reserve))
+                or not (mapped_layers or native or reserve_round or prefill_guard or dynamic_reserve
+                        or packed_experts is not None)
+                or self.active_cache_mib < minimum):
             raise ValueError("Invalid expert storage or cache configuration.")
         if packed_experts is not None:
             from ._packed import Packed
             self._packed = Packed(packed_experts, self._path, self._advice)
         self._install_layout(mapped=mapped_layers, native=native, packed=self._packed,
-                             reserve_round=reserve_round, prefill_guard=prefill_guard)
+                             reserve_round=reserve_round, prefill_guard=prefill_guard,
+                             dynamic_reserve=dynamic_reserve, direct_groups=direct_groups)
 
     def mixed_decode(self, path):
         """Use the original hot experts and a local validated lower-bit sidecar."""
@@ -261,6 +264,8 @@ class MLXBackend:
                             check_pressure(snapshot()["pressure_level"])
                         yield token
                 finally:
+                    if getattr(self, "_layout", None) and self._layout.dynamic_reserve:
+                        self._pool.cache.reset_dynamic()
                     if policy:
                         if policy.topic:
                             self._pool.cache.end_topic()
@@ -669,8 +674,9 @@ class _CachedExperts(_MappedExperts):
                 return answer
         return self.bank(x, slots)
 
-    def __call__(self, x, indices):
-        single = indices.size == indices.shape[-1]
+    def __call__(self, x, indices, *, prefill=False):
+        # A split prefill can leave only one route on the streamed side.
+        single = not prefill and indices.size == indices.shape[-1]
         promote = None
         if single:
             route = indices.reshape(-1).tolist()

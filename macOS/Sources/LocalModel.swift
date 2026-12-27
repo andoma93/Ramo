@@ -39,19 +39,43 @@ enum LocalExpertFile: String {
 }
 
 struct LocalStreamlined: Equatable {
+    enum Reserve { case off, fixed, dynamic }
+    static let groupRange = 0...8
+
     var reserveRound = true
     var prefillGuard = true
     var mappedLayers = 0
     var nativeMetal = false
-    var packedExperts: URL?
-
-    var enabled: Bool { reserveRound || prefillGuard || packedExperts != nil }
-
-    var roundMiB: Int {
-        guard (0...47).contains(mappedLayers) else { return Int.max }
-        // Eight experts per streamed layer. One 128-expert bank occupies 324 MiB.
-        return 324 * mappedLayers + ((48 - mappedLayers) * 8 * 324 + 127) / 128
+    var packedExperts: URL? {
+        didSet { if packedExperts == nil { directGroups = 0 } }
     }
+    var dynamicReserve = false
+    var directGroups = 0
+
+    var reserve: Reserve {
+        get { dynamicReserve ? .dynamic : reserveRound ? .fixed : .off }
+        set {
+            reserveRound = newValue == .fixed
+            dynamicReserve = newValue == .dynamic
+        }
+    }
+
+    var enabled: Bool {
+        !(reserveRound && dynamicReserve) && (directGroups == 0 || packedExperts != nil) &&
+            (reserveRound || dynamicReserve || prefillGuard || packedExperts != nil)
+    }
+
+    // Each group of eight experts costs 20.25 MiB per streamed layer.
+    // Add all fractional sizes before rounding up to the nearest MiB.
+    private func requiredMiB(forRound: Bool) -> Int {
+        guard (0...47).contains(mappedLayers), Self.groupRange.contains(directGroups) else { return Int.max }
+        let groups = directGroups + (forRound ? 1 : 0)
+        let mapped = 324 * mappedLayers + ((48 - mappedLayers) * groups * 81 + 3) / 4
+        return mapped + (forRound ? 0 : 32)
+    }
+
+    var minimumMiB: Int { requiredMiB(forRound: false) }
+    var roundMiB: Int { max(minimumMiB, requiredMiB(forRound: true)) }
 }
 
 struct LocalExpertCache: Equatable {
@@ -81,7 +105,8 @@ struct LocalExpertCache: Equatable {
           streamlined: LocalStreamlined? = nil) {
         let options = decode == .streamlined ? (streamlined ?? LocalStreamlined()) : nil
         let layers = options?.mappedLayers ?? mappedLayers ?? 0
-        guard let value = Self.budget(text), value >= decode.minimumMiB(layers: layers),
+        let minimum = options?.minimumMiB ?? decode.minimumMiB(layers: layers)
+        guard let value = Self.budget(text), value >= minimum,
               (decode == .mapped) == (mappedLayers != nil), (decode == .mixed) == (mixedExperts != nil),
               (decode == .streamlined || streamlined == nil), options?.enabled != false,
               mixedExperts.map({ Self.validSidecarPath($0, kind: .mixed) }) ?? true,
@@ -171,8 +196,9 @@ final class LocalModelRunner: ObservableObject {
         let mappedLayers: Int?
         let nativeMetal: Bool?
         let mixedExperts: String?
-        let reserveRound, prefillGuard: Bool?
+        let reserveRound, dynamicReserve, prefillGuard: Bool?
         let packedExperts: String?
+        let directGroups: Int?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
@@ -185,8 +211,10 @@ final class LocalModelRunner: ObservableObject {
             case nativeMetal = "native_metal"
             case mixedExperts = "mixed_experts"
             case reserveRound = "reserve_round"
+            case dynamicReserve = "dynamic_reserve"
             case prefillGuard = "prefill_guard"
             case packedExperts = "packed_experts"
+            case directGroups = "direct_groups"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -211,8 +239,10 @@ final class LocalModelRunner: ObservableObject {
             self.nativeMetal = cache?.decode == .native || options?.nativeMetal == true ? true : nil
             self.mixedExperts = cache?.mixedExperts?.path
             self.reserveRound = options?.reserveRound == true ? true : nil
+            self.dynamicReserve = options?.dynamicReserve == true ? true : nil
             self.prefillGuard = options?.prefillGuard == true ? true : nil
             self.packedExperts = options?.packedExperts?.path
+            self.directGroups = (options?.directGroups ?? 0) > 0 ? options?.directGroups : nil
         }
 
         var frame: Data? {
@@ -296,7 +326,7 @@ final class LocalModelRunner: ObservableObject {
             panel.message = "Select a trusted local .\(sidecar.rawValue) file prepared for this checkpoint."
             return panel
         }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.20.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.21.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -322,7 +352,7 @@ final class LocalModelRunner: ObservableObject {
         case .mapped:
             return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
         default:
-            return "Expert cache run failed. Check Ramo SDK 0.20.0, the streamed Qwen3 MoE model and available memory."
+            return "Expert cache run failed. Check Ramo SDK 0.21.0, the streamed Qwen3 MoE model and available memory."
         }
     }
 
@@ -682,7 +712,7 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.20.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.21.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -778,16 +808,18 @@ struct LocalModelSheet: View {
     }
 
     private var minimumCacheMiB: Int {
-        decode.minimumMiB(layers: decode == .streamlined ? streamlined.mappedLayers : mappedLayers)
+        decode == .streamlined ? streamlined.minimumMiB : decode.minimumMiB(layers: mappedLayers)
     }
 
     private var streamlinedSummary: String {
         var items: [String] = []
-        if streamlined.reserveRound { items.append("Decode reserve") }
+        if streamlined.reserveRound { items.append("Fixed reserve") }
+        if streamlined.dynamicReserve { items.append("Dynamic reserve") }
         if streamlined.prefillGuard { items.append("Prefill guard") }
         if streamlined.mappedLayers > 0 { items.append("\(streamlined.mappedLayers) mapped") }
         if streamlined.nativeMetal { items.append("Native Metal") }
         if streamlined.packedExperts != nil { items.append("Packed experts") }
+        if streamlined.directGroups > 0 { items.append("\(streamlined.directGroups * 8) direct experts per layer") }
         return items.joined(separator: " · ")
     }
 
@@ -812,17 +844,35 @@ struct LocalModelSheet: View {
 
     private var streamlinedOptions: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 20) {
-                Toggle("Reserve one decode step", isOn: setting($streamlined.reserveRound))
-                    .help("Keep room for one decoding step when the active cache is large enough.")
-                Toggle("Protect cache during prefill", isOn: setting($streamlined.prefillGuard))
-                    .help("Reduce eviction of cached experts while processing the prompt.")
+            Picker("Decode reserve", selection: setting($streamlined.reserve)) {
+                Text("Off").tag(LocalStreamlined.Reserve.off)
+                Text("Fixed").tag(LocalStreamlined.Reserve.fixed)
+                Text("Dynamic").tag(LocalStreamlined.Reserve.dynamic)
             }
-            if streamlined.reserveRound, adaptiveCache || (LocalExpertCache.budget(cacheBudget) ?? 0) < streamlined.roundMiB {
+            .pickerStyle(.segmented)
+            .help("Keep room for one decode step either continuously or after repeated cache misses.")
+            if streamlined.dynamicReserve {
+                Text("Dynamic reserve makes room for new experts when cache misses persist.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if streamlined.reserve != .off, adaptiveCache || (LocalExpertCache.budget(cacheBudget) ?? 0) < streamlined.roundMiB {
                 Text("The reserve applies only when the active cache reaches \(streamlined.roundMiB) MiB.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Toggle("Protect cache during prefill", isOn: setting($streamlined.prefillGuard))
+                .help("Reduce eviction of cached experts while processing the prompt.")
             expertFile(.packed)
+            if streamlined.packedExperts != nil {
+                HStack {
+                    Stepper("Direct groups \(streamlined.directGroups)", value: setting($streamlined.directGroups),
+                            in: LocalStreamlined.groupRange)
+                        .monospacedDigit()
+                        .help("Each group reads eight packed experts directly and needs 20.25 MiB per streamed layer.")
+                    Spacer()
+                    Text("\(streamlined.directGroups * 8) experts per streamed layer")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
             if !streamlined.enabled {
                 Text("Choose a reserve, prefill protection or a packed file to continue.")
                     .foregroundStyle(.orange).font(.callout)

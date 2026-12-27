@@ -203,6 +203,8 @@ def main():
     parser.add_argument("--mixed-experts", type=Path)
     parser.add_argument("--packed-experts", type=Path)
     parser.add_argument("--reserve-round", action="store_true")
+    parser.add_argument("--dynamic-reserve", action="store_true")
+    parser.add_argument("--direct-groups", type=int, choices=range(9), default=0)
     parser.add_argument("--prefill-guard", action="store_true")
     parser.add_argument("--stream-counters", action="store_true", help="Track streamed 4-bit row reuse")
     parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
@@ -227,7 +229,7 @@ def main():
             parser.error("Choose either fixed or adaptive Metal options.")
         config["fused"] = True
     lossless = bool(args.mapped_layers or args.native_metal or args.reserve_round or args.prefill_guard
-                    or args.packed_experts)
+                    or args.packed_experts or args.direct_groups or args.dynamic_reserve)
     storage = lossless or bool(args.mixed_experts)
     if storage and (any(config.values()) or (args.mixed_experts and lossless)):
         parser.error("Choose mixed precision, lossless streaming or a previous Metal option.")
@@ -260,7 +262,8 @@ def main():
         elif storage:
             model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal,
                              reserve_round=args.reserve_round, prefill_guard=args.prefill_guard,
-                             packed_experts=args.packed_experts)
+                             packed_experts=args.packed_experts, dynamic_reserve=args.dynamic_reserve,
+                             direct_groups=args.direct_groups)
         elif any(adaptive.values()):
             model.adaptive_decode(**adaptive)
         elif any(config.values()):
@@ -282,6 +285,9 @@ def main():
             if snapshot()["pressure_level"] != 1:
                 raise SystemExit("Stopped under memory pressure.")
             before = decode_stats(model, True) if args.decode_counters else None
+            if before is not None and model._pool is not None:
+                before.update(model._pool.cache.dynamic_stats())
+                original_cache = model._pool.cache
             if args.stream_counters:
                 counters = StreamCounters()
                 GlobalExpertCache.observer = counters
@@ -305,7 +311,12 @@ def main():
                 row.update(mapped_layers=args.mapped_layers, native=int(args.native_metal),
                            reserve_round=int(args.reserve_round), prefill_guard=int(args.prefill_guard),
                            packed=int(args.packed_experts is not None),
+                           dynamic_reserve=int(args.dynamic_reserve), direct_groups=args.direct_groups,
                            cold_bits=mixed.bits if mixed else 0, hot_count=mixed.hot if mixed else 0)
+                if model._pool is not None:
+                    row.update({key: value - (before[key] if model._pool.cache is original_cache else 0)
+                                for key, value in model._pool.cache.dynamic_stats().items()})
+                    del original_cache
                 row.update({key: value - before[key] for key, value in decode_stats(model, True).items()})
             rows.append(row)
     finally:
