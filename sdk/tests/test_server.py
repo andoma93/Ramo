@@ -148,6 +148,22 @@ class ServerTests(unittest.TestCase):
                 self.request("/v1/completions", dict(model="ramo", prompt="x") | options, 400)
         self.model.generate.assert_not_called()
 
+    def test_rejects_oversize_headers_without_waiting_for_a_body(self):
+        client = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        self.addCleanup(client.close)
+        client.putrequest("POST", "/v1/completions")
+        client.putheader("Authorization", "Bearer " + self.key)
+        client.putheader("Content-Type", "application/json")
+        client.putheader("Content-Length", "131073")
+        client.endheaders()
+        reply = client.getresponse()
+        self.assertEqual(reply.status, 400)
+        self.assertIn("error", json.loads(reply.read()))
+        # A local client that withholds the body must not block other requests.
+        self.request("/health")
+        self.model.generate.assert_not_called()
+        self.assertFalse(self.server.failed)
+
     def test_failure_is_sanitized_without_retry(self):
         self.model.generate.side_effect = RamoError("private path")
         response = self.request("/v1/completions", dict(model="ramo", prompt="private"), 503)

@@ -186,12 +186,27 @@ class _Handler(BaseHTTPRequestHandler):
         if not chat and self.path != "/v1/completions":
             return self._error(404, "Unknown endpoint.")
         lengths = self.headers.get_all("Content-Length", [])
-        if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0])
-                or not 1 <= int(lengths[0]) <= 131072 or self.headers.get_content_type() != "application/json"):
-            return self._error(400, "Send up to 128 KiB of JSON with Content-Length.")
+        size = int(lengths[0]) if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,6}", lengths[0]) else 0
+        if not 1 <= size <= 131072 or self.headers.get_content_type() != "application/json":
+            self._error(400, "Send up to 128 KiB of JSON with Content-Length.")
+            # Windows can reset a connection closed with unread input and
+            # discard the response. Give an authenticated local sender a
+            # bounded interval to finish, without parsing the rejected body.
+            self.wfile.flush()
+            deadline = time.monotonic() + 0.25
+            while size and (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(min(size, 16384))
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                size -= len(chunk)
+            return
         try:
-            body = self.rfile.read(int(lengths[0]))
-            if len(body) != int(lengths[0]):
+            body = self.rfile.read(size)
+            if len(body) != size:
                 raise ValueError
             data = json.loads(body.decode())
             if not isinstance(data, dict):

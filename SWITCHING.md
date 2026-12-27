@@ -21,6 +21,10 @@ Rates are tokens/s. Aggregate decode divides the total number of intervals by th
 
 In 0.16.0 we ran adaptive synchronous, adaptive asynchronous and fixed synchronous, then reversed that order. Two separate fixed asynchronous controls followed. The adaptive pool stayed at 6,000 MiB in every timed request. At this size adaptive mode protects up to 85% of slots for reused experts, compared with 75% in fixed mode. The results include that policy difference and the memory checks. They do not measure a speed gain from resizing. The best setting gained about 6.7% against the same SDK's fixed synchronous control. The older SDK and the asynchronous controls ran separately. File residency, scheduling and background load may shift the comparison. More runs and new prompt orders are needed to generalize.
 
+### Longer responses
+
+We followed up with [128 output tokens per prompt](examples/results/changed-prompts-long-m5.csv), changing only `--tokens` and running one fresh worker per configuration. Adaptive asynchronous reads reached **25.88 tokens/s** (18.61–32.10), followed by 25.16 (18.95–31.30) for fixed synchronous reads. The same 12 prompts produced identical token sequences across the two runs. Neither configuration reached 35 on any of them. The small difference in aggregate rates needs replication.
+
 ## Where the time goes
 
 In the two adaptive asynchronous runs, SQL selected enough different rows to cause 4,069 cache misses per request, including prompt processing. Its decode phase alone recorded 2,931–2,964 MiB of process reads. Translation had 1,890 misses and 533–543 MiB of decode reads. The same worker delivered about 18 tokens/s on SQL and 31 on translation. The operating system can serve parts of the checkpoint from memory. Counting missing rows alone cannot predict read time.
