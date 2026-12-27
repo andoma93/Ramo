@@ -11,6 +11,18 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.18.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.18.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
+
+All three [release jobs](https://github.com/andoma93/Ramo/actions/runs/52157148361) passed. Windows x64 and Linux x64 package digests matched the workflow artifacts. Local Apple silicon checks passed for Swift, 86 Go race tests, 36 Rust tests, 299 SDK tests with Metal and the native helper, 14 benchmark tests, 31 portable desktop tests and a Tk smoke test. The base Python run completed 276 tests with eight skips. All 27 Python modules in the wheel matched the SDK source.
+
+### Adaptive Metal decode
+
+A headless Swift test used the real `LocalModelRunner`, its private pipes, the installed SDK and the full local model with simulated idle discovery state. The adaptive cache selected 5,376 MiB under a 6,000 MiB ceiling. The retained worker answered four requests, changed topic, reproduced the first text twice and unloaded. A separate desktop worker, four CLI generations and four authenticated loopback completions produced identical text for the same input. The server exited afterwards. No peer was used.
+
+In the separate CLI smoke test, the first 32-token reply reached 27.88 decode tokens/s. The three immediate repeats reached 37.19, 35.96 and 37.41. These repeats are excluded from the [changing-prompt benchmark](ADAPTIVE.md#m5-measurements). All 168 benchmark responses used the full 6,000 MiB cache. Counts and token ID digests matched the published 0.17.0 reference per input and output length. None of the 48 adaptive responses reached 35. A separate SwiftUI preview checked the layout of all three choices. It did not exercise the installed app's picker.
+
 ## Version 0.17.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.17.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.

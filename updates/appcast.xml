@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <title>Ramo</title>
         <sparkle:bundleIdentifier>org.ramo.local.discovery</sparkle:bundleIdentifier>
         <item>
-            <title>0.17.0</title>
-            <pubDate>Sun, 27 Dec 2026 19:35:11 +0100</pubDate>
-            <sparkle:version>18</sparkle:version>
-            <sparkle:shortVersionString>0.17.0</sparkle:shortVersionString>
+            <title>0.18.0</title>
+            <pubDate>Sun, 27 Dec 2026 20:13:10 +0100</pubDate>
+            <sparkle:version>19</sparkle:version>
+            <sparkle:shortVersionString>0.18.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/andoma93/Ramo/releases/download/v0.17.0/Ramo-0.17.0-arm64.zip" length="51318732" type="application/octet-stream" sparkle:edSignature="XKdNBOrvAECQMEesuOvzN8ZzYA216f+u3aTB/IZ9RJqQud1h98TaO4UmrpH4j+eapaH82x99QYgF+MSr4C2tCg=="></enclosure>
+            <enclosure url="https://github.com/andoma93/Ramo/releases/download/v0.18.0/Ramo-0.18.0-arm64.zip" length="51333913" type="application/octet-stream" sparkle:edSignature="q5h4SLJgDDzAqyuj8BL+zr4QP9Q8naP8bRYLWJsMdnv0U5QXI0FQEieVnAvWG5P2rF8lHFQg5BnWLzf28D4OBA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: mP4zMg0sbH4T88pJmLtuO6FAY0fTZhUBgIozMQxJ6TtwHhqASUoJFxe89mHj+nr3cCzTuTigC4l2sGunI1pBBw==
+edSignature: sRRA+uRr1luxGXowLv9M1qPdjLk6/zxexUC3Jeu8t4U/RpYv94YBNzlzh4Li2vt+hAyU3v173QI8qcgdo74pBA==
 length: 1206
 -->

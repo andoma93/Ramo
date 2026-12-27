@@ -560,6 +560,8 @@ On the 24 GiB M5 with a 6,000 MiB cache, all three changes together reached **24
 
 Select **Adaptive Metal decode** in the Mac expert cache controls or add `--adaptive-metal` when starting a cached local MLX job. Use the [matching SDK](MODELS.md#set-up-one-backend). The default stays **Standard MLX**. The adaptive mode is experimental and can add latency.
 
+On the 24 GiB M5 with a 6,000 MiB cache, adaptive mode reached **24.26 decode tokens/s** on the first 12 topics, **23.71** on a second set and **27.59** on longer replies. Standard MLX delivered 24.80, 22.91 and 27.34 respectively. None of the 48 adaptive responses reached 35. The [individual measurements](ADAPTIVE.md#m5-measurements) show where cache retention helped and where verification delayed delivery.
+
 - [x] Propose continuations from the current request and check them against the full target model before emitting any token.
 - [x] Let prefill routes and reuse guide retention in a bounded shared expert pool.
 - [x] Choose between fused execution, GPU grouping and predictive reads during the response.

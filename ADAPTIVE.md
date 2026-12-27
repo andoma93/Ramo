@@ -2,6 +2,45 @@
 
 This local experiment targets the interval between output tokens on the full [4-bit Qwen3-30B-A3B checkpoint](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit/tree/d388dead1515f5e085ef7a0431dd8fadf0886c57). Reaching **35 tokens/s on each response** requires an average gap of at most 28.57 ms per request. A fast repeat cannot compensate for a slow topic change.
 
+## M5 measurements
+
+The full adaptive mode **did not sustain 35 decode tokens/s**. None of its 48 responses reached that rate. The slowest responses improved on the two short sets, but inter-token gaps were sometimes longer. Leave Standard MLX selected if consistent delivery matters. The new mode remains optional.
+
+One 24 GiB Apple M5 ran macOS 27.0, MLX 0.33.0 and MLX-LM 0.32.2. Each process answered 12 different public prompts in the same order. First use counts. The worker retained the expert pool and reset attention for each request. Every run used adaptive sizing, asynchronous demand reads and an active 6,000 MiB cache. No peer was used. Pressure was normal at each request boundary. The macOS file cache was not reset.
+
+| Output tokens and mode | Replies | Decode tokens/s | Range | Median p95 gap (ms) | Median first token (ms) | Tokens/s including prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original 32, standard | 24 | 24.80 | 17.51–31.28 | 58.57 | 644 | 16.80 |
+| Original 32, adaptive | 24 | 24.26 | 18.69–29.85 | 71.73 | 587 | 16.60 |
+| Held-out 32, standard | 12 | 22.91 | 15.34–33.73 | 54.24 | 743 | 15.06 |
+| Held-out 32, adaptive | 12 | 23.71 | 17.12–33.71 | 54.18 | 737 | 15.00 |
+| Original 128, standard | 12 | 27.34 | 22.27–33.22 | 53.95 | 722 | 23.72 |
+| Original 128, adaptive | 12 | 27.59 | 22.71–34.24 | 73.08 | 738 | 24.10 |
+| Original 32, fusion only | 12 | 24.41 | 17.54–31.37 | 61.60 | 694 | 16.28 |
+| Original 32, fusion and retention | 12 | 25.18 | 19.40–31.68 | 59.59 | 650 | 16.84 |
+| Original 32, fusion and proposals | 12 | 24.39 | 16.53–30.08 | 66.96 | 636 | 16.66 |
+| Original 32, automatic selection | 12 | 23.64 | 15.70–30.91 | 62.35 | 660 | 16.08 |
+| Original 32, experimental | 12 | 25.37 | 17.73–32.11 | 57.11 | 635 | 17.15 |
+| Held-out 32, fusion only | 12 | 23.76 | 16.90–33.76 | 57.97 | 764 | 15.32 |
+
+Decode rates divide all inter-token intervals by the sum of their durations. The last column includes prompt evaluation and final cleanup. Both exclude tokenization and initial model load. Median p95 gap is the median of each reply's 95th percentile interval. The marker of success is 35 per response. Short pauses within a response still matter.
+
+The [first comparison](examples/results/adaptive-changes-m5.csv) ran adaptive, standard, standard, adaptive. We then ran the [second set](examples/results/adaptive-held-m5.csv) in standard and adaptive order, followed by [128-token outputs](examples/results/adaptive-long-m5.csv) in adaptive and standard order. Each additional control ran in a separate worker afterwards. These small sequential samples cannot establish a general speed advantage. Token counts and SHA-256 digests of the generated IDs matched per prompt and length across all 168 replies and the earlier reference runs. The benchmark includes 7,680 generated tokens.
+
+### Results by intervention
+
+- **Retention.** Across both short runs on the first set, the combined setting reduced recorded pool misses from 59,396 to 52,610. Median process reads during decode fell from 1,168 to 1,064 MiB. On the SQL completion alone the two runs improved from 17.51 and 18.49 tokens/s to 21.38 and 21.90, with process reads falling from about 2,783 MiB to 1,940 and 1,897 MiB. No proposal fired on that input. Pool counters include prefill, and a verified batch shares lookups.
+- **Proposals.** The target accepted 6 of 26 proposed tokens on the first short set, 2 of 4 on the second and 159 of 226 on longer replies. The longer replies amortize more verification work but still have visible pauses. On the first set, the median p95 gap among the 12 adaptive replies with proposals was 77.74 ms, compared with 58.59 ms on the 12 without. The prompts also differ between those groups.
+- **Automatic selection.** On the first short set the controller switched modes 38 times. It enabled predictive reads on 236 single-position passes. 324 of 352 hints matched a later missing row. No layer group qualified on those short runs. On longer replies 693 provisional layer results were accepted and 285 discarded. Median process CPU time per short reply on the first set fell from 792 to 726 ms while aggregate decode speed fell by 2.2%.
+
+The original unmodified batched verification prototype changed the greedy output on four of the first twelve 32-token prompts. A second prototype with sequential attention and batched expert math still changed one. Both were discarded. The shipped verifier keeps the individual numerical paths and only shares row loading. A separate, more aggressive two-token suffix pilot preserved outputs but accepted only 14 of 44 proposals on the short set. All pilots are excluded from the table.
+
+### Separate 4B draft pilot
+
+We also tested a local MLX Qwen3-4B-4bit draft with the same tokenizer and the full Qwen3-30B-A3B target. Both models shared one M5. This temporary experiment replaced suffix proposals with up to two serial greedy draft tokens at each opportunity. Both models started with fresh attention state on each input. The draft's KV cache was trimmed after rejected proposals. The verifier, topic policy and automatic routing used the same target settings as above. The target pool remained at 6,000 MiB.
+
+On the [first 12 topics with 32 output tokens](examples/results/draft-4b-m5.csv), all output digests matched Standard MLX. The target accepted 203 of 321 proposed tokens (63.2%). Proposal generation itself took 7.11 seconds, about 22.1 ms per proposed token, excluding draft prompt processing. End-to-end generation took 33.60 seconds for 384 output tokens, excluding model load. Decode reached **15.29 tokens/s** in aggregate (11.86–21.44), with a median p95 gap of 167.21 ms. This was one unpaired run during release transfer. Its 12 responses are separate from the 168 above. Ramo ships without a 4B dependency.
+
 ## Try it
 
 1. Install the [MLX backend and matching SDK](MODELS.md#set-up-one-backend). Sparkle updates the app separately.
