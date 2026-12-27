@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.18.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.19.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 

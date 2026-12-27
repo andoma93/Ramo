@@ -90,6 +90,19 @@ class ExpertPoolTest(unittest.TestCase):
             self.run_route(pair, [[8, 1]])
         self.assertEqual(pair[1].pool.cache.stats()["resident_bytes"], 0)
 
+    def test_mixed_resize_refuses_to_drop_below_the_startup_minimum(self):
+        from ramo._adaptive import AdaptiveBudget, MIB
+        from ramo._mlx import MLXBackend
+        backend = MLXBackend.__new__(MLXBackend)
+        backend._budget = AdaptiveBudget(384, 24576)
+        backend.active_cache_mib = 384
+        backend._last_evictions = 0
+        backend._layout = SimpleNamespace(mixed=True, stats=lambda: dict(resident_bytes=0, evictions=0))
+        sample = dict(pressure_level=1, available_bytes=(3072 + 256) * MIB)
+        with patch("ramo._adaptive.snapshot", return_value=sample), self.assertRaises(MemoryError):
+            backend._rebalance()
+        self.assertEqual(backend.active_cache_mib, 384)
+
     def test_resize_drains_metal_and_rebinds_every_layer(self):
         from ramo._adaptive import AdaptiveBudget, MIB
         from ramo._mlx import MLXBackend

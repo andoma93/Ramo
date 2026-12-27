@@ -41,14 +41,59 @@ class ExperimentalWorkerTest(unittest.TestCase):
         self.model.adaptive_decode.assert_not_called()
 
     def test_setup_failure_closes_without_falling_back(self):
-        for flag, setup in (("experimental_metal", self.model.experimental_decode),
-                            ("adaptive_metal", self.model.adaptive_decode)):
+        for options, setup in ((dict(experimental_metal=True), self.model.experimental_decode),
+                               (dict(adaptive_metal=True), self.model.adaptive_decode),
+                               (dict(native_metal=True, mapped_layers=1), self.model.accelerate),
+                               (dict(mixed_experts=__file__), self.model.mixed_decode)):
             self.backend.reset_mock(side_effect=True)
             setup.side_effect = ValueError("unavailable")
-            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "unavailable"):
-                load("mlx", self.path, 2048, True, expert_cache_mib=32, **{flag: True})
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "unavailable"):
+                load("mlx", self.path, 2048, True, expert_cache_mib=512, **options)
             self.model.close.assert_called_once_with()
             self.backend.assert_called_once()
+
+    def test_worker_starts_only_the_selected_expert_mode(self):
+        for layers, native in ((0, True), (1, False), (47, True)):
+            self.backend.reset_mock()
+            load("mlx", self.path, 2048, True, expert_cache_mib=324 * layers + 32,
+                 mapped_layers=layers, native_metal=native)
+            self.model.accelerate.assert_called_once_with(mapped_layers=layers, native=native)
+            self.model.mixed_decode.assert_not_called()
+        self.backend.reset_mock()
+        load("mlx", self.path, 2048, True, expert_cache_mib=324, mixed_experts=__file__)
+        self.model.mixed_decode.assert_called_once_with(Path(__file__).resolve())
+        self.model.accelerate.assert_not_called()
+        self.model.adaptive_decode.assert_not_called()
+        self.model.experimental_decode.assert_not_called()
+
+    def test_worker_rejects_noncanonical_local_options_and_runtime_edits(self):
+        start = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,
+                     expert_cache_mib=512)
+
+        def commands(*requests):
+            output = io.BytesIO()
+            run(output, io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in requests)))
+            return list(map(json.loads, output.getvalue().splitlines()))
+
+        for invalid in (dict(native_metal=1), dict(native_metal=False), dict(mapped_layers=0),
+                        dict(mapped_layers=True), dict(mapped_layers=2), dict(mixed_experts=None),
+                        dict(mixed_experts="relative.bin"), dict(mixed_experts=str(self.path)),
+                        dict(mixed_experts=__file__, native_metal=True)):
+            self.assertIn("error", commands(start | invalid)[0])
+        self.backend.assert_not_called()
+        for mode in (dict(mapped_layers=1), dict(native_metal=True), dict(mixed_experts=__file__)):
+            for change in (dict(op="stage"), dict(op="attach"), dict(op="remote"), dict(op="placement"),
+                           dict(op="generate", mapped_layers=0), dict(op="generate", native_metal=False),
+                           dict(op="generate", mixed_experts=__file__)):
+                self.backend.reset_mock()
+                payload = dict(layer=0, layers=1, mode="remote", prompt=[1], limit=2)
+                opened, denied = commands(start | mode, payload | change)
+                self.assertIs(opened["done"], True)
+                self.assertIn("error", denied)
+                self.model.close.assert_called_once()
+                for operation in (self.model.remote, self.model.attach, self.model.stage,
+                                  self.model.placement, self.model.tokens):
+                    operation.assert_not_called()
 
     def test_worker_configures_once_and_blocks_reconfiguration_and_peer_operations(self):
         start = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,

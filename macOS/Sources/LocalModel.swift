@@ -16,6 +16,19 @@ enum LocalMetalDecode: String, CaseIterable {
     case standard = "Standard MLX"
     case experimental = "Experimental Metal decode"
     case adaptive = "Adaptive Metal decode"
+    case mapped = "Mapped Metal"
+    case native = "Native Metal"
+    case mixed = "Mixed precision"
+
+    static let layerRange = 1...47
+
+    func minimumMiB(layers: Int) -> Int {
+        switch self {
+        case .mapped: return Self.layerRange.contains(layers) ? 324 * layers + 32 : Int.max
+        case .mixed: return 324
+        default: return 32
+        }
+    }
 }
 
 struct LocalExpertCache: Equatable {
@@ -24,16 +37,33 @@ struct LocalExpertCache: Equatable {
     let adaptive: Bool
     let keepLoaded: Bool
     let decode: LocalMetalDecode
+    let mappedLayers: Int?
+    let mixedExperts: URL?
 
-    init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false,
-          decode: LocalMetalDecode = .standard) {
+    static func validSidecarPath(_ file: URL) -> Bool {
+        file.isFileURL && file.baseURL == nil && (file.host ?? "").isEmpty &&
+            file.path.hasPrefix("/") && !file.path.hasPrefix("//") && !file.path.utf8.contains(0) &&
+            file.pathExtension.lowercased() == "ramo"
+    }
+
+    static func budget(_ text: String) -> Int? {
         guard text.utf8.count <= 5, text.utf8.allSatisfy({ (48...57).contains($0) }),
               let value = Int(text), (32...65_536).contains(value) else { return nil }
+        return value
+    }
+
+    init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false,
+          decode: LocalMetalDecode = .standard, mappedLayers: Int? = nil, mixedExperts: URL? = nil) {
+        guard let value = Self.budget(text), value >= decode.minimumMiB(layers: mappedLayers ?? 0),
+              (decode == .mapped) == (mappedLayers != nil), (decode == .mixed) == (mixedExperts != nil),
+              mixedExperts.map(Self.validSidecarPath) ?? true else { return nil }
         mib = value
         self.asynchronous = asynchronous
         self.adaptive = adaptive
         self.keepLoaded = keepLoaded
         self.decode = decode
+        self.mappedLayers = mappedLayers
+        self.mixedExperts = mixedExperts
     }
 }
 
@@ -108,6 +138,9 @@ final class LocalModelRunner: ObservableObject {
         let adaptiveCache: Bool?
         let experimentalMetal: Bool?
         let adaptiveMetal: Bool?
+        let mappedLayers: Int?
+        let nativeMetal: Bool?
+        let mixedExperts: String?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
@@ -116,6 +149,9 @@ final class LocalModelRunner: ObservableObject {
             case adaptiveCache = "adaptive_cache"
             case experimentalMetal = "experimental_metal"
             case adaptiveMetal = "adaptive_metal"
+            case mappedLayers = "mapped_layers"
+            case nativeMetal = "native_metal"
+            case mixedExperts = "mixed_experts"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -135,6 +171,9 @@ final class LocalModelRunner: ObservableObject {
             self.adaptiveCache = cache?.adaptive == true ? true : nil
             self.experimentalMetal = cache?.decode == .experimental ? true : nil
             self.adaptiveMetal = cache?.decode == .adaptive ? true : nil
+            self.mappedLayers = cache?.mappedLayers
+            self.nativeMetal = cache?.decode == .native ? true : nil
+            self.mixedExperts = cache?.mixedExperts?.path
         }
 
         var frame: Data? {
@@ -192,7 +231,17 @@ final class LocalModelRunner: ObservableObject {
         return executable
     }
 
-    static func selectionPanel(environment: Bool, folder: Bool) -> NSOpenPanel {
+    static func validSidecar(_ file: URL) -> Bool {
+        guard LocalExpertCache.validSidecarPath(file) else { return false }
+        // Refresh resource values in case the selected file changed before approval.
+        let current = URL(fileURLWithPath: file.path, isDirectory: false)
+        guard local(current, directory: false),
+              let info = try? current.resourceValues(forKeys: [.isSymbolicLinkKey, .isAliasFileKey, .isReadableKey]),
+              info.isSymbolicLink != true, info.isAliasFile != true, info.isReadable == true else { return false }
+        return true
+    }
+
+    static func selectionPanel(environment: Bool, folder: Bool, sidecar: Bool = false) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = folder
         panel.canChooseFiles = !folder
@@ -201,8 +250,14 @@ final class LocalModelRunner: ObservableObject {
         panel.canDownloadUbiquitousContents = false
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
-        if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.18.0 installed." :
+        if !folder, let type = UTType(filenameExtension: sidecar ? "ramo" : "gguf") {
+            panel.allowedContentTypes = [type]
+        }
+        if sidecar {
+            panel.message = "Select a trusted local .ramo file prepared for this checkpoint."
+            return panel
+        }
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.19.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -217,6 +272,19 @@ final class LocalModelRunner: ObservableObject {
         error = nil
     }
 
+    private static func cacheFailure(_ mode: LocalMetalDecode) -> String {
+        switch mode {
+        case .native:
+            return "Native Metal stopped. Check the offline extension build in this environment and available memory."
+        case .mixed:
+            return "Mixed precision stopped. Check that the .ramo file matches the model and enough memory is available."
+        case .mapped:
+            return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
+        default:
+            return "Expert cache run failed. Check Ramo SDK 0.19.0, the streamed Qwen3 MoE model and available memory."
+        }
+    }
+
     static func available(_ model: DiscoveryModel) -> Bool {
         model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true &&
             model.snapshot?.budget?.pauseReason != "pressure"
@@ -227,6 +295,10 @@ final class LocalModelRunner: ObservableObject {
                cache: LocalExpertCache? = nil) {
         guard child == nil, !model.localRunActive, Self.available(model), isActive() else { return }
         clear()
+        if let file = cache?.mixedExperts, !Self.validSidecar(file) {
+            error = "Choose a readable .ramo file stored on this Mac."
+            return
+        }
         guard let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
                                 stream: stream, allowCPU: allowCPU, allowMetal: allowMetal, hasMetal: model.hasMetal,
                                 cache: cache),
@@ -243,14 +315,14 @@ final class LocalModelRunner: ObservableObject {
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = python
         process.arguments = ["-I", "-B", "-m", "ramo._desktop"]
-        if cache?.keepLoaded == true {
+        if let cache, cache.keepLoaded {
             process.arguments?.append("--session")
             // Detect an unexpected exit even when no request is in flight.
             process.terminationHandler = { [weak self] task in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.child === task else { return }
                     self.finish()
-                    self.error = "The session ended. Check Ramo SDK 0.18.0, available memory and the prompt length."
+                    self.error = Self.cacheFailure(cache.decode)
                 }
             }
         }
@@ -347,8 +419,8 @@ final class LocalModelRunner: ObservableObject {
                     self.result = result
                 } else if offload {
                     self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
-                } else if cache != nil {
-                    self.error = "Expert cache run failed. Check Ramo SDK 0.18.0, the streamed Qwen3 MoE model and available memory."
+                } else if let cache {
+                    self.error = Self.cacheFailure(cache.decode)
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -426,13 +498,17 @@ struct LocalModelSheet: View {
     @State private var asyncExperts = false
     @State private var adaptiveCache = false
     @State private var decode = LocalMetalDecode.standard
+    @State private var mappedLayers = 3
+    @State private var mixedExperts: URL?
     @State private var keepLoaded = false
     @State private var selectionError: String?
 
     private var cache: LocalExpertCache? {
         guard backend == .mlx, stream, cacheEnabled else { return nil }
         return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache,
-                                keepLoaded: keepLoaded, decode: decode)
+                                keepLoaded: keepLoaded, decode: decode,
+                                mappedLayers: decode == .mapped ? mappedLayers : nil,
+                                mixedExperts: decode == .mixed ? mixedExperts : nil)
     }
 
     private var available: Bool {
@@ -440,7 +516,7 @@ struct LocalModelSheet: View {
     }
 
     private var canStart: Bool {
-        guard available, !runner.running, prompt.utf8.count <= 32768,
+        guard available, chooser == nil, !runner.running, prompt.utf8.count <= 32768,
               !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if runner.loaded { return model.localRunActive }
         return !model.localRunActive && environment != nil && checkpoint != nil &&
@@ -536,21 +612,32 @@ struct LocalModelSheet: View {
             checkpoint = nil
             clearPermissions()
         }
-        .onChange(of: stream) { _, enabled in if !enabled { cacheEnabled = false } }
+        .onChange(of: stream) { _, enabled in
+            revokeConsent()
+            if !enabled { cacheEnabled = false }
+        }
         .onChange(of: cacheEnabled) { _, enabled in
+            revokeConsent()
             if !enabled {
                 asyncExperts = false
                 adaptiveCache = false
                 decode = .standard
+                mappedLayers = 3
+                mixedExperts = nil
                 keepLoaded = false
             }
+        }
+        .onChange(of: decode) { _, _ in
+            revokeConsent()
+            mappedLayers = 3
+            mixedExperts = nil
         }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.18.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.19.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -612,6 +699,11 @@ struct LocalModelSheet: View {
         }
     }
 
+    private var modeLabel: String {
+        guard decode == .mapped else { return decode.rawValue }
+        return mappedLayers == 1 ? "Mapped Metal · 1 layer" : "Mapped Metal · \(mappedLayers) layers"
+    }
+
     private var sessionForm: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -622,7 +714,8 @@ struct LocalModelSheet: View {
                     .foregroundStyle(.secondary).fixedSize()
             }
             if decode != .standard {
-                Label(decode.rawValue, systemImage: "cpu").foregroundStyle(.secondary)
+                Label(modeLabel, systemImage: "cpu").foregroundStyle(.secondary)
+                if decode == .mixed { mixedWarning }
             }
             promptEditor
             Text("Each prompt starts with a fresh context. Unload the model to change the environment or cache settings.")
@@ -630,15 +723,40 @@ struct LocalModelSheet: View {
         }
     }
 
+    private var mixedWarning: some View {
+        Label("Mixed precision can change the model’s answers.", systemImage: "exclamationmark.triangle")
+            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+    }
+
     private var decodeOptions: some View {
-        HStack(alignment: .top, spacing: 16) {
+        VStack(alignment: .leading, spacing: 7) {
             Picker("Decoding mode", selection: $decode) {
                 ForEach(LocalMetalDecode.allCases, id: \.self) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
             }
-            .pickerStyle(.radioGroup).labelsHidden().fixedSize()
-            VStack(alignment: .leading, spacing: 4) {
+            .pickerStyle(.menu)
+            if decode == .mapped {
+                HStack {
+                    Stepper(mappedLayers == 1 ? "Map 1 layer" : "Map \(mappedLayers) layers",
+                            value: setting($mappedLayers), in: LocalMetalDecode.layerRange)
+                        .monospacedDigit()
+                    Spacer()
+                    Text("Minimum \(decode.minimumMiB(layers: mappedLayers)) MiB")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            if decode == .mixed {
+                mixedWarning
+                HStack {
+                    Text(verbatim: mixedExperts?.lastPathComponent ?? "No expert file selected")
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Choose .ramo…") { choose(python: false, sidecar: true) }
+                        .accessibilityLabel("Choose trusted mixed precision experts")
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
                 Text("Metal modes require Qwen3-30B-A3B 4-bit.").fontWeight(.medium)
                 switch decode {
                 case .standard:
@@ -646,12 +764,25 @@ struct LocalModelSheet: View {
                 case .experimental:
                     Text("Uses experimental kernels for single-token decoding. Performance varies by workload.")
                 case .adaptive:
-                    Text("Adapts cached experts to topic changes and picks optimizations automatically. Checks short continuations from this prompt locally using only the loaded model.")
+                    Text("Adapts the cache to topic changes and verifies short continuations from this prompt locally.")
+                case .mapped:
+                    Text("Each mapped layer needs 324 MiB. Leave at least 32 MiB for the other experts.")
+                case .native:
+                    Text("First build the optional Ramo Metal extension offline in your selected Python environment.")
+                case .mixed:
+                    Text("Prepare a trusted .ramo file for this model with the Ramo conversion script. Requires at least 324 MiB.")
                 }
             }
             .font(.caption).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func setting<T>(_ binding: Binding<T>) -> Binding<T> {
+        Binding(get: { binding.wrappedValue }, set: {
+            revokeConsent()
+            binding.wrappedValue = $0
+        })
     }
 
     private var streamingOptions: some View {
@@ -663,7 +794,7 @@ struct LocalModelSheet: View {
                         .help("Share a single cache budget across all expert layers for this run.")
                     Spacer()
                     if cacheEnabled {
-                        TextField("MiB", text: $cacheBudget)
+                        TextField("MiB", text: setting($cacheBudget))
                             .frame(width: 76).monospacedDigit().multilineTextAlignment(.trailing)
                             .accessibilityLabel("Expert cache size in MiB")
                             .help("Enter 32 to 65,536 MiB.")
@@ -671,16 +802,11 @@ struct LocalModelSheet: View {
                     }
                 }
                 if cacheEnabled {
-                    Toggle("Keep model loaded between prompts", isOn: Binding(get: { keepLoaded }, set: { enabled in
-                        // A one-shot approval cannot silently become session consent.
-                        allowCPU = false
-                        allowMetal = false
-                        keepLoaded = enabled
-                    }))
+                    Toggle("Keep model loaded between prompts", isOn: setting($keepLoaded))
                     HStack(spacing: 16) {
-                        Toggle("Load experts asynchronously", isOn: $asyncExperts)
+                        Toggle("Load experts asynchronously", isOn: setting($asyncExperts))
                             .help("Try to read missing experts while computing with cached weights.")
-                        Toggle("Adaptive cache", isOn: $adaptiveCache)
+                        Toggle("Adaptive cache", isOn: setting($adaptiveCache))
                             .help("Let Ramo choose a cache size within your limit.")
                     }
                     if adaptiveCache {
@@ -690,8 +816,11 @@ struct LocalModelSheet: View {
                     Divider()
                     decodeOptions
                     Divider()
-                    if let cache {
-                        if model.budget.availableMiB > 0 && cache.mib + model.budget.reserveMiB >= model.budget.availableMiB {
+                    if let budget = LocalExpertCache.budget(cacheBudget) {
+                        if budget < decode.minimumMiB(layers: mappedLayers) {
+                            Text("Increase the cache to at least \(decode.minimumMiB(layers: mappedLayers)) MiB.")
+                                .font(.callout).foregroundStyle(.orange)
+                        } else if model.budget.availableMiB > 0 && budget + model.budget.reserveMiB >= model.budget.availableMiB {
                             Label("This cache could leave too little RAM for the model.", systemImage: "exclamationmark.triangle")
                                 .font(.callout).foregroundStyle(.orange)
                         }
@@ -727,13 +856,25 @@ struct LocalModelSheet: View {
         }
     }
 
-    private func choose(python: Bool) {
+    private func choose(python: Bool, sidecar: Bool = false) {
         guard let window = NSApp.keyWindow, chooser == nil, !runner.running, !runner.loaded else { return }
-        let panel = LocalModelRunner.selectionPanel(environment: python, folder: python || backend == .mlx)
+        let panel = LocalModelRunner.selectionPanel(environment: python, folder: !sidecar && (python || backend == .mlx),
+                                                    sidecar: sidecar)
         chooser = panel
         panel.beginSheetModal(for: window) { response in
             chooser = nil
             guard response == .OK, let url = panel.url else { return }
+            if sidecar {
+                guard decode == .mixed, cacheEnabled, backend == .mlx else { return }
+                revokeConsent()
+                mixedExperts = nil
+                guard LocalModelRunner.validSidecar(url) else {
+                    selectionError = "Choose a trusted, readable .ramo file stored on this Mac."
+                    return
+                }
+                mixedExperts = url
+                return
+            }
             clearPermissions()
             if python {
                 environment = nil
@@ -753,18 +894,24 @@ struct LocalModelSheet: View {
         }
     }
 
-    private func clearPermissions() {
+    private func revokeConsent() {
         allowCPU = false
         allowMetal = false
+        selectionError = nil
+        runner.clear()
+    }
+
+    private func clearPermissions() {
+        revokeConsent()
         stream = false
         cacheEnabled = false
         cacheBudget = "512"
         asyncExperts = false
         adaptiveCache = false
         decode = .standard
+        mappedLayers = 3
+        mixedExperts = nil
         keepLoaded = false
-        selectionError = nil
-        runner.clear()
     }
 
     private func generate() {
@@ -801,7 +948,7 @@ struct LocalModelSheet: View {
                 Text("Output · \(result.count) tokens").font(.headline)
                 Spacer()
                 if decode != .standard {
-                    Text(decode.rawValue).font(.caption).foregroundStyle(.secondary)
+                    Text(modeLabel).font(.caption).foregroundStyle(.secondary)
                 }
             }
             ScrollView {

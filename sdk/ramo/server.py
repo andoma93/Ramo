@@ -294,6 +294,12 @@ def configure_streaming(parser):
                        help="Enable experimental Metal decoding for local cached MLX at startup")
     metal.add_argument("--adaptive-metal", action="store_true",
                        help="Choose Metal decoding automatically for local cached MLX with bounded token verification")
+    parser.add_argument("--mapped-layers", type=int, default=0, metavar="N",
+                        help="Map 1–47 local Qwen3 MoE layers, reserving 324 MiB each plus 32 MiB for streaming")
+    parser.add_argument("--native-metal", action="store_true",
+                        help="Enable native Metal execution locally, optionally with --mapped-layers")
+    parser.add_argument("--mixed-experts", metavar="PATH",
+                        help="Use a trusted local mixed-precision sidecar (changes weights, minimum cache 324 MiB)")
 
 
 def local_cache_options(args, *, sharing):
@@ -302,10 +308,9 @@ def local_cache_options(args, *, sharing):
     adaptive = getattr(args, "adaptive_cache", False)
     experimental = getattr(args, "experimental_metal", False)
     adaptive_metal = getattr(args, "adaptive_metal", False)
+    modes = _metal_options(size, experimental, adaptive_metal, getattr(args, "mapped_layers", 0),
+                           getattr(args, "native_metal", False), getattr(args, "mixed_experts", None))
     if size == 0:
-        if experimental or adaptive_metal:
-            flag = "--adaptive-metal" if adaptive_metal else "--experimental-metal"
-            raise ValueError(f"{flag} requires a positive --expert-cache-mib budget.")
         if adaptive:
             raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")
         if args.async_experts:
@@ -320,7 +325,7 @@ def local_cache_options(args, *, sharing):
     options = dict(expert_cache_mib=size, async_experts=args.async_experts)
     if adaptive:
         options["adaptive_cache"] = True
-    options.update(_metal_options(size, experimental, adaptive_metal))
+    options.update(modes)
     return options
 
 

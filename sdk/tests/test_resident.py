@@ -353,8 +353,42 @@ class LocalCacheProtocolTests(unittest.TestCase):
             self.assertNotIn("async_experts", load)
             self.assertNotIn("experimental_metal", load)
             self.assertNotIn("adaptive_metal", load)
+            for key in ("mapped_layers", "native_metal", "mixed_experts"):
+                self.assertNotIn(key, load)
         with self.assertRaises(Unavailable):
             model.expert_cache_stats()
+
+    def test_acceleration_requires_local_cached_mlx_and_valid_budget(self):
+        for mode in (dict(native_metal=True), dict(mapped_layers=1), dict(mixed_experts=__file__)):
+            for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(resident_layers=1),
+                            dict(expert_cache_mib=0), dict(experimental_metal=True), dict(adaptive_metal=True)):
+                with self.subTest(mode=mode, invalid=invalid), self.assertRaises(ValueError):
+                    self.mlx(**(dict(expert_cache_mib=1024) | mode | invalid))
+        for invalid in (dict(mapped_layers=-1), dict(mapped_layers=True), dict(mapped_layers=48),
+                        dict(mapped_layers=1.0), dict(mapped_layers="1"), dict(native_metal=1),
+                        dict(mapped_layers=1, expert_cache_mib=355), dict(mapped_layers=2, expert_cache_mib=679),
+                        dict(mixed_experts=__file__, expert_cache_mib=323), dict(mixed_experts=False),
+                        dict(mixed_experts=Path(__file__).parent), dict(mixed_experts=""),
+                        dict(mixed_experts=__file__, mapped_layers=1), dict(mixed_experts=__file__, native_metal=True)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.mlx(**(dict(expert_cache_mib=1024) | invalid))
+        self.launch.assert_not_called()
+
+    def test_local_acceleration_wire_omits_defaults_and_rejects_peer_attachment(self):
+        path = Path(__file__).resolve()
+        for options in (dict(mapped_layers=1), dict(native_metal=True),
+                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path)):
+            child = self.script()
+            with self.mlx(expert_cache_mib=356, **options) as model:
+                frame = json.loads(child.stdin.getvalue())
+                keys = ("mapped_layers", "native_metal", "mixed_experts")
+                self.assertEqual({k: frame[k] for k in keys if k in frame},
+                                 {k: str(v) if k == "mixed_experts" else v for k, v in options.items()})
+                args = self.launch.call_args.args[0]
+                self.assertNotIn(str(path), args)
+                with self.assertRaisesRegex(RamoError, "local expert caching"), model.remote_experts(
+                        Mock(), layer=0, share_weights=True, share_activations=True):
+                    self.fail("A local session accepted a peer attachment.")
 
     def test_metal_modes_require_cached_local_mlx_and_explicit_consent(self):
         for flag in ("experimental_metal", "adaptive_metal"):

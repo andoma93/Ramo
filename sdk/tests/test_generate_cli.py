@@ -139,6 +139,26 @@ class GenerateCLI(unittest.TestCase):
             self.assertIs(self.LocalModel.call_args.kwargs["adaptive_cache"], True)
         self.Client.assert_not_called()
 
+    def test_generate_startup_placement_and_sidecar(self):
+        cache = ["--stream-experts", "--expert-cache-mib", "512"]
+        path = str(Path(__file__).resolve())
+        self.model.expert_cache_stats.return_value = dict(hits=1, misses=1)
+        self.run_cli(cache + ["--mapped-layers", "1", "--native-metal"], "prompt")
+        self.assertEqual(self.LocalModel.call_args.kwargs["mapped_layers"], 1)
+        self.assertIs(self.LocalModel.call_args.kwargs["native_metal"], True)
+        report, = self.run_cli(cache + ["--mixed-experts", path], "prompt")
+        self.assertEqual(self.LocalModel.call_args.kwargs["mixed_experts"], path)
+        self.assertNotIn(path, str(report))
+        self.LocalModel.reset_mock()
+        for invalid in (["--native-metal"], cache + ["--mapped-layers", "2"],
+                        cache + ["--mixed-experts", path, "--mapped-layers", "1"],
+                        cache + ["--native-metal", "--experimental-metal"],
+                        cache + ["--adaptive-metal", "--mixed-experts", path],
+                        cache + ["--native-metal"] + REMOTE):
+            self.run_cli(invalid, status=1)
+        self.LocalModel.assert_not_called()
+        self.Client.assert_not_called()
+
     def test_metal_modes_are_mutually_exclusive(self):
         opts = ["--stream-experts", "--expert-cache-mib", "32", "--adaptive-metal", "--experimental-metal"]
         with self.assertRaises(SystemExit) as exc:

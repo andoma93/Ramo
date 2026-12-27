@@ -2,17 +2,17 @@
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.18.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.19.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Run a trial
 
-For local Qwen3 streaming on Apple silicon, [measure decode stability](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#measure-decode-stability). The default cached path groups reads for selected experts on supported Macs and keeps CPU and Metal access local.
+For local Qwen3 streaming on Apple silicon, [measure decode stability](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#measure-decode-stability). The default cached path groups reads for selected experts on supported Macs and keeps CPU and Metal access local.
 
-- [Local API](https://github.com/andoma93/Ramo/blob/v0.18.0/sdk/API.md) serves a single checkpoint at `http://127.0.0.1:8080/v1` for OpenAI-compatible clients. Use `ramo serve --help`. It starts without peer access by default.
-- [Automatic placement](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#choose-a-stage-automatically) checks available memory, measured latency and an approved grant before uploading any layers.
-- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.18.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
-- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
-- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.18.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
+- [Local API](https://github.com/andoma93/Ramo/blob/v0.19.0/sdk/API.md) serves a single checkpoint at `http://127.0.0.1:8080/v1` for OpenAI-compatible clients. Use `ramo serve --help`. It starts without peer access by default.
+- [Automatic placement](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#choose-a-stage-automatically) checks available memory, measured latency and an approved grant before uploading any layers.
+- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.19.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
+- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
+- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.19.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
 
 ## Generate locally
 
@@ -40,12 +40,15 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_laye
 
 To share one local budget across layers, omit `resident_layers` and use `expert_cache_mib`. Zero disables caching. Choose 32–65536 MiB within available headroom. The optional `async_experts=True` submits hits to Metal while a reader fills missing slots on mixed single-token steps. Measure both settings. A separate model session is required for peer operations.
 
-For the full 4-bit Qwen3-30B-A3B checkpoint on Apple silicon, choose at most one optional Metal mode when opening the model. Both require local MLX, explicit CPU and GPU approval, expert streaming and a positive cache budget. Omit both for the standard MLX path.
+For the full 4-bit Qwen3-30B-A3B checkpoint on Apple silicon, choose the local execution mode when opening the model. These options require MLX, explicit CPU and GPU approval, expert streaming and a positive cache budget. Only mapped layers and native Metal can be combined. Omit all five options for standard cached MLX decoding.
 
 | `LocalModel` option | `generate` or `serve` flag | Behavior |
 | --- | --- | --- |
 | `adaptive_metal=True` | `--adaptive-metal` | Selects Metal optimizations automatically and adjusts which experts the cache retains as the topic changes. The model can verify a bounded number of proposed tokens from repeated sequences in the current request. |
-| `experimental_metal=True` | `--experimental-metal` | Enables the [device router, predictive reads and fused kernel](https://github.com/andoma93/Ramo/blob/v0.18.0/METAL.md) together. |
+| `experimental_metal=True` | `--experimental-metal` | Enables the [device router, predictive reads and fused kernel](https://github.com/andoma93/Ramo/blob/v0.19.0/METAL.md) together. |
+| `mapped_layers=N` | `--mapped-layers N` | Maps 1–47 layers. Budget at least 324 MiB per mapped layer plus 32 MiB for the shared pool. Zero disables mapping. |
+| `native_metal=True` | `--native-metal` | Selects the native Metal path. It can run with mapped layers. |
+| `mixed_experts=path` | `--mixed-experts PATH` | Uses a trusted local file of lower-precision cold experts. Allow at least 324 MiB of cache. Generated tokens can change. |
 
 ```sh
 ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
@@ -54,7 +57,27 @@ ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
 
 Adaptive Metal uses the loaded checkpoint to verify proposed tokens before emitting them. It downloads no additional model. Each request starts with fresh token history. Measure first-token latency and decode speed on your own prompts, including topic changes.
 
-To let the worker adjust the cache budget between prompts, use `adaptive_cache=True` or add `--adaptive-cache` to `generate` or `serve`. This setting is independent of the Metal mode. The configured ceiling remains `capacity_bytes`. Adaptive cache reports also include `active_bytes` and `resizes`. A smaller pool after a resize may have a lower capacity than the lifetime peak. See the [admission rules](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#adapt-the-cache-to-available-memory). Always check that your local workload fits.
+Mapped Metal uses the first N layers. Native Metal needs Apple Command Line Tools, a regular arm64 CPython 3.13 virtual environment and the installed SDK wheel with the MLX extra. Build once inside that environment, and repeat after updating the SDK or MLX. The app never runs the compiler.
+
+```sh
+ramo-mlx/bin/python -m pip install nanobind==3.1.0
+ramo-mlx/bin/python -I -B -m ramo._native build
+```
+
+To try mixed precision from the repository root, install the MLX SDK and set `MODEL_DIR` to the trusted local checkpoint. Choose new output files. The default 3-bit sidecar with 32 hot experts per layer needs about 8.86 GiB of extra disk space. Keep the original checkpoint in place.
+
+```sh
+ramo-mlx/bin/python examples/calibrate_experts.py --cpu --gpu --model "$MODEL_DIR" \
+  --cache-mib 1024 --output counts.json
+ramo-mlx/bin/python examples/prepare_mixed.py --cpu --gpu --model "$MODEL_DIR" \
+  --calibration counts.json --output cold.ramo --bits 3 --hot 32
+ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
+  --cpu --gpu --stream-experts --expert-cache-mib 1024 --mixed-experts cold.ramo
+```
+
+Calibration counts selected experts across a separate set of public inputs. In each layer the `--hot` most frequent experts (1–127) still use the original 4-bit weights. The remaining experts are requantized to 2 or 3 bits with groups of 64. Startup checks the source and sidecar digests, which can add load time. Treat the sidecar as model weights and use it only with its original checkpoint. Evaluate accuracy and speed against ordinary cached generation on different inputs.
+
+To let the worker adjust the cache budget between prompts, use `adaptive_cache=True` or add `--adaptive-cache` to `generate` or `serve`. This setting is independent of the Metal mode. The configured ceiling remains `capacity_bytes`. Adaptive cache reports also include `active_bytes` and `resizes`. A smaller pool after a resize may have a lower capacity than the lifetime peak. See the [admission rules](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#adapt-the-cache-to-available-memory). Always check that your local workload fits.
 
 ```python
 with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, expert_cache_mib=1024) as model:
@@ -63,7 +86,7 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, expert_cache_
         print(model.expert_cache_stats())
 ```
 
-The counters cover the open model's lifetime. Each layer counts unique expert IDs per forward pass, including prefill. Oversized selections use ordinary mapped reads and count as `bypassed`. `resident_bytes` measures occupied slots and `peak_bytes` includes reservations. The full pool can be allocated before all slots have been used. Allow additional RAM for attention, generation and mapped pages. See the [reproducible comparison](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#share-a-local-expert-cache-across-layers).
+The counters cover the open model's lifetime. Cached layers count unique expert IDs per forward pass, including prefill. Directly mapped layers count every route as a hit and charge their entire size against the budget, even if macOS must fault pages in. Oversized selections use ordinary mapped reads and count as `bypassed`. `resident_bytes` includes occupied slots and `peak_bytes` includes reservations. The full pool can be allocated before all slots have been used. Allow additional RAM for attention, generation and mapped pages. See the [reproducible comparison](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#share-a-local-expert-cache-across-layers).
 
 For incremental text, pass `on_text=callback` to `model.generate`. The callback receives decoded fragments on the owning thread. Let it return promptly and avoid reentering the model. A context overflow before prefill leaves the worker available for a shorter prompt.
 
@@ -104,7 +127,7 @@ Both `generate` and `demo` accept `--unlimited` after the subcommand. For `pytho
 
 Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
 
-To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.18.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.19.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -169,7 +192,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 ## Run complete decoder layers on a peer
 
-Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
+Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
 
 For the Python API, request `Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)` after consent. With the approved lease and a streamed MLX model open, use the following.
 
@@ -193,7 +216,7 @@ The minimum grants for one through four layers are 448, 768, 1120 and 1440 MiB. 
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.18.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.19.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 

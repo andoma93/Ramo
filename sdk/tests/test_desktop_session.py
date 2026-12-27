@@ -102,6 +102,28 @@ class DesktopSessionTests(unittest.TestCase):
         self.assertEqual(self.run_main(frame(request), "--other"), 1)
         self.load.assert_called_once()
 
+    def test_local_modes_are_fixed_and_the_sidecar_path_stays_private(self):
+        base = dict(REQUEST, expert_cache_mib=512)
+        path = str(Path(__file__).resolve())
+        for options in (dict(native_metal=True), dict(mapped_layers=1),
+                        dict(mapped_layers=1, native_metal=True), dict(mixed_experts=path)):
+            self.load.reset_mock()
+            self.channel = Output()
+            session = frame(base | options) * 2 + frame(base)
+            self.assertEqual(self.run_main(session, "--session"), 1)
+            self.load.assert_called_once_with("mlx", MODEL, 2048, True, expert_cache_mib=512,
+                                              async_experts=True, **options)
+            self.assertEqual(self.model.tokens.call_count, 2)
+            self.assertNotIn(path.encode(), self.channel.getvalue())
+            self.model.close.assert_called_once()
+        self.load.reset_mock()
+        for bad in (dict(native_metal=False), dict(native_metal=1), dict(mapped_layers=0),
+                    dict(mapped_layers=2), dict(mapped_layers=True), dict(mixed_experts=None),
+                    dict(mixed_experts="sidecar"), dict(mixed_experts=path, native_metal=True),
+                    dict(native_metal=True, adaptive_metal=True), dict(mapped_layers=1, experimental_metal=True)):
+            self.assertEqual(self.run_main(frame(base | bad), "--session"), 1)
+        self.load.assert_not_called()
+
     def test_metal_mode_is_opt_in_and_fixed_for_the_entire_session(self):
         experimental = dict(REQUEST, experimental_metal=True)
         adaptive = dict(REQUEST, adaptive_metal=True)

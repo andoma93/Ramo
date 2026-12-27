@@ -18,17 +18,58 @@ from ._resident import validate_cache
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
-def _metal_options(expert_cache_mib, experimental_metal, adaptive_metal):
+_METAL_FIELDS = frozenset({"experimental_metal", "adaptive_metal", "mapped_layers",
+                           "native_metal", "mixed_experts"})
+
+
+def _metal_options(expert_cache_mib, experimental_metal=False, adaptive_metal=False,
+                   mapped_layers=0, native_metal=False, mixed_experts=None):
     """Only explicit opt-ins belong in a model worker's startup frame."""
-    if type(experimental_metal) is not bool or type(adaptive_metal) is not bool:
+    if any(type(flag) is not bool for flag in (experimental_metal, adaptive_metal, native_metal)):
         raise ValueError("Metal decode options must be booleans.")
-    if experimental_metal and adaptive_metal:
-        raise ValueError("Choose only one Metal decode mode.")
-    if not (experimental_metal or adaptive_metal):
+    if type(mapped_layers) is not int or not 0 <= mapped_layers <= 47:
+        raise ValueError("Choose 1–47 mapped layers or zero to disable mapping.")
+    modes = sum((experimental_metal, adaptive_metal, bool(mapped_layers or native_metal),
+                 mixed_experts is not None))
+    if modes > 1:
+        raise ValueError("Only mapped layers and native Metal can be combined.")
+    if not modes:
         return {}
     if not expert_cache_mib:
         raise ValueError("Metal decode options require an enabled local MLX expert cache.")
-    return {"adaptive_metal" if adaptive_metal else "experimental_metal": True}
+    if mixed_experts is not None:
+        if expert_cache_mib < 324:
+            raise ValueError("Mixed experts require at least 324 MiB of local cache.")
+        if (not isinstance(mixed_experts, (str, Path)) or not mixed_experts
+                or str(mixed_experts).startswith(("//", "\\\\"))):
+            raise ValueError("Select a trusted local mixed expert file.")
+        try:
+            path = Path(mixed_experts).expanduser().resolve(strict=True)
+            if not path.is_file():
+                raise ValueError("Expected a regular mixed expert file.")
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError("Select an existing local mixed expert file.") from None
+        return dict(mixed_experts=str(path))
+    if mapped_layers and expert_cache_mib < 324 * mapped_layers + 32:
+        raise ValueError("Reserve 324 MiB per mapped layer plus 32 MiB for streamed experts.")
+    options = dict(experimental_metal=experimental_metal, adaptive_metal=adaptive_metal,
+                   mapped_layers=mapped_layers, native_metal=native_metal)
+    return {key: value for key, value in options.items() if value}
+
+
+def _wire_metal_options(request):
+    """The local wire format omits disabled keys and never resolves relative input."""
+    options = {k: request[k] for k in _METAL_FIELDS.intersection(request)}
+    for key, value in options.items():
+        if key == "mixed_experts":
+            if type(value) is not str or not Path(value).is_absolute():
+                raise ValueError("Expected an absolute local mixed expert path.")
+        elif key == "mapped_layers":
+            if type(value) is not int or not 1 <= value <= 47:
+                raise ValueError("Omit mapped_layers or use an integer from 1 to 47.")
+        elif value is not True:
+            raise ValueError("Only enabled Metal options belong in the startup request.")
+    return _metal_options(request.get("expert_cache_mib", 0), **options)
 
 
 @dataclass(frozen=True)
@@ -130,7 +171,8 @@ class LocalModel:
 
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
                  resident_layers=None, gpu_layers=0, threads=None, expert_cache_mib=0, async_experts=False,
-                 adaptive_cache=False, experimental_metal: bool = False, adaptive_metal: bool = False):
+                 adaptive_cache=False, experimental_metal: bool = False, adaptive_metal: bool = False,
+                 mapped_layers: int = 0, native_metal: bool = False, mixed_experts: Path | str | None = None):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -150,7 +192,8 @@ class LocalModel:
                 raise ValueError("A resident layer count requires expert streaming.")
         self._resident = resident_layers
         validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
-        self._metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal)
+        self._metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal,
+                                     mapped_layers, native_metal, mixed_experts)
         self._adaptive_cache = adaptive_cache
         self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream

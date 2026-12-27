@@ -928,7 +928,8 @@ struct ModelTests {
         for request in [cpu, gpu, mlx] {
             precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil &&
                          request["adaptive_cache"] == nil && request["experimental_metal"] == nil &&
-                         request["adaptive_metal"] == nil)
+                         request["adaptive_metal"] == nil && request["mapped_layers"] == nil &&
+                         request["native_metal"] == nil && request["mixed_experts"] == nil)
         }
         for invalid in ["", "31", "65537", "0", "33.0", " 32", "+32", "1e2", "32 MiB"] {
             precondition(LocalExpertCache(invalid, asynchronous: true) == nil)
@@ -945,18 +946,59 @@ struct ModelTests {
                          request["resident_layers"] == nil && request["expert_cache_mib"] as? Int == cache.mib &&
                          request["async_experts"] as? Bool == cache.asynchronous &&
                          request["adaptive_cache"] == nil && request["experimental_metal"] == nil &&
-                         request["adaptive_metal"] == nil)
+                         request["adaptive_metal"] == nil && request["mapped_layers"] == nil &&
+                         request["native_metal"] == nil && request["mixed_experts"] == nil)
             precondition(LocalGeneration.parse(frame, limit: 2, cache: cache) == nil)
         }
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let sidecar = folder.appendingPathComponent("mixed fixture.ramo")
+        let symlink = folder.appendingPathComponent("link.ramo")
+        let other = folder.appendingPathComponent("fixture.bin")
+        precondition(!LocalModelRunner.validSidecar(sidecar))
+        try Data([1]).write(to: sidecar)
+        try Data([1]).write(to: other)
+        try files.createSymbolicLink(at: symlink, withDestinationURL: sidecar)
+        precondition(LocalModelRunner.validSidecar(sidecar) && !LocalModelRunner.validSidecar(symlink))
+        precondition(!LocalModelRunner.validSidecar(other) && !LocalModelRunner.validSidecar(folder))
+        for layers in [0, -1, 48, Int.max] {
+            precondition(LocalExpertCache("65536", asynchronous: false, decode: .mapped, mappedLayers: layers) == nil)
+        }
+        for layers in [1, 3, 47] {
+            let minimum = 324 * layers + 32
+            precondition(LocalExpertCache(String(minimum), asynchronous: false, decode: .mapped, mappedLayers: layers) != nil)
+            precondition(LocalExpertCache(String(minimum - 1), asynchronous: false, decode: .mapped, mappedLayers: layers) == nil)
+        }
+        precondition(LocalExpertCache("1004", asynchronous: false, decode: .mapped) == nil)
+        precondition(LocalExpertCache("1004", asynchronous: false, decode: .mixed) == nil)
+        precondition(LocalExpertCache("1004", asynchronous: false, decode: .mixed, mixedExperts: other) == nil)
+        precondition(LocalExpertCache("323", asynchronous: true, decode: .mixed, mixedExperts: sidecar) == nil)
+        precondition(LocalExpertCache("324", asynchronous: true, decode: .mixed, mixedExperts: sidecar) != nil)
         for mode in LocalMetalDecode.allCases {
+            precondition(LocalExpertCache("1004", asynchronous: false, decode: mode, mappedLayers: 3,
+                                          mixedExperts: sidecar) == nil)
+            if mode != .mapped {
+                precondition(LocalExpertCache("1004", asynchronous: false, decode: mode, mappedLayers: 3) == nil)
+            }
+            if mode != .mixed {
+                precondition(LocalExpertCache("1004", asynchronous: false, decode: mode, mixedExperts: sidecar) == nil)
+            }
             for keep in [false, true] {
-                let config = LocalExpertCache("64", asynchronous: false, adaptive: keep, keepLoaded: keep, decode: mode)!
+                let config = LocalExpertCache("1004", asynchronous: false, adaptive: keep, keepLoaded: keep,
+                                              decode: mode, mappedLayers: mode == .mapped ? 3 : nil,
+                                              mixedExperts: mode == .mixed ? sidecar : nil)!
                 let request = try fields(input(.mlx, metal: true, stream: true, cache: config)!)
                 precondition(request["gpu_layers"] == nil)
                 precondition(mode == .experimental ? request["experimental_metal"] as? Bool == true :
                                 request["experimental_metal"] == nil)
                 precondition(mode == .adaptive ? request["adaptive_metal"] as? Bool == true :
                                 request["adaptive_metal"] == nil)
+                precondition(mode == .mapped ? request["mapped_layers"] as? Int == 3 : request["mapped_layers"] == nil)
+                precondition(mode == .native ? request["native_metal"] as? Bool == true : request["native_metal"] == nil)
+                precondition(mode == .mixed ? request["mixed_experts"] as? String == sidecar.path :
+                                request["mixed_experts"] == nil)
                 precondition((request["adaptive_cache"] as? Bool) == (keep ? true : nil))
                 precondition(input(.mlx, metal: true, cache: config) == nil)
                 precondition(input(.mlx, stream: true, cache: config) == nil)
@@ -1058,15 +1100,26 @@ struct ModelTests {
             index += 1
             let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
             guard request["backend"] as? String == "mlx", request["stream"] as? Bool == true,
-                  request["expert_cache_mib"] as? Int == 64, request["async_experts"] as? Bool == false,
+                  request["expert_cache_mib"] as? Int == 1004, request["async_experts"] as? Bool == false,
                   let prompt = request["prompt"] as? String, let limit = request["limit"] as? Int else { exit(1) }
             if prompt == "wait" { sleep(8); exit(1) }
             if prompt == "exit" { exit(1) }
-            let experimental = request["experimental_metal"] as? Bool == true
-            let adaptive = request["adaptive_metal"] as? Bool == true
-            guard experimental || request["experimental_metal"] == nil,
-                  adaptive || request["adaptive_metal"] == nil, !(experimental && adaptive) else { exit(1) }
-            let suffix = experimental ? "|experimental" : (adaptive ? "|adaptive" : "")
+            let modes = ["experimental_metal", "adaptive_metal", "mapped_layers", "native_metal", "mixed_experts"]
+            let keys = modes.filter { request[$0] != nil }
+            guard keys.count <= 1 else { exit(1) }
+            var suffix = ""
+            if let key = keys.first {
+                switch key {
+                case "mapped_layers":
+                    guard request[key] as? Int == 3 else { exit(1) }
+                case "mixed_experts":
+                    guard let model = request["path"] as? String,
+                          request[key] as? String == model + "/fixture.ramo" else { exit(1) }
+                default:
+                    guard request[key] as? Bool == true else { exit(1) }
+                }
+                suffix = "|" + key
+            }
             var reply: [String: Any] = [
                 "text": "\(getpid())|\(prompt)|\(limit)\(suffix)", "count": 1, "elapsed_ms": 10,
                 "expert_cache": ["hits": index - 1, "misses": 1, "peak_bytes": 100, "overlap_batches": 0]
@@ -1084,6 +1137,7 @@ struct ModelTests {
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let bin = folder.appendingPathComponent("bin")
+        let sidecar = folder.appendingPathComponent("fixture.ramo")
         try files.createDirectory(at: bin, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: folder) }
         try Data().write(to: folder.appendingPathComponent("pyvenv.cfg"))
@@ -1104,8 +1158,9 @@ struct ModelTests {
                     decode: LocalMetalDecode = .standard) {
             runner.start(model: model, environment: folder, backend: .mlx, checkpoint: folder,
                          prompt: "first", limit: 2, allowCPU: true, allowMetal: true, stream: true,
-                         cache: LocalExpertCache("64", asynchronous: false, adaptive: adaptive, keepLoaded: keep,
-                                                 decode: decode))
+                         cache: LocalExpertCache("1004", asynchronous: false, adaptive: adaptive, keepLoaded: keep,
+                                                 decode: decode, mappedLayers: decode == .mapped ? 3 : nil,
+                                                 mixedExperts: decode == .mixed ? sidecar : nil))
         }
         func wait(_ done: () -> Bool) async throws {
             for _ in 0..<300 {
@@ -1127,8 +1182,12 @@ struct ModelTests {
         precondition(!runner.loaded && model.idle && runner.result?.requestIndex == nil &&
                      runner.result?.activeCacheMiB == 32 && runner.result?.text.hasSuffix("|first|2") == true)
         try await stopped(pid(runner))
-        for mode in [LocalMetalDecode.experimental, .adaptive] {
-            let flag = mode == .adaptive ? "adaptive" : "experimental"
+        launch(runner, decode: .mixed)
+        precondition(!runner.running && !runner.loaded && model.idle && runner.error?.contains(".ramo") == true)
+        try Data([1]).write(to: sidecar)
+        let modes: [(LocalMetalDecode, String)] = [(.experimental, "experimental_metal"), (.adaptive, "adaptive_metal"),
+                                                  (.mapped, "mapped_layers"), (.native, "native_metal"), (.mixed, "mixed_experts")]
+        for (mode, flag) in modes {
             launch(runner, decode: mode)
             try await wait { !runner.running }
             precondition(runner.loaded && model.localRunActive && !model.idle &&

@@ -61,6 +61,9 @@ def decode_stats(model, adaptive=False):
                       topic_requests=0, topic_demotions=0, topic_promotions=0)
         if hasattr(model, "decode_stats"):
             values.update(model.decode_stats())
+        values.update(mapped_routes=0, mixed_routes=0, low_routes=0)
+        if hasattr(model, "storage_stats"):
+            values.update(model.storage_stats())
     return values
 
 
@@ -164,6 +167,9 @@ def main():
     parser.add_argument("--topic-cache", action="store_true")
     parser.add_argument("--speculative", action="store_true")
     parser.add_argument("--automatic", action="store_true")
+    parser.add_argument("--mapped-layers", type=int, default=0)
+    parser.add_argument("--native-metal", action="store_true")
+    parser.add_argument("--mixed-experts", type=Path)
     parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
     parser.add_argument("--cpu", action="store_true", required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
@@ -185,9 +191,12 @@ def main():
         if any(config.values()):
             parser.error("Choose either fixed or adaptive Metal options.")
         config["fused"] = True
-    if any(config.values()) and not kwargs.get("expert_cache_mib"):
+    storage = bool(args.mapped_layers or args.native_metal or args.mixed_experts)
+    if storage and (any(config.values()) or (args.mixed_experts and (args.native_metal or args.mapped_layers))):
+        parser.error("Choose either mixed precision, mapped/native experts or a previous Metal option.")
+    if (storage or any(config.values())) and not kwargs.get("expert_cache_mib"):
         parser.error("Decode experiments require a global cache.")
-    if any(config.values()):
+    if storage or any(config.values()):
         args.decode_counters = True
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       TOKENIZERS_PARALLELISM="false", HF_HUB_DISABLE_TELEMETRY="1")
@@ -203,7 +212,11 @@ def main():
     start = time.monotonic_ns()
     model = MLXBackend(args.model.resolve(), 2048, **kwargs)
     try:
-        if any(adaptive.values()):
+        if args.mixed_experts:
+            model.mixed_decode(args.mixed_experts.resolve(strict=True))
+        elif storage:
+            model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal)
+        elif any(adaptive.values()):
             model.adaptive_decode(**adaptive)
         elif any(config.values()):
             model.experimental_decode(**config)
@@ -236,6 +249,9 @@ def main():
                 row.update({name: int(value) for name, value in config.items()})
                 row.update(adaptive=int(all(adaptive.values())))
                 row.update({name: int(value) for name, value in adaptive.items()})
+                mixed = getattr(model, "_mixed", None)
+                row.update(mapped_layers=args.mapped_layers, native=int(args.native_metal),
+                           cold_bits=mixed.bits if mixed else 0, hot_count=mixed.hot if mixed else 0)
                 row.update({key: value - before[key] for key, value in decode_stats(model, True).items()})
             rows.append(row)
     finally:

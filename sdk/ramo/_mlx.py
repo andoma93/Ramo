@@ -48,6 +48,8 @@ class MLXBackend:
         self._pool = None
         self._router = self._predictor = None
         self._decode_policy = None
+        self._layout = self._mixed = None
+        self._path = path
         self._advice = ReadAhead() if expert_cache_mib else None
         self._control = None
         self._stage_control = None
@@ -100,7 +102,8 @@ class MLXBackend:
     def experimental_decode(self, *, device=False, prefetch=False, fused=False):
         """Set up optional paths once, before the first local request."""
         if (not self._pool or self._pool.cache.stats()["resident_bytes"] or self._router or self._decode_policy
-                or self._predictor or any(type(v) is not bool for v in (device, prefetch, fused))):
+                or getattr(self, "_layout", None) or self._predictor
+                or any(type(v) is not bool for v in (device, prefetch, fused))):
             raise ValueError("Select decode experiments on a fresh expert pool.")
         blocks = self.model.model.layers
         args = self.model.args
@@ -128,6 +131,35 @@ class MLXBackend:
                 if bank.kernel is None:
                     raise ValueError("Unsupported Metal expert layout.")
 
+    def accelerate(self, *, mapped_layers=0, native=False):
+        """Use file views on the first layers and optionally native streamed experts."""
+        self.experimental_decode()
+        if (type(mapped_layers) is not int or not 0 <= mapped_layers <= 47
+                or type(native) is not bool or not (mapped_layers or native)
+                or self.active_cache_mib < 324 * mapped_layers + 32):
+            raise ValueError("Invalid mapped or native expert configuration.")
+        self._install_layout(mapped=mapped_layers, native=native)
+
+    def mixed_decode(self, path):
+        """Use the original hot experts and a local validated lower-bit sidecar."""
+        from ._mixed import Mixed
+        self.experimental_decode()
+        if self.active_cache_mib < 324:
+            raise MemoryError("Mixed experts require at least 324 MiB of active cache.")
+        self._mixed = Mixed(path, self._path, self._advice)
+        self._install_layout(mixed=self._mixed)
+
+    def _install_layout(self, **options):
+        from ._layout import ExpertLayout
+        layout = ExpertLayout(self, **options)
+        self._release_pool()
+        mx.clear_cache()
+        self._layout = layout
+        self._pool = layout.allocate(self, self.active_cache_mib)
+
+    def storage_stats(self):
+        return self._layout.counters() if self._layout else {}
+
     def adaptive_decode(self, *, automatic=True, speculative=True, topic=True):
         """Enable local optimizations once. Individual switches are for measurement."""
         from ._decode_policy import DecodePolicy
@@ -154,14 +186,15 @@ class MLXBackend:
     def expert_cache_stats(self):
         if not self._pool:
             return {}
-        stats = self._pool.cache.stats()
+        stats = self._layout.stats() if getattr(self, "_layout", None) else self._pool.cache.stats()
         if self._budget:
             stats.update(capacity_bytes=self._budget.ceiling * MIB,
                          active_bytes=self.active_cache_mib * MIB, resizes=self._budget.changes)
         return stats
 
     def _rebalance(self):
-        stats = self._pool.cache.stats() | self._pool.cache.topic_stats()
+        layout = getattr(self, "_layout", None)
+        stats = layout.stats() if layout else self._pool.cache.stats() | self._pool.cache.topic_stats()
         target = self._budget.choose(self.active_cache_mib, stats["resident_bytes"],
                                      evicted=stats["evictions"] > self._last_evictions)
         self._last_evictions = stats["evictions"]
@@ -169,6 +202,17 @@ class MLXBackend:
             return
         # A forward may still own references to the slot tensors. Drain it
         # before closing the old tables. Never allocate two complete pools.
+        if layout:
+            if layout.mixed and target < 324:
+                raise MemoryError("Mixed experts require at least 324 MiB of active cache.")
+            layout.release()
+            self._pool = None
+            mx.clear_cache()
+            check_pressure(snapshot()["pressure_level"])
+            self._pool = layout.allocate(self, target)
+            self.active_cache_mib = target
+            self._last_evictions = layout.stats()["evictions"]
+            return
         banks = [block.mlp.switch_mlp for block in self.model.model.layers]
         self._release_pool()
         mx.clear_cache()
@@ -285,6 +329,10 @@ class MLXBackend:
             mx.clear_cache()
 
     def _release_pool(self):
+        if getattr(self, "_layout", None):
+            self._layout.release()
+            self._layout = self._pool = None
+            return
         if self._pool:
             self._pool.drain()
             mx.synchronize(generation_stream)
@@ -302,6 +350,9 @@ class MLXBackend:
         mx.synchronize()
         if self._advice:
             self._advice.close()
+        if getattr(self, "_mixed", None):
+            self._mixed.close()
+            self._mixed = None
         for data in self.files:
             data.close()
 
@@ -445,7 +496,7 @@ class _ExpertBank:
 
     def _drop(self):
         for proj, key, *_ in self.fields:
-            del proj[key]
+            proj.pop(key, None)
 
     def __call__(self, x, indices):
         # Preserve the order of the routing slots, including ties. Compact
@@ -545,6 +596,8 @@ class _CachedExperts(_MappedExperts):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
         self.fused = False
+        self.native = self.observe = None
+        self.native_enabled = False
         self.kernel = self.predictor = None
         self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size, adaptive)
         if self.pool.layout != [f[3:6] for f in self.fields]:
@@ -562,20 +615,29 @@ class _CachedExperts(_MappedExperts):
         if self.fused:
             from ._metal_moe import bind_experts
             self.kernel = bind_experts(self.bank)
+        if self.native_enabled:
+            from ._native import bind
+            self.native = bind(self)
 
     def _drop(self):
-        self.kernel = None
+        self.native = self.kernel = None
         super()._drop()
 
     def _read(self, fresh):
         # No MLX calls on the reader. These slots are disjoint from all hits.
         if self.advice:
             self.advice.submit(self.spans, fresh)
+        if self.native is not None:
+            self.native.read(fresh)
+            return
         for table, (data, offset, n) in zip(self.pool.buffers, self.spans):
             for i, slot in fresh.items():
                 table[slot] = np.frombuffer(data, np.uint8, n, offset + i * n)
 
     def _run(self, x, mapping):
+        if (self.native is not None and x.shape == (1, 1, 2048)
+                and mapping.shape[:2] == (1, 1) and 1 <= mapping.shape[-1] <= 8):
+            return self.native.run(x, mapping)
         if self.kernel is not None:
             answer = self.kernel(x, mapping)
             if answer is not None:
@@ -593,6 +655,8 @@ class _CachedExperts(_MappedExperts):
         single = indices.size == indices.shape[-1]
         if single:
             route = indices.reshape(-1).tolist()
+            if self.observe:
+                self.observe(self.layer, route)
             ids = list(dict.fromkeys(route))
         else:
             # Keep the first-seen admission order while avoiding a Python

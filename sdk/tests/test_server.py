@@ -221,7 +221,7 @@ class ServerCacheOptions(unittest.TestCase):
 
     def test_http_cannot_enable_or_disable_metal_modes(self):
         for chat, data in ((False, dict(prompt="test")), (True, dict(messages=[dict(role="user", content="test")]))):
-            for key in ("experimental_metal", "adaptive_metal"):
+            for key in ("experimental_metal", "adaptive_metal", "native_metal", "mapped_layers", "mixed_experts"):
                 for value in (True, False):
                     with self.assertRaises(ValueError):
                         _input(data | {key: value}, chat, True)
@@ -238,6 +238,10 @@ class ServerCacheOptions(unittest.TestCase):
             stream + ["--expert-cache-mib", "65537"], cache + ["--resident-layers", "1"],
             stream + ["--experimental-metal"],
             stream + ["--adaptive-metal"],
+            stream + ["--native-metal"], cache + ["--mapped-layers", "1"],
+            cache + ["--mixed-experts", __file__],
+            cache + ["--native-metal", "--auto-stage", "1", "--link", "test",
+                     "--share-weights", "--share-activations"],
             cache + ["--experimental-metal", "--auto-stage", "1", "--link", "test",
                      "--share-weights", "--share-activations"],
             cache + ["--adaptive-metal", "--auto-stage", "1", "--link", "test",
@@ -275,6 +279,11 @@ class ServerCacheOptions(unittest.TestCase):
         self.assertIs(model.call_args.kwargs["adaptive_metal"], True)
         self.assertIs(model.call_args.kwargs["adaptive_cache"], True)
         self.assertNotIn("experimental_metal", model.call_args.kwargs)
+        self.run_cli(cache + ["--native-metal", "--mapped-layers", "1"], 0)
+        self.assertIs(model.call_args.kwargs["native_metal"], True)
+        self.assertEqual(model.call_args.kwargs["mapped_layers"], 1)
+        self.run_cli(cache + ["--mixed-experts", __file__], 0)
+        self.assertEqual(model.call_args.kwargs["mixed_experts"], str(Path(__file__).resolve()))
         self.run_cli([], 0, model_type="qwen3")
         self.assertNotIn("expert_cache_mib", model.call_args.kwargs)
         self.assertNotIn("async_experts", model.call_args.kwargs)

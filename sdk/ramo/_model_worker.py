@@ -9,18 +9,23 @@ from pathlib import Path
 
 def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None,
          expert_cache_mib=0, async_experts=False, adaptive_cache=False, experimental_metal=False,
-         adaptive_metal=False):
+         adaptive_metal=False, mapped_layers=0, native_metal=False, mixed_experts=None):
     from ramo._resident import validate_cache
     from ramo.model import _metal_options
     validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
-    metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal)
+    metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal,
+                           mapped_layers, native_metal, mixed_experts)
     if backend == "mlx":
         from ramo._mlx import MLXBackend
         model = MLXBackend(path, context, stream, resident_layers, expert_cache_mib, async_experts,
                            adaptive_cache=adaptive_cache)
         if metal:
             try:
-                if adaptive_metal:
+                if mixed_experts is not None:
+                    model.mixed_decode(Path(metal["mixed_experts"]))
+                elif native_metal or mapped_layers:
+                    model.accelerate(mapped_layers=mapped_layers, native=native_metal)
+                elif adaptive_metal:
                     model.adaptive_decode()
                 else:
                     model.experimental_decode(device=True, prefetch=True, fused=True)
@@ -84,6 +89,8 @@ def complete(model, context, prompt, limit, emit=None, *, timestamps=None):
 
 
 def run(channel, source):
+    from ramo.model import _METAL_FIELDS, _wire_metal_options
+
     def send(**fields):
         channel.write(json.dumps(fields, allow_nan=False).encode() + b"\n")
         channel.flush()
@@ -129,9 +136,7 @@ def run(channel, source):
         path, context = Path(request["path"]), request["context"]
         if request["op"] != "load" or not path.is_absolute():
             raise ValueError("Invalid local configuration.")
-        metal = {flag: request[flag] for flag in ("experimental_metal", "adaptive_metal") if flag in request}
-        if any(value is not True for value in metal.values()):
-            raise ValueError("Only enabled Metal options belong in the startup request.")
+        metal = _wire_metal_options(request)
         model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"),
                      request.get("gpu_layers", 0), request.get("threads"),
                      request.get("expert_cache_mib", 0), request.get("async_experts", False),
@@ -139,7 +144,7 @@ def run(channel, source):
         send(done=True, offloaded=getattr(model, "offloaded", 0))
         for line in source:
             request = json.loads(line)
-            if ("experimental_metal" in request or "adaptive_metal" in request
+            if (_METAL_FIELDS.intersection(request)
                     or metal and request["op"] not in ("generate", "expert_cache_stats")):
                 raise ValueError("Metal decode modes are fixed at startup and local only.")
             if request["op"] == "expert_cache_stats":

@@ -37,6 +37,9 @@ weights/
 captures/
 diagnostics/
 *.safetensors
+*.ramo
+*.ref
+*.so
 *.gguf
 *.onnx
 *.pcap
