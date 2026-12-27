@@ -13,6 +13,12 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.13.0 results
 
+All seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.13.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. This developer preview has no Apple notarization.
+
+All three [source build jobs](https://github.com/andoma93/Ramo/actions/runs/52134966462) passed on macOS arm64, Linux x64 and Windows x64. Both portable archives matched their workflow digests. The development copy of the Mac release showed the M5, 24 GiB of RAM, ten logical CPU cores and Metal. A nearby Wi-Fi computer contributed zero grants until approval. Sharing stayed off.
+
+The installed wheel and packaged agent also completed `TestPackagedSDK` against four disposable providers on the same host. Two reduced offers were accepted. Revoking one storage grant left the other data and both CPU providers available. The final session count was zero.
+
 The local release build passed Swift controls and bridge checks, 86 Go tests with the race detector, 36 Rust tests, 192 Python SDK tests with Metal enabled, 31 portable desktop tests and the Tk smoke test. The [light](brand/Cluster-Light.png) and [dark](brand/Cluster-Dark.png) dashboard previews are synthetic snapshots. No real computer was granted trust for these tests.
 
 The Python OpenAI client 3.76.1 connected directly to the installed SDK on loopback. With Qwen3-30B-A3B-4bit, MLX, 10 resident expert banks and a context of 512, the client listed the model and received an error for an oversized prompt. The next four requests succeeded. Chat and text each returned identical text and token counts with streaming on and off. The runtime counted 30 output tokens. A synthetic CPU GGUF checkpoint with llama.cpp also rejected a prompt longer than the entire context and completed the four subsequent requests within the same process. These tests cover the [documented subset](sdk/API.md).
@@ -29,6 +35,8 @@ The planner measured 0.091 ms p95 on the same host and chose layers 0 and 1 with
 | Two delegated layers | 388.51 ms | 16.46 tokens/s | 817.46 ms |
 
 Delegation took 4.08% longer and won zero pairs. After dropping the local control weights, one extra run lowered the requester's MLX peak by 669.55 MiB relative to the median control. This measurement excludes the provider and mapped files. Two chat requests with and without streaming then used the same remote stage and produced identical text. The provider released all measured bytes and revoked temporary trust. No physical Wi-Fi or Thunderbolt performance follows from this test.
+
+The final SDK wheel repeated the same trial with a timed 600-second grant, `RAMO_TEST_STAGE_LAYERS=4` and `RAMO_TEST_TRUSTED=0`. The planner again chose two layers for 600 MiB, below the approved four-layer ceiling. Measured p95 was 0.090 ms and the upload took 4.97 seconds. Median decode was 14.28 tokens/s locally and 13.94 with delegation. Within this second trial, median wall time increased from 928.46 to 961.53 ms and delegation won three of ten pairs. All token IDs matched again, the isolated MLX peak reduction repeated, both API responses agreed and tracked provider bytes returned to zero. Compare each configuration to its own control because local performance varied between trials.
 
 ## Version 0.12.0 results
 
