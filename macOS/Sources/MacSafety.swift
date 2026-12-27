@@ -1,8 +1,19 @@
 import AppKit
+import Metal
 import SystemConfiguration
 import UserNotifications
 
 enum MacSafety {
+    // A display adapter name alone cannot establish that MLX can use Metal.
+    static let metalName: String? = {
+        #if arch(arm64)
+        if let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple1) {
+            return device.name
+        }
+        #endif
+        return nil
+    }()
+
     @MainActor static var canApprove: Bool {
         guard NSApp.isActive, let window = NSApp.keyWindow, window.isMainWindow,
               window.isVisible, !window.isMiniaturized,

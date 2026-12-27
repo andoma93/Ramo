@@ -25,7 +25,7 @@ struct HardwareRows: View {
             if local || hardware.availableMiB != nil {
                 row("Available memory", Hardware.memory(hardware.availableMiB))
             }
-            if local { row("GPU", hardware.gpu) }
+            if local { row("Display adapter", hardware.gpu) }
         }
         .font(.callout).monospacedDigit()
     }
@@ -82,24 +82,106 @@ private struct Fingerprint: View {
     }
 }
 
+private struct AmountSlider: View {
+    @Binding var draft: String
+    let unit: MemoryUnit
+    let minimum, maximum: Int
+    @State private var draggingLimit: Int?
+
+    var body: some View {
+        let upper = max(minimum + 1, draggingLimit ?? maximum)
+        let value = unit.parse(draft)
+        // Keep the scale fixed during a drag. A changing budget never rewrites
+        // the typed amount and both approval and saving use the latest limit.
+        Slider(value: Binding(get: { Double(min(upper, max(minimum, value ?? minimum))) },
+                              set: { draft = unit.format(Int($0.rounded())) }),
+               in: Double(minimum)...Double(upper), onEditingChanged: { editing in
+            draggingLimit = editing ? maximum : nil
+        })
+        .accessibilityLabel("Sharing limit")
+        .accessibilityValue(Text(Hardware.memory(value)))
+        .disabled(maximum <= minimum)
+    }
+}
+
 private struct Limits: View {
-    @Binding var mib: String
+    @Binding var draft: String
+    @Binding var unit: MemoryUnit
     @Binding var seconds: String
     let minMiB, maxMiB, maxSeconds: Int
 
     var body: some View {
         HStack(spacing: 8) {
             Text("Memory")
-            TextField("MiB", text: $mib).frame(width: 60).accessibilityLabel("Memory in MiB")
-            Text("MiB")
+            TextField(unit.rawValue, text: $draft).frame(width: 80).accessibilityLabel("Memory in \(unit.rawValue)")
+            Picker("Memory unit", selection: Binding(get: { unit }, set: { next in
+                draft = unit.parse(draft).map(next.format) ?? ""
+                unit = next
+            })) {
+                Text("MiB").tag(MemoryUnit.mib)
+                Text("GiB").tag(MemoryUnit.gib)
+            }
+            .labelsHidden().frame(width: 66)
             Spacer()
             Text("Duration")
             TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
             Text("sec")
         }
-        Text(maxMiB < minMiB ? "This workload exceeds your sharing limit." :
-                "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
-            .font(.callout).foregroundStyle(.secondary)
+        HStack {
+            Text(maxMiB < minMiB ? "This request needs at least \(minMiB) MiB. The current limit is too low." :
+                    "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
+            if unit == .gib, let amount = unit.parse(draft) {
+                Spacer()
+                Text("\(amount) MiB").monospacedDigit()
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+    }
+}
+
+private struct RiskLabel: View {
+    let budget: MemoryBudget
+    let amount: Int?
+
+    var body: some View {
+        Group {
+            if budget.ceiling == 0 {
+                Label("Sharing unavailable", systemImage: "pause.circle").foregroundStyle(.secondary)
+            } else if let amount {
+                switch budget.risk(amount) {
+                case .low:
+                    Label("Low risk", systemImage: "checkmark.circle").foregroundStyle(.teal)
+                case .moderate:
+                    Label("Moderate risk", systemImage: "gauge.with.dots.needle.50percent").foregroundStyle(.orange)
+                case .high:
+                    Label("High risk", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                case .exceedsLimit, .unavailable:
+                    Label("Above live limit", systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+            } else {
+                Label("Check amount", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+            }
+        }
+        .font(.callout.weight(.medium))
+    }
+}
+
+private struct AccessSummary: View {
+    let access: DeviceAccess
+    let network: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(access.workload.title)
+                .fontWeight(.medium)
+            Text("\(network) · Up to \(Hardware.memory(access.mib)) for \(access.seconds) seconds per request")
+            if access.workload == .moe {
+                Text(access.adaptive ? "CPU · Adaptive placement" : "CPU · Fixed placement")
+            } else if access.workload == .qwen {
+                Text("CPU and Metal GPU · Uses the saved local Python environment")
+            }
+        }
+        .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -143,7 +225,7 @@ private struct QwenChecks: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("Select a trusted local Python environment with Ramo SDK 0.7.0 and MLX. The folder path stays on this Mac.")
+            Text("Select a trusted local Python environment with Ramo SDK 0.8.0 and MLX. The folder path stays on this Mac.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("Choose environment…", action: choose)
@@ -194,22 +276,32 @@ struct SessionCard: View {
     @State private var compared = false
     @State private var permissions = ComputeConsent()
     @State private var environment: URL?
+    @State private var remember = false
     @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
-    @State private var mib: String
+    @State private var draft: String
+    @State private var unit = MemoryUnit.mib
     @State private var seconds: String
 
     init(model: DiscoveryModel, session: Session, incoming: Bool) {
         self.model = model
         self.session = session
         self.incoming = incoming
-        _mib = State(initialValue: String(min(session.mib, model.snapshot?.limit ?? 0)))
+        let cap = model.grantLimit(session)
+        _draft = State(initialValue: String(cap > 0 ? cap : min(session.mib, model.sharingLimit ?? 0)))
         _seconds = State(initialValue: String(session.seconds))
     }
 
     private var pending: Bool { incoming && session.state == "pending" }
     private var verify: Bool { !incoming && session.state == "verify" }
     private var granted: Bool { session.granted }
+    private var hasAccess: Bool { model.savedPermissions.contains { $0.fingerprint == session.fingerprint } }
+    private var amount: Int? {
+        guard let value = unit.parse(draft), value >= session.workload.minimumMiB,
+              value <= model.grantLimit(session) else { return nil }
+        return value
+    }
+    private var duration: Int? { seconds.within(session.seconds) }
     private var title: String {
         switch session.state {
         case "pending": "Pending · Incoming request"
@@ -233,8 +325,21 @@ struct SessionCard: View {
             if !incoming {
                 Text(verbatim: model.providerName(session)).fontWeight(.medium).textSelection(.enabled)
             }
-            Text("\(session.mib) MiB · \(session.seconds) seconds · \(model.label(session.route))")
+            Text("\(Hardware.memory(session.mib)) · \(session.seconds) seconds · \(model.label(session.route))")
                 .fontWeight(.medium)
+            if incoming && !pending && (session.automatic == true || hasAccess) {
+                HStack {
+                    Label(session.automatic == true ? "Approved automatically" : "Saved permission on this device",
+                          systemImage: "checkmark.shield.fill")
+                        .foregroundStyle(.teal)
+                    Spacer()
+                    if hasAccess {
+                        Button("Revoke access", role: .destructive) { model.revokeAccess(session.fingerprint) }
+                            .help("Remove the saved permission and end this incoming session")
+                    }
+                }
+                .font(.callout)
+            }
             workloadDetails
             if !session.reason.isEmpty {
                 Text(verbatim: session.reason).textSelection(.enabled).font(.callout).foregroundStyle(.secondary)
@@ -300,7 +405,10 @@ struct SessionCard: View {
             }
             if pending {
                 if session.workload == .qwen {
-                    if session.adaptive {
+                    if !model.hasMetal {
+                        Text("MLX requires a Metal device on Apple silicon. This Mac cannot run this request.")
+                            .foregroundStyle(.orange)
+                    } else if session.adaptive {
                         Text("Adaptive placement is unavailable. Decline this request.").foregroundStyle(.orange)
                     } else {
                         QwenChecks(model: model, session: session, environment: $environment, permissions: $permissions)
@@ -309,12 +417,26 @@ struct SessionCard: View {
                 Label("Approval shares this Mac’s operating system, architecture, memory tier and logical CPU count with the requester.",
                       systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary)
-                Limits(mib: $mib, seconds: $seconds, minMiB: session.workload.minimumMiB,
-                       maxMiB: min(session.mib, model.snapshot?.limit ?? 0), maxSeconds: session.seconds)
+                Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: session.workload.minimumMiB,
+                       maxMiB: model.grantLimit(session), maxSeconds: session.seconds)
+                AmountSlider(draft: $draft, unit: unit, minimum: session.workload.minimumMiB,
+                             maximum: model.grantLimit(session))
+                HStack {
+                    RiskLabel(budget: model.budget, amount: unit.parse(draft))
+                    Spacer()
+                    let suggestion = min(model.budget.recommendedMiB, model.grantLimit(session))
+                    if suggestion >= session.workload.minimumMiB && (amount ?? Int.max) > suggestion {
+                        Button("Use \(Hardware.memory(suggestion))") { draft = unit.format(suggestion) }
+                            .buttonStyle(.link)
+                    }
+                }
+                Text("Available \(Hardware.memory(model.budget.availableMiB)) · Host reserve \(Hardware.memory(model.budget.reserveMiB))")
+                    .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                 if session.workload == .qwen {
-                    Text("Ramo checks for 256 MiB of headroom above the grant. Python and MLX can use additional memory.")
+                    Text("Python and MLX can use additional memory.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                accessOptions
             }
             if (verify && !model.canConfirm(session)) ||
                 (!incoming && session.state == "offer" && !model.canAccept(session)) {
@@ -326,6 +448,36 @@ struct SessionCard: View {
         .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(pending ? Color.teal : Color.secondary.opacity(0.2)))
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: draft) { _, _ in remember = false }
+        .onChange(of: seconds) { _, _ in remember = false }
+        .onChange(of: environment) { _, _ in remember = false }
+        .onChange(of: model.canRemember(session)) { _, allowed in if !allowed { remember = false } }
+    }
+
+    @ViewBuilder private var accessOptions: some View {
+        if model.canRemember(session) {
+            Picker("Approval", selection: $remember) {
+                Text("Once").tag(false)
+                Text("Until revoked").tag(true)
+            }
+            .pickerStyle(.segmented)
+            if remember, let amount, let duration {
+                VStack(alignment: .leading, spacing: 7) {
+                    Label("Allow matching requests automatically while offering", systemImage: "checkmark.shield")
+                        .font(.callout.weight(.medium))
+                    if session.known { Fingerprint(title: "Approved computer", value: session.fingerprint) }
+                    AccessSummary(access: DeviceAccess(workload: session.workload, adaptive: session.adaptive,
+                                                       mib: amount, seconds: duration, link: session.route),
+                                  network: model.label(session.route))
+                    Text("Only this fingerprint can use this permission. It replaces any previous permission for this computer. Revoke in Fingerprint & devices.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .padding(10).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            } else if hasAccess {
+                Text("One-time approval leaves this computer’s saved permission unchanged.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var scheduler: some View {
@@ -375,8 +527,6 @@ struct SessionCard: View {
     }
 
     private var actions: some View {
-        let amount = mib.within(min(session.mib, model.snapshot?.limit ?? 0), minimum: session.workload.minimumMiB)
-        let duration = seconds.within(session.seconds)
         let reduced = amount != session.mib || duration != session.seconds
         let mustCompare = !session.known && !compared
         return HStack {
@@ -398,15 +548,16 @@ struct SessionCard: View {
             } else {
                 Button(pending || session.state == "offer" ? "Decline" : "Cancel") { model.close(session) }
                 if pending {
-                    Button(reduced ? "Offer less" : "Allow once") {
+                    Button(remember ? "Allow until revoked" : (reduced ? "Offer less once" : "Allow once")) {
                         if let amount, let duration {
                             model.allow(session, mib: amount, seconds: duration, compared: compared,
-                                        permissions: permissions, environment: environment)
+                                        permissions: permissions, environment: environment, remember: remember)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(amount == nil || duration == nil || mustCompare || !session.matches(model.pending) ||
-                              model.localRunActive || (session.workload == .qwen && environment == nil) ||
+                              model.localRunActive || (remember && !model.canRemember(session)) ||
+                              (session.workload == .qwen && (environment == nil || !model.hasMetal)) ||
                               !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
                     Button("Confirm & request") { model.confirm(session, compared: compared) }
@@ -428,16 +579,31 @@ struct DevicesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Fingerprint & devices").font(.title2.bold())
+            if let error = model.accessError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if model.snapshot?.retryAccess == true {
+                Button("Retry saving") { model.retryAccess() }
+            }
             Fingerprint(title: model.alias, value: model.snapshot?.fingerprint ?? "")
-            Text("Compare every group on the other screen. Remembered computers still need permission each time.")
+            Text("Compare every group on the other screen. Only a saved permission can approve matching requests automatically.")
                 .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
             Divider()
             if let devices = model.snapshot?.known, !devices.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(devices) { device in
-                            Fingerprint(title: device.blocked ? "Blocked" : "Remembered", value: device.fingerprint)
+                            Fingerprint(title: device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Until revoked"),
+                                        value: device.fingerprint)
+                            if let access = device.access, !device.blocked {
+                                AccessSummary(access: access, network: model.label(access.link))
+                            }
                             HStack {
+                                if device.access != nil && !device.blocked {
+                                    Button("Revoke access", role: .destructive) { model.revokeAccess(device.fingerprint) }
+                                }
                                 if !device.blocked {
                                     Button("Block", role: .destructive) { model.block(device.fingerprint) }
                                 }
@@ -450,9 +616,10 @@ struct DevicesSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(height: 200)
-                Text("Blocking or forgetting a computer ends its sessions.")
+                .frame(height: 230)
+                Text("Revoking access stops this computer’s incoming session. Blocking or forgetting ends all its sessions.")
                     .foregroundStyle(.secondary).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("No saved devices.").foregroundStyle(.secondary)
             }
@@ -469,33 +636,108 @@ struct DevicesSheet: View {
 struct QuotaSheet: View {
     @ObservedObject var model: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
-    @State private var mib: String
+    @State private var draft: String
+    @State private var unit: MemoryUnit
 
     init(model: DiscoveryModel) {
         self.model = model
-        _mib = State(initialValue: String(model.snapshot?.limit ?? 1024))
+        let current = model.sharingLimit ?? 1024
+        let initial: MemoryUnit = current.isMultiple(of: 1024) ? .gib : .mib
+        _unit = State(initialValue: initial)
+        _draft = State(initialValue: initial.format(current))
+    }
+
+    private var budget: MemoryBudget { model.budget }
+    private var amount: Int? { unit.parse(draft) }
+    private var valid: Bool { model.ready && (amount ?? Int.max) <= budget.ceiling }
+
+    private var advice: String {
+        guard budget.ceiling > 0 else { return "Sharing pauses when memory is low, unavailable or under pressure." }
+        guard let amount else { return "Enter 1 MiB to 64 GiB. Fractional GiB are rounded down to whole MiB." }
+        switch budget.risk(amount) {
+        case .unavailable, .exceedsLimit: return "Reduce the amount to keep enough memory for this Mac."
+        case .low: return "Leaves more room for other apps."
+        case .moderate: return "Other apps may slow down as memory use grows."
+        case .high: return "This may cause swapping or slow other apps. Memory pressure can stop sharing."
+        }
+    }
+
+    private func statistic(_ label: String, _ amount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).foregroundStyle(.secondary).font(.callout)
+            Text(amount == 0 ? "—" : Hardware.memory(amount)).font(.headline).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Sharing limit").font(.title2.bold())
-            Text("Choose 1–1,024 MiB. Ramo checks for an additional 256 MiB of headroom before approval.")
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 18) {
             HStack {
-                TextField("Sharing limit in MiB", text: $mib).frame(width: 80)
-                Text("MiB")
+                Text("Sharing limit").font(.title2.bold())
+                Spacer()
+                RiskLabel(budget: budget, amount: amount)
             }
-            if model.hasSessions { Text("Changing this limit ends all sessions.") }
+            HStack(spacing: 10) {
+                statistic("Available now", budget.availableMiB)
+                statistic("Host reserve", budget.reserveMiB)
+                statistic("Live maximum", budget.ceiling)
+            }
+            .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    TextField("Limit", text: $draft).frame(width: 116).monospacedDigit()
+                        .accessibilityLabel("Sharing limit in \(unit.rawValue)")
+                    Picker("Memory unit", selection: Binding(get: { unit }, set: { next in
+                        let converted = amount.map(next.format)
+                        unit = next
+                        draft = converted ?? ""
+                    })) {
+                        Text("MiB").tag(MemoryUnit.mib)
+                        Text("GiB").tag(MemoryUnit.gib)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 110)
+                    Spacer()
+                    if let amount {
+                        Text(unit == .gib ? "\(amount.formatted()) MiB" : "\(MemoryUnit.gib.format(amount)) GiB")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                AmountSlider(draft: $draft, unit: unit, minimum: 1, maximum: budget.ceiling)
+                HStack {
+                    Text("1 MiB")
+                    Spacer()
+                    if budget.recommendedMiB > 0 && budget.recommendedMiB <= budget.ceiling {
+                        Button("Use recommended · \(Hardware.memory(budget.recommendedMiB))") {
+                            draft = unit.format(budget.recommendedMiB)
+                        }
+                        .buttonStyle(.link)
+                    }
+                    Spacer()
+                    Text(budget.ceiling > 0 ? Hardware.memory(budget.ceiling) : "Paused")
+                }
+                .font(.callout).monospacedDigit()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(advice).fontWeight(.medium)
+                Text("This limit caps each grant. Ramo keeps one eighth of RAM or 512 MiB available for this Mac, whichever is larger. The recommendation uses 70% of the remaining budget.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if model.hasSessions { Text("Changing this limit ends all sessions.").foregroundStyle(.orange) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Divider()
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save limit") {
-                    if let amount = mib.within(1024) { model.setLimit(amount); dismiss() }
+                    guard valid, let amount else { return }
+                    if amount != model.sharingLimit { model.setLimit(amount) }
+                    dismiss()
                 }
-                .disabled(mib.within(1024) == nil || !model.ready)
+                .buttonStyle(.borderedProminent).disabled(!valid)
             }
         }
-        .padding(24).frame(width: 360)
+        .padding(24).frame(width: 490)
     }
 }
 
@@ -509,7 +751,8 @@ struct RequestSheet: View {
     @State private var port = ""
     @State private var workload = Workload.memory
     @State private var permissions = ComputeConsent()
-    @State private var mib = "256"
+    @State private var draft = "256"
+    @State private var unit = MemoryUnit.mib
     @State private var seconds = "600"
 
     init(model: DiscoveryModel, peer: PeerInfo?) {
@@ -526,7 +769,7 @@ struct RequestSheet: View {
     private var ip: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var validIP: Bool { DiscoveryModel.numeric(ip, on: selected) }
     private var canRequest: Bool {
-        guard model.canRequest, !links.isEmpty, mib.within(1024, minimum: workload.minimumMiB) != nil,
+        guard model.canRequest, !links.isEmpty, let amount = unit.parse(draft), amount >= workload.minimumMiB,
               seconds.within(600) != nil, permissions.allows(workload, adaptive: permissions.adaptive) else { return false }
         let hasLink = links.contains { $0.id == selected }
         if let peer { return model.canRequest(peer) && (selected.isEmpty || hasLink) }
@@ -579,12 +822,14 @@ struct RequestSheet: View {
             if workload == .moe {
                 ComputeChecks(permissions: $permissions, requester: true, adaptive: false)
             }
-            Limits(mib: $mib, seconds: $seconds, minMiB: workload.minimumMiB, maxMiB: 1024, maxSeconds: 600)
+            Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: workload.minimumMiB,
+                   maxMiB: MemoryBudget.protocolLimit, maxSeconds: 600)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Review connection") {
-                    guard canRequest, let amount = mib.within(1024), let duration = seconds.within(600) else { return }
+                    guard canRequest, let amount = unit.parse(draft),
+                          let duration = seconds.within(600) else { return }
                     if let peer {
                         model.request(peer.id, link: selected, mib: amount, seconds: duration,
                                       workload: workload, permissions: permissions)

@@ -59,11 +59,11 @@ def executable(explicit=None):
 
 
 class Pipe:
-    def __init__(self, path):
+    def __init__(self, path, *, persistent=False):
         program = executable(path)
         try:
             self.child = subprocess.Popen(
-                [str(program), "--sdk"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [str(program), "--sdk-device" if persistent else "--sdk"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )

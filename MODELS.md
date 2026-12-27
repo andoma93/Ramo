@@ -1,24 +1,24 @@
 # Local models and peer expert storage
 
-Ramo 0.7.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. A storage provider only needs the Ramo app. In a separate compute experiment, an Apple silicon provider with MLX runs one bank of trained experts. The requester always runs attention, routing and sampling. The data connection is direct, with no central scheduler or relay.
+Ramo 0.8.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. A storage provider only needs the Ramo app. In a separate compute experiment, an Apple silicon provider with MLX runs one bank of trained experts. The requester always runs attention, routing and sampling. The data connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.7.0/ramo_sdk-0.7.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.8.0/ramo_sdk-0.8.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.7.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.8.0-py3-none-any.whl[mlx]'
 ```
 
-**CPU with llama.cpp** accepts a single GGUF v2 or v3 file. Use a CPU build. A source build needs a C++ compiler and CMake. The following example is for macOS.
+**llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
 
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.7.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.8.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The separate worker process runs with the same OS privileges. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -28,9 +28,9 @@ A virtual environment runs code with your account's privileges. Use only a trust
 1. Install the [Mac app](README.md#mac-app) and finish any active sessions. Select **Local model…** in the sidebar. Discovery and sharing can stay off.
 2. Choose a backend, then select the Python environment **folder** created above and the local MLX folder or GGUF file. Enter a plain completion prompt such as `The capital of Italy is`.
 3. For large 4-bit Qwen3 MoE models, enable **Read some Qwen3 MoE experts from disk**. The first half of the expert layers stay resident. The rest use read-only memory maps and gather the selected records from local storage for each forward pass. Disk traffic can slow down generation. This option requires affine 4-bit expert tensors with group size 64 and BF16 scales and biases.
-4. Choose 1–128 tokens, allow local CPU use and, for MLX, allow Metal. Select **Generate**. Read the text, first-token delay, decode rate, generation time and MLX peak allocation, if available. Use **Stop** to interrupt. The app closes the worker after one request or three minutes. A new run requires fresh resource consent.
+4. Choose 1–128 tokens, allow local CPU use and, for MLX, allow Metal. With GGUF, optionally allow Metal after selecting a compatible environment. Select **Generate**. Read the text, first-token delay, decode rate, generation time and MLX peak allocation, if available. Use **Stop** to interrupt. The app closes the worker after one request or three minutes. A new run requires fresh resource consent.
 
-The window sends one bounded request to the selected Python environment through private pipes. Only the SDK can request storage for experts. The desktop provider cannot invoke either backend. The existing remote CPU benchmark still uses its own synthetic Mini MoE model.
+The window sends one bounded request to the selected Python environment through private pipes. Only the SDK can request storage for experts. A separate approved Qwen3 grant can invoke the fixed MLX expert worker on the provider. The existing remote CPU benchmark still uses its own synthetic Mini MoE model.
 
 ## Compare one layer with and without a peer
 
@@ -38,7 +38,7 @@ Use a trusted network and a model you have permission to share. A provider can i
 
 1. On the lender, select a trusted interface, set **Sharing limit** to at least 384 MiB and enable **Offer memory**. Keep the computer awake and unlocked. No Python installation is needed there.
 2. On the requesting Mac, install the matching Ramo app under Applications. Set `MODEL_DIR` to the local Qwen3 MoE folder. Run the command below. For local generation only, omit `--expert-layer 0 --share-weights`.
-3. Enter a prompt. After the local result, review the disclosure. Choose one trusted interface and provider. Compare the full fingerprints on both screens before confirming the request and choosing **Allow once** for **SDK application data**. This client has a fresh identity on every launch.
+3. Enter a prompt. After the local result, review the disclosure. Choose one trusted interface and provider. Compare the full fingerprints on both screens before confirming the request and choosing **Allow once** for **SDK application data**. This client has a fresh identity on every launch unless explicitly started with `--persistent` before the subcommand.
 4. The SDK repeats the same generation, compares every output ID and checks that used storage returns to zero. A mismatch fails the comparison. A disconnect, timeout, invalid record or revocation terminates the operation. No automatic retry sends data to another provider.
 
 ```sh
@@ -60,7 +60,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.7.0 and the MLX environment above on both Apple silicon Macs. Only the requester needs a checkpoint. On the provider, choose the trusted link and enable **Offer memory** with at least 384 MiB. Keep the environment folder ready.
+1. Install Ramo 0.8.0 and the MLX environment above on both Apple silicon Macs. Only the requester needs a checkpoint. On the provider, choose the trusted link and enable **Offer memory** with at least 384 MiB. Keep the environment folder ready.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Click **Choose environment…**, select the virtual environment folder containing `pyvenv.cfg` and `bin/python`, enable the model, CPU and Metal checkboxes, and choose **Allow once**. Use **Revoke** to end the grant early.
 

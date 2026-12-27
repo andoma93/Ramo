@@ -1,8 +1,8 @@
 # Ramo Python SDK
 
-A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. SDK 0.7.0 supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
+A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. SDK 0.8.0 supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-Run Python 3.10 or later. The core client uses only the standard library. For peer operations, use matching Ramo 0.7.0 builds on both devices. The requester needs an SDK-capable `ramo-agent` and the provider needs the desktop app. The Python package contains no executables or model files.
+Run Python 3.10 or later. The core client uses only the standard library. For peer operations, use matching Ramo 0.8.0 builds on both devices. The requester needs an SDK-capable `ramo-agent` and the provider needs the desktop app. The Python package contains no executables or model files.
 
 ## Generate locally
 
@@ -14,7 +14,7 @@ ramo-mlx/bin/python -m pip install './sdk[mlx]'
 ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" --cpu --gpu
 ```
 
-Set `MODEL_DIR` to the model folder before running the last command. For a single local GGUF, install `./sdk[llama]` instead and run `python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu` in that environment. Use a CPU build of llama.cpp. Both backends take plain text without a chat template.
+Set `MODEL_DIR` to the model folder before running the last command. For a single local GGUF, install `./sdk[llama]` instead and run `python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu` in that environment. The default is CPU execution. A GPU-capable build also accepts `--gpu --gpu-layers -1`. Both backends take plain text without a chat template.
 
 For an MLX Qwen3 MoE checkpoint, `--stream-experts` keeps the first half of the expert banks in memory, rounded up, and reads selected experts in later layers from local disk. To reduce memory use further, set `--resident-layers N` with streaming enabled. Choose 1–255, up to the number of layers. For example, `--resident-layers 1` keeps only layer 0's expert bank resident. Attention, routers and other shared weights still use memory. Disk access can slow generation. Streaming and both peer modes require affine 4-bit experts with group size 64 and BF16 scales and biases.
 
@@ -27,6 +27,16 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_laye
 ```
 
 `LocalModel` runs in a private child. Keep each handle on its creating process and thread. Choose a context of 32–8192 tokens, default 2048, and a timeout of 1–600 seconds per load, attachment or generation. The Python default is 120 seconds and the CLI default is 180. An in-flight agent command may take additional time to unwind. Supply 1–32768 bytes of UTF-8 text or nonempty token IDs. Allow 1–1024 output tokens within context. Each run starts a fresh KV cache. The result excludes the end token. Decode speed is unavailable below two output tokens. MLX peak bytes exclude mapped files and the SDK cache. CPU peak bytes are unavailable.
+
+## Budget, access and hardware scheduling
+
+`client.budget` reports `totalMiB`, `availableMiB`, `reserveMiB`, `lowMiB`, `recommendedMiB` and `maximumMiB`. Values describe local headroom. The provider checks its own budget separately. Choose a lower amount if other apps need space.
+
+`Client(persistent=True)` or `python -m ramo --persistent demo` uses a stable outbound-only SDK identity stored separately from the desktop identity in the OS credential store. It fails if the store is unavailable. Programs running under this OS account can use that same identity. The lender may choose **Allow until revoked** for matching requests. A fresh lease still expires within 600 seconds. Revoke the rule on the lender before removing an identity.
+
+Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
+
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.8.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -79,7 +89,7 @@ The requester sends BF16 activations and routing data in batches of up to 32 row
 | Generated fixture | 128 | 128 | 8 | 2 | 216 KiB |
 | Qwen3-30B-A3B | 2048 | 768 | 128 | 8 | 324 MiB |
 
-Request 384–1024 MiB. Omit `--cache-mib` and `--prefetch` in this mode. In Python, after explicit consent, request a separate compute grant using `Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)`. With an open model and that approved lease, run the following.
+Request at least 384 MiB. Increasing the limit cannot enlarge a fixed expert bank. Omit `--cache-mib` and `--prefetch` in this mode. In Python, after explicit consent, request a separate compute grant using `Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)`. With an open model and that approved lease, run the following.
 
 ```python
 with model.remote_experts(lease, layer=0, share_weights=True, share_activations=True) as peer:
@@ -98,7 +108,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.7.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.8.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 
@@ -111,7 +121,7 @@ python3 -m ramo discover
 python3 sample.py
 ```
 
-- `info` lists the caller's temporary fingerprint, local hardware and link IDs without browsing. GPU execution stays disabled.
+- `info` lists the caller fingerprint, local hardware, sharing budget and link IDs. It neither browses nor starts inference.
 - `discover` prompts for a trusted interface and browses there. Use `--link` more than once for multiple trusted interfaces. Names are discovery hints. A different CLI invocation has a fresh fingerprint.
 - [sample.py](sample.py) asks for a trusted interface, numeric address and port from a provider's Ramo window. It requests 1 MiB for 60 seconds, verifies 4 KiB of generated bytes and releases the block. It declines reduced terms.
 
@@ -151,7 +161,7 @@ By default, if any request fails, the SDK closes the other leases opened by that
 
 ## API
 
-Use `with Client() as client` to close pending requests and grants even after exceptions. Each client owns a temporary identity, private stdin and stdout pipes and its own lease table. The SDK stores no keys on disk. Keep the client and all of its handles within the creating process and thread. Use a new client for another caller. The agent serializes commands while monitoring grants independently.
+Use `with Client() as client` to close pending requests and grants even after exceptions. Each client owns private stdin and stdout pipes and its own lease table. The default identity is temporary. The SDK stores no keys on disk. Keep the client and all of its handles within the creating process and thread. Use a new client for another caller. The agent serializes commands while monitoring grants independently.
 
 | Call | Behavior |
 | --- | --- |
@@ -174,7 +184,7 @@ Use `with Client() as client` to close pending requests and grants even after ex
 | `block.release()`, `lease.close()`, `grants.close()` | Free a block, end a lease or close the batch. A block context manager releases on exit. |
 | `client.reset()` | End all leases, stop browsing and clear trusted links. Select links again before reuse. |
 
-`Terms(mib=256, seconds=600)` requests memory only. Supported limits are 1–1024 MiB and 1–600 seconds per provider. Quota measures permitted bytes. Process overhead can use extra memory and physical residency is not guaranteed. Each allocation must fit on its chosen provider.
+`Terms(mib=256, seconds=600)` requests memory only. Supported limits are 1–65536 MiB within the current host budget and 1–600 seconds per provider. Quota measures permitted bytes. Process overhead can use extra memory and physical residency is not guaranteed. Each allocation must fit on its chosen provider.
 
 Implement `compare(local_fingerprint, provider_fingerprint)` as an explicit user decision on both full fingerprints. Implement `review(requested_terms, offered_terms)` as a separate user decision on reduced memory or duration. Both callbacks must return the Boolean `True` to proceed. Omitting `accept` declines all reductions. See [the CLI](ramo/__main__.py) for interactive callbacks.
 

@@ -16,7 +16,66 @@ struct PeerInfo: Decodable, Identifiable {
 struct DeviceInfo: Decodable, Identifiable {
     let fingerprint: String
     let blocked: Bool
+    var access: DeviceAccess?
     var id: String { fingerprint }
+}
+
+struct DeviceAccess: Decodable, Equatable {
+    let workload: Workload
+    let adaptive: Bool
+    let mib, seconds: Int
+    let link: String
+}
+
+struct MemoryBudget: Decodable, Equatable {
+    static let protocolLimit = 65_536
+    let availableMiB, totalMiB, lowMiB, recommendedMiB, maximumMiB, reserveMiB: Int
+
+    static let unavailable = Self(availableMiB: 0, totalMiB: 0, lowMiB: 0,
+                                  recommendedMiB: 0, maximumMiB: 0, reserveMiB: 0)
+
+    var ceiling: Int {
+        guard availableMiB > reserveMiB, reserveMiB > 0, totalMiB >= availableMiB,
+              maximumMiB > 0 else { return 0 }
+        return min(maximumMiB, availableMiB - reserveMiB, Self.protocolLimit)
+    }
+
+    enum Risk { case unavailable, exceedsLimit, low, moderate, high }
+
+    func risk(_ amount: Int) -> Risk {
+        guard ceiling > 0 else { return .unavailable }
+        guard amount > 0 && amount <= ceiling else { return .exceedsLimit }
+        if amount <= lowMiB { return .low }
+        return amount <= recommendedMiB ? .moderate : .high
+    }
+}
+
+enum MemoryUnit: String {
+    case mib = "MiB", gib = "GiB"
+
+    func format(_ amount: Int) -> String {
+        if self == .mib { return String(amount) }
+        if amount.isMultiple(of: 1024) { return String(amount / 1024) }
+        // Display the shortest decimal that parses back to the exact MiB quota.
+        for scale in [10, 100, 1_000, 10_000] {
+            let units = (amount * scale + 1023) / 1024
+            if units * 1024 / scale == amount {
+                return String(Double(units) / Double(scale))
+            }
+        }
+        return String(Double(amount) / 1024)
+    }
+
+    // Keep the wire amount in whole MiB. Never round a user-entered limit up.
+    func parse(_ text: String) -> Int? {
+        guard !text.isEmpty, text.utf8.count <= 16 else { return nil }
+        let digits = text.replacingOccurrences(of: ",", with: ".")
+        guard digits.utf8.allSatisfy({ (48...57).contains($0) || (self == .gib && $0 == 46) }),
+              let value = Double(digits) else { return nil }
+        let amount = value * (self == .gib ? 1024 : 1)
+        guard amount >= 1 && amount <= Double(MemoryBudget.protocolLimit) else { return nil }
+        return Int(amount)
+    }
 }
 
 struct Hardware: Decodable {
@@ -111,6 +170,7 @@ struct Session: Decodable, Identifiable {
     let peer: String
     var hardware: Hardware?
     var metrics: [LinkMetric]?
+    var automatic: Bool?
 
     var granted: Bool { state == "active" || state == "testing" }
 
@@ -119,13 +179,14 @@ struct Session: Decodable, Identifiable {
     struct ReviewKey: Hashable {
         let id, state, fingerprint, peer, route: String
         let mib, seconds: Int
-        let known, adaptive: Bool
+        let known, adaptive, automatic: Bool
         let workload: Workload
     }
 
     var reviewKey: ReviewKey {
         ReviewKey(id: id, state: state, fingerprint: fingerprint, peer: peer, route: route,
-                  mib: mib, seconds: seconds, known: known, adaptive: adaptive, workload: workload)
+                  mib: mib, seconds: seconds, known: known, adaptive: adaptive,
+                  automatic: automatic == true, workload: workload)
     }
 
     func matches(_ other: Session?) -> Bool { reviewKey == other?.reviewKey }
@@ -156,6 +217,10 @@ struct Snapshot: Decodable {
     let incoming: Session?
     let outgoings: [Session]
     var hardware: Hardware?
+    var budget: MemoryBudget?
+    var configID: Int?
+    var accessError: String?
+    var retryAccess: Bool?
 
     var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty }
 }
@@ -183,6 +248,8 @@ struct AgentCommand: Encodable {
     // Only a local Qwen approval carries a GPU decision and interpreter folder.
     var gpu: Bool?
     var environment: String?
+    var remember: Bool?
+    var configID: Int?
 }
 
 @MainActor

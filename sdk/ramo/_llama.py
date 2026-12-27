@@ -1,5 +1,6 @@
-"""One trusted local GGUF model per CPU worker. Optional dependency loaded on demand."""
+"""One trusted local GGUF model per isolated worker. Optional dependency loaded on demand."""
 
+import ctypes
 import re
 import struct
 from collections.abc import Iterator
@@ -66,10 +67,47 @@ def _single_file(path: Path) -> Path:
     return path
 
 
+def _load_native(api, path, context, layers, threads):
+    options = dict(model_path=str(path), n_ctx=context, n_batch=min(context, 128),
+                   n_gpu_layers=layers, split_mode=api.LLAMA_SPLIT_MODE_NONE,
+                   offload_kqv=bool(layers), op_offload=bool(layers), flash_attn=False,
+                   logits_all=False, verbose=False)
+    if threads:
+        options.update(n_threads=threads, n_threads_batch=threads)
+    if not layers:
+        return api.Llama(**options), 0
+    if not api.llama_supports_gpu_offload():
+        raise ValueError("This runtime cannot offload GGUF layers.")
+    # llama-cpp-python 0.3.38 exposes build support, but a GPU build can
+    # still load a CPU-only model. Accept only the loader's offload count.
+    # This process owns one model. Keep the callback local to its load.
+    previous, user = api.llama_log_callback(), ctypes.c_void_p()
+    api.llama_log_get(ctypes.byref(previous), ctypes.byref(user))
+    actual = 0
+
+    @api.llama_log_callback
+    def capture(level, message, data):
+        nonlocal actual
+        if message:
+            match = re.search(rb"offloaded ([0-9]{1,5})/[0-9]{1,5} layers to GPU", message)
+            if match:
+                actual = int(match[1])
+
+    api.llama_log_set(capture, None)
+    try:
+        model = api.Llama(**options)
+    finally:
+        api.llama_log_set(previous, user)
+    if actual < 1:
+        model.close()
+        raise ValueError("The runtime did not confirm any GPU layers.")
+    return model, actual
+
+
 class LlamaBackend:
     """Raw UTF-8 tokenization and greedy decoding using llama-cpp-python 0.3.38."""
 
-    def __init__(self, path: Path, context: int):
+    def __init__(self, path: Path, context: int, gpu_layers=0, threads=None):
         if type(context) is not int or not 1 <= context <= 2**31 - 1:
             raise ValueError("Context must be a positive integer.")
         path = _single_file(path)
@@ -78,12 +116,7 @@ class LlamaBackend:
         self._api = llama_cpp
         self._context = context
         self._generating = False
-        self._model = llama_cpp.Llama(
-            model_path=str(path), n_ctx=context, n_batch=min(context, 128),
-            n_gpu_layers=0, split_mode=llama_cpp.LLAMA_SPLIT_MODE_NONE,
-            offload_kqv=False, op_offload=False, flash_attn=False,
-            logits_all=False, verbose=False,
-        )
+        self._model, self.offloaded = _load_native(llama_cpp, path, context, gpu_layers, threads)
         try:
             self._size = self._model.n_vocab()
             self._vocab = llama_cpp.llama_model_get_vocab(self._model.model)

@@ -61,3 +61,14 @@ func TestStorage(t *testing.T) {
 		t.Fatal("stale or invalid route")
 	}
 }
+
+func TestMultiGiBPlacement(t *testing.T) {
+	stores := []Store{{Limit: 2 << 30, MiBPerSec: 100, Remaining: time.Minute}, {Limit: 8 << 30, Used: 1 << 30, MiBPerSec: 100, Remaining: time.Minute}}
+	i, err := Place(Capacity, stores, 3<<30, 256<<10)
+	if err != nil || i != 1 {
+		t.Fatal("could not select large storage", i, err)
+	}
+	if _, err := Place(Capacity, stores, (MaxGrantMiB<<20)+1, 256<<10); err == nil {
+		t.Fatal("over-limit placement")
+	}
+}

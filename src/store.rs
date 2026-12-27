@@ -2,13 +2,79 @@ use crate::{BlockId, Error};
 use std::ops::Range;
 
 const MAX_BLOCKS: usize = 256;
+const PAGE: usize = 1 << 20;
+
+// Charge logical bytes up front, fault in bounded segments as data arrives.
+// Never zero tens of GiB on a single pipe command. An unwritten range reads
+// back as zero in the simulator. The worker keeps incomplete blocks private.
+struct Payload {
+    len: usize,
+    pages: Vec<Vec<u8>>,
+}
+
+impl Payload {
+    fn new(len: usize) -> Result<Self, Error> {
+        if len > isize::MAX as usize {
+            return Err(Error::AllocationFailed);
+        }
+        let count = len.div_ceil(PAGE);
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(count)
+            .map_err(|_| Error::AllocationFailed)?;
+        pages.resize_with(count, Vec::new);
+        Ok(Self { len, pages })
+    }
+    fn read(&self, mut offset: usize, mut out: &mut [u8]) -> Result<(), Error> {
+        checked_range(offset, out.len(), self.len)?;
+        while !out.is_empty() {
+            let page = &self.pages[offset / PAGE];
+            let start = offset % PAGE;
+            let n = out.len().min(PAGE - start);
+            if page.is_empty() {
+                out[..n].fill(0);
+            } else {
+                out[..n].copy_from_slice(&page[start..start + n]);
+            }
+            offset += n;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, mut offset: usize, mut data: &[u8]) -> Result<(), Error> {
+        let range = checked_range(offset, data.len(), self.len)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        // Finish all fallible work before modifying any payload bytes.
+        for i in range.start / PAGE..=(range.end - 1) / PAGE {
+            let page = &mut self.pages[i];
+            if page.is_empty() {
+                let n = (self.len - i * PAGE).min(PAGE);
+                page.try_reserve_exact(n)
+                    .map_err(|_| Error::AllocationFailed)?;
+                page.resize(n, 0);
+            }
+        }
+        while !data.is_empty() {
+            let page = &mut self.pages[offset / PAGE];
+            let start = offset % PAGE;
+            let n = data.len().min(PAGE - start);
+            page[start..start + n].copy_from_slice(&data[..n]);
+            offset += n;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+}
 
 /// One lease owns one store. Its quota covers live payload bytes.
 pub(crate) struct Store {
     quota: usize,
     allocated: usize,
     // IDs increase on insertion. Removing a block preserves the order.
-    blocks: Vec<(BlockId, Vec<u8>)>,
+    blocks: Vec<(BlockId, Payload)>,
     // Remember released IDs with one high-water mark per lease.
     highest_id: u64,
 }
@@ -43,7 +109,7 @@ impl Store {
     pub(crate) fn allocate(&mut self, id: BlockId, len: usize) -> Result<(), Error> {
         // A live retry must also succeed when the lease is full or a newer ID exists.
         match self.index(id) {
-            Ok(i) if self.blocks[i].1.len() == len => return Ok(()),
+            Ok(i) if self.blocks[i].1.len == len => return Ok(()),
             Ok(_) => return Err(Error::DuplicateConflict),
             Err(Error::UnknownBlock) => {}
             Err(err) => return Err(err),
@@ -66,12 +132,7 @@ impl Store {
         self.blocks
             .try_reserve_exact(1)
             .map_err(|_| Error::AllocationFailed)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| Error::AllocationFailed)?;
-        bytes.resize(len, 0);
-
+        let bytes = Payload::new(len)?;
         self.blocks.push((id, bytes));
         self.allocated = total;
         self.highest_id = id.0;
@@ -81,23 +142,19 @@ impl Store {
     pub(crate) fn read(&self, id: BlockId, offset: usize, out: &mut [u8]) -> Result<(), Error> {
         let i = self.index(id)?;
         let bytes = &self.blocks[i].1;
-        let range = checked_range(offset, out.len(), bytes.len())?;
-        out.copy_from_slice(&bytes[range]);
-        Ok(())
+        bytes.read(offset, out)
     }
 
     pub(crate) fn write(&mut self, id: BlockId, offset: usize, data: &[u8]) -> Result<(), Error> {
         let i = self.index(id)?;
         let bytes = &mut self.blocks[i].1;
-        let range = checked_range(offset, data.len(), bytes.len())?;
-        bytes[range].copy_from_slice(data);
-        Ok(())
+        bytes.write(offset, data)
     }
 
     pub(crate) fn release(&mut self, id: BlockId) -> Result<(), Error> {
         let i = self.index(id)?;
         let (_, bytes) = self.blocks.remove(i);
-        self.allocated -= bytes.len();
+        self.allocated -= bytes.len;
         Ok(())
     }
 }
@@ -228,5 +285,28 @@ mod tests {
         b.release(id).unwrap();
         a.read(id, 0, &mut out).unwrap();
         assert_eq!(out, [42]);
+    }
+
+    #[test]
+    fn large_logical_blocks_commit_only_touched_pages() {
+        let len = (1usize << 31) + 5;
+        let mut store = Store::new(len);
+        let id = BlockId(1);
+        store.allocate(id, len).unwrap();
+        assert_eq!(store.allocated(), len);
+        assert!(store.blocks[0].1.pages.iter().all(Vec::is_empty));
+        store.write(id, PAGE - 1, &[7, 8, 9]).unwrap();
+        store.write(id, len - 1, &[42]).unwrap();
+        let mut out = [1; 5];
+        store.read(id, PAGE - 2, &mut out).unwrap();
+        assert_eq!(out, [0, 7, 8, 9, 0]);
+        store.read(id, len - 5, &mut out).unwrap();
+        assert_eq!(out, [0, 0, 0, 0, 42]);
+        assert_eq!(
+            store.blocks[0].1.pages.iter().map(Vec::len).sum::<usize>(),
+            2 * PAGE + 5
+        );
+        store.release(id).unwrap();
+        assert_eq!(store.allocated(), 0);
     }
 }

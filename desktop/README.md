@@ -1,16 +1,18 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.7.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.8.0.** Use matching builds on both computers. The [wire protocol](../agent/README.md) remains v3. Older builds can enforce smaller grants. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 
 ## Hardware, routes and scheduling
 
-Choose **Diagnostics** for the local CPU, display label and memory estimate. When a provider approves a grant, the requester can see its OS, architecture, logical CPU count and total RAM rounded down to whole GiB. CPU and GPU labels and available memory stay local.
+Choose **Diagnostics** for the local CPU, display label, available memory estimate and host reserve. Linux and Windows support RAM grants and a synthetic CPU benchmark in this desktop. The CPU and display names are OS labels. A display name does not verify drivers, GPU compute support or usable video memory. The desktop never enables GPU computation. To check a specific pair, run **Test memory** or **Run benchmark** with the corresponding approved workload.
+
+After approval, the requester can see the provider's OS, architecture, logical CPU count and total RAM rounded down to whole GiB. Device names, available memory and the local budget stay on the provider.
 
 After the first test or scheduled batch, select a provider in **Borrowing** and open **Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
 
-For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.7.0/SCHEDULING.md) for the selection rules. Linux and Windows can provide application memory for the Qwen3 storage experiment. The optional Qwen3 compute provider requires an Apple silicon Mac running MLX.
+For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.8.0/SCHEDULING.md) for the selection rules. Linux and Windows can provide application memory for the Qwen3 storage experiment. The optional Qwen3 compute provider requires an Apple silicon Mac running MLX.
 
 ## Try it on a trusted network
 
@@ -22,13 +24,32 @@ For an active CPU lease choose a **Goal** and **Run scheduler**. This demo sched
 
 The window always exposes incoming decisions. Linux uses `notify-send` when available. Windows uses a temporary [notification area icon](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-notifyicondataw) for a local alert. Neither alert includes peer details or approves a request. Notifications may be suppressed. The window shows whether the local identity is temporary.
 
+## Choose a memory limit
+
+Drag the slider or type a whole number in MiB. **Limit MiB** sets the local sharing ceiling when you click **Apply**. The initial setting is 1024 MiB, lowered when the first known budget is smaller. **Request MiB** starts at 256 MiB and can reach 65536 MiB (64 GiB). The provider decides what it can offer. Each grant lasts 1–600 seconds.
+
+On the provider, **Suggest** fills in the current recommendation. In **Pending**, the slider also respects the request and your configured limit. Adjust the amount and duration before approving. Changes in available RAM update the risk label and slider range without changing your typed amount. If the estimate is unknown or too low, approval is disabled.
+
+The host reserve is the larger of 512 MiB and one eighth of total RAM. The current maximum is the available memory above that reserve, capped at 65536 MiB. The risk labels compare your amount with this maximum. **Low risk** covers up to 40%, **Moderate risk** up to the 70% recommendation and **High risk** the rest. The estimate can fall to zero under pressure. No setting guarantees physical residency or leaves a fixed amount of RAM free as other applications run.
+
+## Allow once or until revoked
+
+**Allow once** is the default. A remembered fingerprint alone gives no ongoing access. To permit repeat requests, choose **Allow until revoked** and review the full fingerprint, link, workload, adaptive setting if applicable, MiB and seconds in the confirmation. The provider needs a saved local identity. The permission is saved when the grant succeeds and replaces any previous permission for that requester.
+
+While offering is enabled, the same verified identity can request the same workload and adaptive setting on the same local link without a new prompt. Every request must stay within both saved limits, the current sharing ceiling and the live budget. A changed identity needs its own review. Requests outside the rule do not inherit approval. Repeated grants can extend use beyond the duration of a single grant.
+
+- **Sharing** identifies a request approved by a saved permission. **Stop sharing** ends only that grant. **Stop all** also turns off offering and browsing. Saved permissions remain available when you choose to offer again.
+- In **Devices**, select an **Until revoked** record to inspect the scope. **Revoke access** removes the permission and ends that device's incoming grant. Other providers and outgoing grants stay active. **Block** or **Forget** also ends outgoing sessions with that computer.
+- If changing a saved decision fails, the last saved records remain visible. Automatic approvals pause and **Devices** marks affected permissions **Suspended**. When **Retry saving** is available, use it before quitting to retry pending revocations, blocks and removals. Check that the warning clears and review the records again. Earlier permissions can return after restart if the change was never saved.
+- SDK clients use temporary certificates by default. A saved permission can match only while that same identity is in use. An application can explicitly request a persistent SDK identity.
+
 ## Use several providers
 
 Leave the first lease open and request a different computer in **Nearby**. In **Borrowing**, use the selector to inspect each provider, its approved amount, remaining time and route. The tab shows the combined memory quota. Each desktop agent can have up to eight outgoing providers and one incoming grant at a time.
 
 For a two-provider check, request 256 MiB from each. Have one owner reduce the offer to 128 MiB. Accept the new limits and check for 384 MiB total. Stop sharing on the second provider and test the first again. Its 256 MiB grant should remain available. A lost interface ends sessions using that link. Changing settings explicitly still resets all sessions.
 
-A request labelled **SDK application data** permits blocks supplied by the calling program. Approve only a trusted requester. This can include a layer of trained expert weights. The provider stores bytes and does no inference for this grant. Each [Python SDK](../sdk/) client has a fresh temporary fingerprint. The SDK's `demo --providers 2 --partial --hold` keeps test blocks open across checks so you can verify a surviving read after revocation.
+A request labelled **SDK application data** permits blocks supplied by the calling program. Approve only a trusted requester. This can include a layer of trained expert weights. The provider stores bytes and does no inference for this grant. The [Python SDK](../sdk/) command `demo --providers 2 --partial --hold` keeps test blocks open across checks so you can verify a surviving read after revocation.
 
 ## Try the CPU benchmark
 
@@ -42,8 +63,8 @@ The [synthetic model](../agent/inference/) uses generated weights, eight experts
 
 - **Linux** targets a local graphical session with systemd-logind and a screen locker that updates [LockedHint](https://www.freedesktop.org/software/systemd/man/252/org.freedesktop.login1.html). The app checks `loginctl` for an active, unlocked, local session. An unavailable session check prevents sharing. A desktop that fails to report its lock state may give an inaccurate result. Verify lock behavior on the target desktop before relying on it. Saved identity requires a working Secret Service keyring.
 - **Windows** targets a 64-bit Windows 11 session. The client checks the [Windows session state and lock flag](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) and the smaller of available physical and commit memory from [GlobalMemoryStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex). Job Object memory limits are outside this check.
-- **Memory** must cover the offered amount plus 256 MiB at approval. The Linux check starts with `MemAvailable` and takes the smaller remaining budget across accessible [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html) ancestors under the standard mount, using `memory.high`, `memory.max` and `memory.current`. It does not evaluate cgroup v1. The checks are estimates. Other processes can consume memory after a check.
-- **Reset** occurs on detected session lock, sleep, a long pause, or less than 256 MiB free. The UI polls about once per second and rechecks before approval. Short changes between polls can be missed. If a reset occurs, select links and apply settings again. No approval is restored automatically.
+- **Memory** must cover the amount plus the host reserve at approval. The agent rechecks the budget for both manual and automatic grants. The Linux window additionally checks `MemAvailable` and the smaller remaining budget across accessible [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html) ancestors under the standard mount, using `memory.high`, `memory.max` and `memory.current`. It does not evaluate cgroup v1.
+- **Reset** occurs on detected session lock, sleep, a long pause, or less than 256 MiB free. The UI polls about once per second and rechecks before manual approval. Short changes between polls can be missed. Sustained memory pressure can stop an incoming grant earlier. The window waits for the agent to acknowledge **Apply** or **Stop all** before enabling settings again. After a reset, select links and apply settings again. Existing sessions never resume automatically.
 
 ## Run from source
 
@@ -92,4 +113,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths and exercises the window with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, memory controls, one-time and ongoing decisions, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

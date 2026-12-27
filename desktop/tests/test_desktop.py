@@ -60,6 +60,50 @@ class ConsentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine.decision("allow", self.row, True, limit, mib, seconds)
 
+    def test_only_explicit_verified_ongoing_grants_set_remember(self):
+        row = dict(self.row, route="wired")
+        for checked, persistent, link in ((False, True, "wired"), (True, False, "wired"), (True, True, "")):
+            with self.assertRaises(ValueError):
+                engine.decision("allow", dict(row, route=link), checked, 64, 32, 90,
+                                remember=True, persistent=persistent)
+        default = engine.decision("allow", row, True, 64, 32, 90, persistent=True)
+        self.assertNotIn("remember", default)
+        cmd = engine.decision("allow", row, True, 64, 32, 90, remember=True, persistent=True)
+        self.assertEqual(cmd, dict(default, remember=True))
+        existing = dict(row, known=True, workload="moe", adaptive=True)
+        cmd = engine.decision("allow", existing, False, 64, 32, 90, remember=True, persistent=True,
+                              cpu=True, model=True, adaptive=True)
+        self.assertEqual(cmd, dict(default, remember=True, workload="moe", adaptive=True, cpu=True, model=True))
+        for op, state in (("confirm", "verify"), ("accept", "offer")):
+            with self.assertRaises(ValueError):
+                engine.decision(op, dict(row, state=state), True, 64, remember=True, persistent=True)
+
+    def test_live_and_protocol_limits(self):
+        row = dict(self.row, mib=99999, seconds=1000)
+        self.assertEqual(engine.decision("allow", row, True, 65536, 65536, 600)["mib"], 65536)
+        for limit, mib, seconds in [(0, 1, 60), (99999, 65537, 60), (64, 64, 601)]:
+            with self.assertRaises(ValueError):
+                engine.decision("allow", row, True, limit, mib, seconds)
+
+
+class BudgetTests(unittest.TestCase):
+    def test_thresholds_are_inclusive_and_follow_snapshot(self):
+        budget = engine.Budget.read(dict(budget=dict(availableMiB=1512, totalMiB=4096, reserveMiB=512,
+                                                     maximumMiB=1000, lowMiB=400, recommendedMiB=700)))
+        self.assertEqual(budget.reserve, 512)
+        for value, risk in [(1, "Low"), (400, "Low"), (401, "Moderate"), (700, "Moderate"),
+                            (701, "High"), (1000, "High"), (1001, "Over")]:
+            self.assertTrue(budget.risk(value).startswith(risk))
+
+    def test_unknown_and_inconsistent_limits_disable_approval(self):
+        blank = dict(maximumMiB=0, lowMiB=0, recommendedMiB=0, reserveMiB=512)
+        for value in (None, {}, blank, dict(blank, maximumMiB=True), dict(blank, lowMiB=-1),
+                      dict(blank, recommendedMiB=16), dict(blank, maximumMiB=16, reserveMiB=0)):
+            budget = engine.Budget.read(dict(budget=value))
+            self.assertEqual(budget.maximum, 0)
+            self.assertEqual(budget.risk(1), "Unavailable")
+        self.assertEqual(engine.Budget.read(dict(budget=dict(blank, maximumMiB=99999))).maximum, 65536)
+
 
 class GuardTests(unittest.TestCase):
     def test_active_unlocked_local_session_required(self):
@@ -103,6 +147,9 @@ class GuardTests(unittest.TestCase):
                 available.return_value = guard.MARGIN + 32 * guard.MIB
                 self.assertFalse(g.check(32))
                 self.assertTrue(g.check(33))
+                self.assertIn("512 MiB", g.check(32, 512))
+                available.return_value = (512 + 32) * guard.MIB
+                self.assertFalse(g.check(32, 512))
                 available.return_value = guard.MARGIN - 1
                 self.assertTrue(g.check())
                 available.return_value = guard.MARGIN

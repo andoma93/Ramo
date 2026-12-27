@@ -114,11 +114,18 @@ class LocalModel:
     """
 
     def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
-                 resident_layers=None):
+                 resident_layers=None, gpu_layers=0, threads=None):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
-        if gpu is not (backend == "mlx"):
-            raise ValueError("MLX requires explicit local GPU permission. llama.cpp uses CPU only.")
+        _integer(gpu_layers, -1, 65535)
+        if threads is not None:
+            _integer(threads, 1, min(256, os.cpu_count() or 1))
+        if backend != "llama" and (gpu_layers or threads is not None):
+            raise ValueError("GPU layer counts and CPU thread limits apply only to GGUF models.")
+        if gpu is not (backend == "mlx" or bool(gpu_layers)):
+            raise ValueError("Explicitly allow GPU use for MLX or a nonzero GGUF layer count.")
+        self._layers, self._threads = gpu_layers, threads
+        self.offloaded_layers = 0
         if type(stream) is not bool or (stream and backend != "mlx"):
             raise ValueError("Disk streaming requires an MLX Qwen3 MoE model.")
         if resident_layers is not None:
@@ -152,6 +159,10 @@ class LocalModel:
             env=env, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         options = {} if self._resident is None else dict(resident_layers=self._resident)
+        if self._layers:
+            options["gpu_layers"] = self._layers
+        if self._threads:
+            options["threads"] = self._threads
         self._run("load", backend=self._backend, path=str(self._path), context=self._context,
                   stream=self._stream, **options)
         self.load_ms = (time.perf_counter() - started) * 1000
@@ -210,6 +221,11 @@ class LocalModel:
                 if "done" in reply:
                     if op in ("load", "attach", "remote") and reply["done"] is not True:
                         raise ProtocolError("Missing local model acknowledgement.")
+                    if op == "load" and self._layers:
+                        count = reply.get("offloaded")
+                        if type(count) is not int or count < 1 or count > 65536:
+                            raise ProtocolError("GPU offload was not confirmed.")
+                        self.offloaded_layers = count
                     if op in ("attach", "remote") and not self._storage.bytes_written:
                         raise ProtocolError("The worker did not upload an expert bank.")
                     return reply["done"]

@@ -128,6 +128,8 @@ class Fake:
             if row["state"] == "active":
                 row["hardware"] = dict(os="linux", arch="amd64", threads=8, totalMiB=16384)
         r["screen"] = dict(
+            budget=dict(totalMiB=16384, availableMiB=1024, reserveMiB=2048,
+                        lowMiB=0, recommendedMiB=0, maximumMiB=0),
             hardware=dict(os="darwin", arch="arm64", cpu="Example", threads=8, totalMiB=16384, availableMiB=1024, gpu=""),
             fingerprint=LOCAL, connecting=self.pending is not None, ended=self.ended,
             outgoings=list(self.rows.values()), browse=self.browse,

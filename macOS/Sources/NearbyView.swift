@@ -51,7 +51,7 @@ struct NearbyView: View {
                     if !model.providers.isEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: "memorychip").foregroundStyle(.teal)
-                            Text("\(model.borrowedMiB) MiB granted").fontWeight(.semibold)
+                            Text("\(model.borrowedMiB == 0 ? "0 MiB" : Hardware.memory(model.borrowedMiB)) granted").fontWeight(.semibold)
                             Spacer()
                             Text("\(model.providers.count) of \(DiscoveryModel.providerLimit) provider slots")
                                 .font(.callout).foregroundStyle(.secondary)
@@ -89,9 +89,18 @@ struct NearbyView: View {
                         }
                     }
                     Divider()
-                    Label("Approve each request separately. Keep sensitive data off shared devices.", systemImage: "lock")
-                        .foregroundStyle(.secondary).font(.callout)
-                        .padding(.horizontal, 22).padding(.vertical, 14)
+                    HStack {
+                        if model.savedPermissions.isEmpty && model.accessError == nil && model.snapshot?.retryAccess != true {
+                            Label("Review saved access in Fingerprint & devices. Keep sensitive data off shared devices.", systemImage: "lock")
+                        } else {
+                            Label(model.accessError == nil ? "Saved permissions · \(model.savedPermissions.count)" :
+                                  "Automatic access paused", systemImage: "checkmark.shield")
+                            Spacer()
+                            Button("Review access…") { panel = .devices }.buttonStyle(.link)
+                        }
+                    }
+                    .foregroundStyle(.secondary).font(.callout)
+                    .padding(.horizontal, 22).padding(.vertical, 14)
                 }
                 .onChange(of: model.providers.map(\.reviewKey)) { old, current in
                     guard model.pending == nil, let review = current.first(where: {
@@ -138,9 +147,22 @@ struct NearbyView: View {
                                 VStack(alignment: .leading, spacing: 14) {
                                     Label("This Mac", systemImage: "desktopcomputer").font(.headline)
                                     HardwareRows(hardware: hardware, local: true)
-                                    Text("MLX runs require Metal approval. CPU and GPU names stay on this Mac.")
-                                        .font(.callout).foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    Divider()
+                                    VStack(alignment: .leading, spacing: 7) {
+                                        Label("CPU · Built-in benchmark and scheduler", systemImage: "cpu")
+                                        if let name = model.metalName {
+                                            Label("Metal device · \(name)", systemImage: "checkmark.circle")
+                                                .foregroundStyle(.teal)
+                                            Text("MLX also requires a trusted Python environment with MLX installed. Ramo checks the runtime on launch.")
+                                        } else {
+                                            Label("MLX unavailable · Requires Metal on Apple silicon", systemImage: "minus.circle")
+                                        }
+                                        Text("GGUF uses the CPU by default. GPU offload requires Metal support in llama.cpp and separate approval. CPU and GPU names stay on this Mac.")
+                                        Text("Current sharing capacity · \(model.budget.ceiling > 0 ? Hardware.memory(model.budget.ceiling) : "Paused")")
+                                            .monospacedDigit()
+                                    }
+                                    .font(.callout).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 }
                                 .padding(18).frame(width: 350)
                             }
@@ -151,7 +173,7 @@ struct NearbyView: View {
                 Button { panel = .local } label: {
                     Label("Local model…", systemImage: "text.bubble")
                 }
-                .disabled(!model.ready || model.hasSessions || model.localRunActive || model.snapshot?.connecting == true)
+                .disabled(!model.ready || model.configuring || model.hasSessions || model.localRunActive || model.snapshot?.connecting == true)
                 .help(model.hasSessions ? "End all sessions to run a local model" :
                           "Generate text on this Mac using a trusted Python environment")
                 Button { panel = .devices } label: {
@@ -174,14 +196,23 @@ struct NearbyView: View {
                 HStack {
                     Text("Sharing limit")
                     Spacer()
-                    Text("\(model.snapshot?.limit ?? 1024) MiB").monospacedDigit()
+                    Text(Hardware.memory(model.sharingLimit)).monospacedDigit()
                     Image(systemName: "chevron.right").font(.caption)
                 }
             }
             .buttonStyle(.borderless).disabled(!model.ready)
-            Text(model.hasSessions ? "Changing network settings or the limit ends every session." :
-                    "Offering makes this Mac visible on selected networks.")
-                .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                if model.ready {
+                    Text(model.budget.ceiling > 0 ?
+                         "\(Hardware.memory(model.budget.availableMiB)) available · \(Hardware.memory(model.budget.ceiling)) max" :
+                         "Memory grants paused")
+                        .monospacedDigit()
+                }
+                Text(model.hasSessions ? "Changing network settings or the limit ends every session." :
+                        (model.savedPermissions.isEmpty || model.accessError != nil ? "Offering makes this Mac visible on selected networks." :
+                            "Offering makes this Mac visible and enables saved permissions."))
+            }
+            .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
             if model.offering && model.notificationWarning {
                 Label("Alerts unavailable. Check Pending in this window.", systemImage: "bell.slash")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)

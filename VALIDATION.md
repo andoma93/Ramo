@@ -11,6 +11,14 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.8.0 results
+
+The Apple silicon build passed the native Swift tests, 69 Go tests with the race detector, 35 Rust tests, 118 SDK tests with MLX installed and 23 Tk desktop tests. A separate SDK run without MLX ran 112 tests and skipped the optional Metal class. The Swift suite round-tripped every whole MiB value from 1 through 65,536 in both units. The Mac app showed all three risk levels with sharing off. Tests used temporary identities for persistent approval, restart, a second grant, revocation and write failure recovery.
+
+On a single M5 the [resource tests](RESOURCES.md#measurements) include a complete 1,280 MiB transfer and a ten-pair comparison of CPU and Metal work. The installed wheel repeated the comparison for three pairs with matching tokens. All three favored concurrent requests. The packaged agent and storage worker also passed a same-host MLX run with a small generated expert bank, a second prompt and a zero-byte release check.
+
+To repeat the large loopback test, build the release worker, set `RAMO_WORKER` to the executable and run `RAMO_TEST_LARGE=1 go test -count=1 -run '^TestLargeGrantRoundTrip$' -v -timeout 3m .` from `agent` on a Mac with sufficient free memory. This test writes real data. Skip it on a busy machine. Pressure interruptions in the automated suite use controlled inputs. Physical pressure, persistent permissions between separate computers, discrete GPU memory and a second Mac running MLX are still unverified.
+
 ## Version 0.7.0 results
 
 The [source workflow](https://github.com/andoma93/Ramo/actions/runs/52102225336) passed on Apple silicon, Linux x64 and Windows x64. Both portable archives matched their workflow digests. All seven [release files](https://github.com/andoma93/Ramo/releases/tag/v0.7.0) were downloaded again and compared byte for byte. The five packages passed the published checksum checks and Sparkle verified both the feed and the update ZIP. A temporary copy of 0.6.0 found the public update, installed it and relaunched into 0.7.0 build 8 with browsing and offering off. The three installed executables matched the public ZIP. The Mac app is ad hoc signed and has no Apple notarization.

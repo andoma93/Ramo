@@ -10,7 +10,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("The desktop requires Python with Tk.") from exc
 
-from ramo import Desktop, hardware_summary, memory_size, metric_rows, schedule_command
+from ramo import Budget, Desktop, hardware_summary, memory_size, metric_rows, permission_prompt, schedule_command
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -62,6 +62,53 @@ class SchedulerTests(unittest.TestCase):
         app.send = self.fail
         with self.assertRaises(ValueError):
             app.schedule("old", "Speed")
+
+
+class PermissionTests(unittest.TestCase):
+    def setUp(self):
+        self.pending = dict(id="one", fingerprint="bc01" * 16, route="wired", known=False,
+                            state="pending", mib=256, seconds=100, workload="moe", adaptive=True)
+        self.command = dict(op="allow", id="one", remember=True, mib=128, seconds=60,
+                            model=True, cpu=True, workload="moe", adaptive=True)
+        self.app = object.__new__(Desktop)
+        self.app.state = dict(persistent=True, limit=256, incoming=self.pending)
+        self.app.budget = Budget(256, 512, 102, 179)
+        self.app.blocked = ""
+        self.app.access_error = ""
+        self.sent = []
+        self.app.send = lambda cmd, grant: self.sent.append((cmd, grant))
+
+    def test_explicit_scope_uses_approved_terms(self):
+        summary = permission_prompt(self.pending, self.command)
+        self.assertIn("BC01" * 16, "".join(summary.split()))
+        for field in ("wired", "128 MiB", "60 s", "CPU", "adaptive on", "Revoke access"):
+            self.assertIn(field, summary)
+        self.app.approve(self.pending, self.command)
+        self.assertEqual(self.sent, [(self.command, 128)])
+
+    def test_stale_dialog_never_authorizes_a_changed_request(self):
+        for change in (dict(id="new"), dict(route="radio"), dict(fingerprint="ab01" * 16),
+                       dict(state="active"), dict(seconds=50), dict(workload="blocks"), dict(adaptive=False)):
+            self.app.state["incoming"] = dict(self.pending, **change)
+            with self.assertRaises(ValueError):
+                self.app.approve(self.pending, self.command)
+        self.assertFalse(self.sent)
+
+    def test_changed_budget_or_identity_blocks_pending_approval(self):
+        for limit, persistent, maximum in ((64, True, 256), (256, False, 256), (256, True, 127), (256, True, 0)):
+            self.app.state.update(limit=limit, persistent=persistent)
+            self.app.budget = Budget(maximum)
+            with self.assertRaises(ValueError):
+                self.app.approve(self.pending, self.command)
+        self.assertFalse(self.sent)
+
+    def test_suspended_saved_decisions_prevent_new_ongoing_permissions(self):
+        self.app.access_error = "Could not save."
+        with self.assertRaises(ValueError):
+            self.app.approve(self.pending, self.command)
+        self.assertFalse(self.sent)
+        self.app.approve(self.pending, dict(self.command, remember=False))
+        self.assertEqual(len(self.sent), 1)
 
 
 if __name__ == "__main__":

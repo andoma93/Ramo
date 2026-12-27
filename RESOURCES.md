@@ -1,0 +1,74 @@
+# Choosing memory, access and compute
+
+Use matching Ramo 0.8.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+
+## Choose a limit
+
+Open **Sharing limit** on the Mac that will lend memory. On Linux and Windows use **Limit MiB** and **Apply**. Move the slider or enter a precise amount. Start with the recommendation, then reduce it if the machine also runs interactive work. Changing a sharing limit ends current sessions.
+
+The estimate is refreshed while the app runs. It is a policy based on current conditions, not a guarantee of physical memory residency. Only the local computer sees its available RAM. Ramo never adds borrowed memory or a GPU label to that amount.
+
+| Reading | Calculation | Meaning |
+| --- | --- | --- |
+| System reserve | Larger of 512 MiB and one eighth of physical memory | Space left for other activity |
+| Current maximum | Available memory minus reserve, capped at 64 GiB and floored at zero | Upper bound on one grant |
+| Low risk | Up to 40% of the current maximum | More room for changing workloads |
+| Moderate risk | Above 40%, up to the 70% recommendation | Less spare memory |
+| High risk | Above 70% through the maximum | A change in load can interrupt work |
+
+For example, with 16 GiB physical and 8 GiB available, the reserve is 2 GiB and the maximum is 6 GiB. The recommendation is 4,300 MiB. The initial setting is at most 1 GiB. A grant above that amount requires an explicit increase by the owner. Older v3 peers may reject grants above 1 GiB.
+
+The agent checks memory again before admission and during uploads. On macOS an elevated pressure signal also blocks new grants. Linux respects visible cgroup v2 headroom. Windows takes the lower of available physical memory and available commit. Three low samples in a row or one below half the reserve stop a live grant. An upload can stop sooner. Unknown headroom prevents new grants. Recovery never starts a new session automatically.
+
+Reserving a block charges all its logical bytes immediately. The private Rust worker backs it in segments of at most 1 MiB as writes arrive. A reader cannot access an unfinished block. The OS may swap pages. A quota excludes runtime overhead and does not pin memory. Large transfers must still finish before expiry. At 5 MiB/s a 2 GiB write and read would need at least 819 seconds, longer than the 600-second session maximum.
+
+## Grant and revoke access
+
+1. On a trusted network, enable **Offer memory** and choose the interface. Check the full fingerprints on both computers. A discovery name or address is insufficient.
+2. On the provider, review **Pending**. **Allow once** remains the default. For repeated work on a Mac choose **Approval → Until revoked**, check the summary and confirm **Allow until revoked**. On Linux and Windows use the separate persistent approval control and confirm it.
+3. The provider saves one rule per requester after the session starts successfully. A new rule replaces the previous one. A one-time approval leaves any old rule in place.
+4. To withdraw future permission, use **Fingerprint & devices → Revoke access** on macOS, or **Devices** on Linux and Windows. This also ends current incoming access from that identity. **Stop sharing** ends only the current session. Blocking or forgetting removes the rule.
+5. If saving fails, verify the warning and retry before restarting. Restoring a full backup of local application state can also restore old approvals. Review saved permissions after restoring a machine.
+
+A saved permission has no separate expiration date. It applies to the exact certificate, provider identity, interface, workload revision, compute permissions, and maximum amount and duration. A matching request may be smaller or shorter. A new certificate or an altered workload requires review. A matching permission cannot turn on sharing. It still needs an unlocked, offering provider and sufficient memory. Restarting, sleeping or disconnecting does not renew a lease. An interface name alone cannot identify a trusted Wi-Fi network.
+
+The desktop uses its own device identity. A Python caller has a fresh identity by default. For a stable caller, explicitly use `Client(persistent=True)` or put `--persistent` before the CLI subcommand. This creates a separate SDK identity in the OS credential store. Other programs under the same OS account can use it. Do not grant ongoing access to that identity on a shared or untrusted account. Private keys never enter discovery, the source repository or a release package.
+
+## Use a compatible GPU
+
+Use the [backend setup](MODELS.md#set-up-one-backend) and select a trusted local environment. The Mac app can check for a Metal device. Whether a given model can use it depends on the selected runtime, the model and available memory. On Apple silicon both CPU and GPU share host memory. On a discrete GPU the host budget does not measure free VRAM.
+
+- **MLX** requires Apple silicon and Metal for the supported model path. The Qwen3 peer experiment requires a separate model, CPU and Metal grant on the lender. It delegates one expert bank.
+- **GGUF** uses the CPU by default. For GPU execution install a compatible llama.cpp build. On macOS, use `-DGGML_METAL=ON` instead of `-DGGML_METAL=OFF` when building the optional dependency. In the Mac model screen enable Metal for the selected GGUF. The SDK can also request partial offload. A missing offload confirmation fails the operation.
+- **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. The Radeon RX 580 has not been tested.
+
+With a trusted GGUF path in `GGUF_FILE` and the SDK installed in the active environment, try one generation. Replace `-1` with a positive layer count if the whole model would exceed GPU memory. Remove both GPU options for CPU-only execution.
+
+```sh
+python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu --gpu --gpu-layers -1 --threads 4
+```
+
+## Benchmark independent generations
+
+This command requires a matching local agent and the llama.cpp environment. It starts two model processes and no network discovery. Each has a 512-token context. The initial budget estimate is twice the GGUF file size plus 512 MiB per process. Runtime costs vary. Start with a small checkpoint and a short public input. The comparison repeats the prompt many times.
+
+```sh
+python -m ramo benchmark-hardware --model "$GGUF_FILE" --cpu --gpu --threads 4 --jobs 8 --max-tokens 12 --repetitions 10
+```
+
+The scheduler measures a warm-up and three calibration requests per worker, verifies matching token IDs and ranks their elapsed times. Single-worker mode uses the fastest measured worker for a batch. Throughput mode schedules independent requests on available workers, starting longer inputs first. It avoids sending the last jobs to a worker predicted to finish too late. Results are restored to input order. A failure closes the workers without rerouting a failed prompt.
+
+The benchmark alternates the order of the two modes. A decision to use concurrency requires at least a 5% median gain and a win in at least 80% of paired trials. Recalibrate when input lengths, memory pressure or hardware change. A repeated short prompt cannot establish accuracy or performance on a different workload.
+
+## Measurements
+
+On a 24 GB Apple M5, the Rust release worker transferred and verified 1,280 MiB byte for byte on loopback in 3.12 seconds, with a combined write and read rate of 820.5 MiB/s and zero bytes left allocated. This measured two processes on the same host. A separate worker test reserved a 3 GiB block, wrote a partial payload and verified that reads remained blocked before release.
+
+The local generation benchmark used llama-cpp-python 0.3.38 with a temporary Q4_1 GGUF repacked from the same Qwen3-4B 4-bit MLX checkpoint for both workers. The GPU loader reported 37 offloaded layers. Both processes used four CPU threads. The test prompt was `The capital of Italy is`. Each of ten paired trials generated eight independent 12-token completions per mode. Each completion started with fresh KV state. The times exclude startup and calibration and include generation, scheduling and result delivery.
+
+| Mode | CPU jobs | GPU jobs | Median aggregate tokens/s |
+| --- | ---: | ---: | ---: |
+| Fastest single worker | 0 | 8 | 40.64 |
+| Concurrent workers | 3 | 5 | 48.99 |
+
+All token IDs matched. The concurrent configuration won 10 of 10 pairs with a 20.6% increase in median aggregate throughput. This result is specific to independent jobs on one Mac. It establishes no corresponding improvement for a single stream, a second physical GPU, Qwen3-30B-A3B or Infer Ring.

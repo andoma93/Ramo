@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use store::Store;
 
-const MAX_QUOTA: usize = 1 << 30;
+const MAX_QUOTA: usize = 64 << 30;
 const MAX_CHUNK: usize = 256 << 10;
 
 const ALLOCATE: u8 = 1;

@@ -30,6 +30,9 @@ type identity struct {
 	cert        tls.Certificate
 	fingerprint string
 	path        string
+	access      map[string]accessRule
+	snapshot    [sha256.Size]byte
+	protected   bool
 }
 type record struct{ Seed, Certificate []byte }
 
@@ -107,43 +110,6 @@ func device() *identity {
 	}
 	// Never put private credentials on the filesystem or overwrite a locked item.
 	return loadRecord(generate())
-}
-
-// Only public fingerprints and block decisions go into this per-identity file.
-func (d *identity) peers() map[string]bool {
-	db := make(map[string]bool)
-	if d.path != "" {
-		if raw, err := os.ReadFile(d.path); err == nil {
-			if len(raw) > 1<<20 || json.Unmarshal(raw, &db) != nil || db == nil {
-				return nil
-			}
-			for key := range db {
-				if !validID(key, 64) {
-					return nil
-				}
-			}
-		} else if !os.IsNotExist(err) {
-			return nil
-		}
-	}
-	return db
-}
-func (d *identity) save(db map[string]bool) bool {
-	if d.path == "" {
-		return true
-	}
-	raw, err := json.Marshal(db)
-	if err != nil || len(raw) > 1<<20 {
-		return false
-	}
-	f, err := os.CreateTemp(filepath.Dir(d.path), ".pair-*")
-	if err != nil {
-		return false
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(raw)
-	closed := f.Close()
-	return err == nil && closed == nil && os.Rename(f.Name(), d.path) == nil
 }
 
 // Self-issued certificates have no DNS names or public CA. TLS verifies proof

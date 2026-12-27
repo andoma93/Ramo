@@ -5,9 +5,19 @@ private final class FakeAgent: AgentConnection {
     var commands: [AgentCommand] = []
     var receive: (@MainActor (Snapshot?) -> Void)?
     var stopped = false
+    private var configID: Int?
 
-    func start(_ receive: @escaping @MainActor (Snapshot?) -> Void) throws { self.receive = receive }
-    func send(_ command: AgentCommand) { commands.append(command) }
+    func start(_ receive: @escaping @MainActor (Snapshot?) -> Void) throws {
+        self.receive = { [weak self] value in
+            var next = value
+            if next?.configID == nil { next?.configID = self?.configID }
+            receive(next)
+        }
+    }
+    func send(_ command: AgentCommand) {
+        if let id = command.configID { configID = id }
+        commands.append(command)
+    }
     func stop() { stopped = true }
 
     func take(_ op: String) -> AgentCommand {
@@ -21,6 +31,8 @@ struct ModelTests {
     static let ourKey = String(repeating: "A", count: 64)
     static let peerKey = String(repeating: "B", count: 64)
     static let newKey = String(repeating: "C", count: 64)
+    static let sampleBudget = MemoryBudget(availableMiB: 3072, totalMiB: 4096, lowMiB: 1024,
+                                          recommendedMiB: 1792, maximumMiB: 2560, reserveMiB: 512)
 
     static func session(_ id: String, _ state: String, key: String = peerKey, known: Bool = false,
                         mib: Int = 256, remaining: Int = 60, workload: Workload = .memory,
@@ -32,17 +44,20 @@ struct ModelTests {
 
     static func screen(_ incoming: Session? = nil, _ outgoing: Session? = nil,
                        enabled: Bool = true, offer: Bool = true, connecting: Bool = false,
-                       known: [DeviceInfo] = [], providers: [Session] = [], limit: Int = 128) -> Snapshot {
+                       known: [DeviceInfo] = [], providers: [Session] = [], limit: Int = 128,
+                       persistent: Bool = false, budget: MemoryBudget? = sampleBudget,
+                       browse: Bool = false, extra: [LinkInfo] = [], configID: Int? = nil) -> Snapshot {
         let link = LinkInfo(id: "wifi", title: "wifi", address: "10.0.0.1", enabled: enabled, port: offer ? 1234 : 0)
         let peer = PeerInfo(id: "a", name: "Ramo Test", links: [link.id], available: true, compatible: true)
-        return Snapshot(alias: "Ramo Local", fingerprint: ourKey, persistent: false, browse: false,
-                        offer: offer, limit: limit, connecting: connecting, links: [link], peers: [peer],
-                        known: known, notice: "", incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 })
+        return Snapshot(alias: "Ramo Local", fingerprint: ourKey, persistent: persistent, browse: browse,
+                        offer: offer, limit: limit, connecting: connecting, links: [link] + extra, peers: [peer],
+                        known: known, notice: "", incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 },
+                        budget: budget, configID: configID)
     }
 
     @MainActor static func modelTests() throws {
         var unlocked = true
-        var memory = 383
+        var memory = 639
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory })
         model.start(monitorSystem: false)
@@ -63,7 +78,8 @@ struct ModelTests {
         precondition(agent.take("configure").offer == true)
         model.setBrowsing(true)
         precondition(agent.take("configure").browse == true)
-        model.setLimit(1025)
+        update(screen(browse: true))
+        model.setLimit(65_537)
         model.request("a", link: "other", mib: 10, seconds: 10)
         model.request("b", link: "", mib: 10, seconds: 10)
         model.request("a", link: "", mib: 0, seconds: 10)
@@ -98,14 +114,14 @@ struct ModelTests {
         model.allow(incoming, mib: 100, seconds: 30, compared: true)
         unlocked = true
         model.allow(incoming, mib: 128, seconds: 30, compared: true)
-        precondition(agent.commands.isEmpty && model.notice.contains("256 MiB"))
-        memory = 384
+        precondition(agent.commands.isEmpty && model.notice.contains("512 MiB"))
+        memory = 640
         model.allow(incoming, mib: 129, seconds: 30, compared: true)
         model.allow(incoming, mib: 128, seconds: 601, compared: true)
         precondition(agent.commands.isEmpty)
         model.allow(incoming, mib: 128, seconds: 30, compared: true)
         let grant = agent.take("allow")
-        precondition(grant.id == "in" && grant.mib == 128 && grant.seconds == 30)
+        precondition(grant.id == "in" && grant.mib == 128 && grant.seconds == 30 && grant.remember == false)
         model.confirm(outgoing, compared: true)
         precondition(agent.take("confirm").id == "out")
 
@@ -175,6 +191,63 @@ struct ModelTests {
         precondition(model.pending == nil)
         update(nil)
         precondition(agent.stopped && !model.ready && !model.notice.isEmpty)
+    }
+
+    @MainActor static func configurationTests() {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { 3072 })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let wired = LinkInfo(id: "wired", title: "wired", address: "10.0.1.1", enabled: false, port: 0)
+        let request = session("in", "pending", known: true)
+        let access = DeviceAccess(workload: .memory, adaptive: false, mib: 64, seconds: 60, link: "wifi")
+        let peer = DeviceInfo(fingerprint: peerKey, blocked: false, access: access)
+        let old = screen(request, known: [peer], persistent: true, extra: [wired], configID: 0)
+        update(old)
+        model.setOffering(false)
+        let off = agent.take("configure")
+        precondition(off.configID == 1 && off.offer == false && !model.offering && model.configuring)
+        update(old)
+        precondition(!model.offering && !model.canRequest && model.pending == nil)
+        model.allow(request, mib: 64, seconds: 60, compared: false)
+        model.setBrowsing(true)
+        let browse = agent.take("configure")
+        precondition(browse.offer == false && browse.browse == true)
+        model.setLimit(48)
+        let lower = agent.take("configure")
+        precondition(lower.offer == false && lower.limit == 48 && lower.browse == true)
+        update(screen(offer: false, extra: [wired], configID: off.configID))
+        precondition(!model.offering && model.browsing && model.sharingLimit == 48)
+        model.setEnabled("wired", true)
+        let both = agent.take("configure")
+        precondition(both.links == ["wifi", "wired"] && both.offer == false && both.limit == 48)
+        model.setEnabled("wifi", false)
+        let one = agent.take("configure")
+        precondition(one.links == ["wired"] && one.browse == true && one.offer == false && one.limit == 48)
+        model.setEnabled("wired", false)
+        let none = agent.take("configure")
+        precondition(none.links == [] && none.offer == false && none.browse == false)
+        model.setEnabled("wifi", true)
+        let wifi = agent.take("configure")
+        precondition(wifi.links == ["wifi"] && wifi.offer == false && wifi.browse == false && wifi.limit == 48)
+        model.setOffering(true)
+        let on = agent.take("configure")
+        model.setOffering(false)
+        let last = agent.take("configure")
+        update(screen(offer: false, limit: 48, configID: wifi.configID)) // Same values, earlier revision.
+        update(screen(limit: 48, configID: on.configID))
+        precondition(model.configuring && !model.offering && !model.idle)
+        update(screen(offer: false, limit: 48, configID: last.configID))
+        precondition(!model.configuring && model.canRequest && !model.offering && model.sharingLimit == 48)
+        model.setOffering(true)
+        let superseded = agent.take("configure")
+        model.reset()
+        let reset = agent.take("reset")
+        update(screen(enabled: false, offer: false, configID: superseded.configID))
+        precondition(model.resetting && !model.ready && !model.offering)
+        update(screen(enabled: false, offer: false, configID: reset.configID))
+        precondition(model.ready && !model.configuring && model.enabled.isEmpty && !model.offering)
     }
 
     @MainActor static func workloadTests() throws {
@@ -287,7 +360,7 @@ struct ModelTests {
         var unlocked = true
         var memory = 1024
         let agent = FakeAgent()
-        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory })
+        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory }, metalName: "Test")
         model.start(monitorSystem: false)
         defer { model.stop() }
         let update = agent.receive!
@@ -326,10 +399,10 @@ struct ModelTests {
         try files.removeItem(at: python)
         grant(known)
         try files.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
-        memory = 639
+        memory = 895
         grant(known)
-        precondition(agent.commands.isEmpty && model.notice.contains("256 MiB"))
-        memory = 640
+        precondition(agent.commands.isEmpty && model.notice.contains("512 MiB"))
+        memory = 896
         grant(known, compared: false)
         let command = agent.take("allow")
         let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as! [String: Any]
@@ -356,6 +429,119 @@ struct ModelTests {
         model.reset()
         grant(known)
         precondition(agent.take("reset").environment == nil)
+    }
+
+    @MainActor static func budgetTests() {
+        precondition(sampleBudget.risk(1024) == .low && sampleBudget.risk(1025) == .moderate)
+        precondition(sampleBudget.risk(1792) == .moderate && sampleBudget.risk(1793) == .high)
+        precondition(sampleBudget.risk(2560) == .high && sampleBudget.risk(2561) == .exceedsLimit)
+        precondition(MemoryBudget.unavailable.risk(1) == .unavailable)
+        precondition(MemoryUnit.gib.format(4284) == "4.184")
+        for value in 1...MemoryBudget.protocolLimit {
+            for unit in [MemoryUnit.mib, .gib] {
+                precondition(unit.parse(unit.format(value)) == value)
+            }
+        }
+        precondition(MemoryUnit.gib.parse("1,5") == 1536 && MemoryUnit.gib.parse("1.2") == 1228)
+        for invalid in ["", "-1", "nan", "0", "∞", "2e1", "1.2.3", "65537"] {
+            precondition(MemoryUnit.gib.parse(invalid) == nil && MemoryUnit.mib.parse(invalid) == nil)
+        }
+        precondition(MemoryUnit.gib.parse("64.001") == nil && MemoryUnit.mib.parse("1.5") == nil)
+
+        let large = MemoryBudget(availableMiB: 90_000, totalMiB: 131_072, lowMiB: 26_214,
+                                 recommendedMiB: 45_875, maximumMiB: 65_536, reserveMiB: 16_384)
+        let agent = FakeAgent()
+        var available = 90_000
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { available }, metalName: nil)
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let request = session("in", "pending", known: true, mib: 65_536)
+        var current = screen(request, limit: 65_536, budget: large)
+        current.hardware = Hardware(os: "darwin", arch: "arm64", cpu: "CPU", gpu: "Display",
+                                    threads: 8, totalMiB: large.totalMiB, availableMiB: available)
+        update(current)
+        precondition(!model.hasMetal && model.grantLimit(request) == 65_536)
+        model.setLimit(65_536)
+        precondition(agent.take("configure").limit == 65_536)
+        update(current)
+        model.request("a", link: "", mib: 65_536, seconds: 600)
+        precondition(agent.take("request").mib == 65_536)
+        model.request("a", link: "", mib: 65_537, seconds: 600)
+        available = 81_919
+        model.allow(request, mib: 65_536, seconds: 600, compared: false)
+        available = 81_920
+        model.allow(request, mib: 65_536, seconds: 600, compared: false)
+        precondition(agent.take("allow").mib == 65_536)
+        update(screen(request, limit: 65_536))
+        precondition(model.grantLimit(request) == sampleBudget.ceiling)
+        model.allow(request, mib: 65_536, seconds: 600, compared: false)
+        model.setLimit(2561)
+        for budget in [MemoryBudget.unavailable, nil] {
+            update(screen(request, budget: budget))
+            precondition(model.grantLimit(request) == 0)
+            model.allow(request, mib: 1, seconds: 600, compared: false)
+            model.setLimit(1)
+        }
+        precondition(agent.commands.isEmpty)
+    }
+
+    @MainActor static func accessTests() throws {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, availableMiB: { 3072 })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let job = session("job", "pending", workload: .moe, adaptive: true)
+        let consent = ComputeConsent(cpu: true, model: true, adaptive: true)
+        func approve(_ subject: Session, compared: Bool = true) {
+            model.allow(subject, mib: 64, seconds: 45, compared: compared, permissions: consent, remember: true)
+        }
+        update(screen(job))
+        precondition(!model.canRemember(job))
+        approve(job)
+        update(screen(job, enabled: false, persistent: true))
+        approve(job)
+        update(screen(job, persistent: true))
+        precondition(model.canRemember(job))
+        approve(job, compared: false)
+        approve(session("job", "pending", key: newKey, workload: .moe, adaptive: true))
+        approve(session("job", "pending", workload: .moe))
+        model.allow(job, mib: 64, seconds: 45, compared: true, remember: true)
+        approve(job)
+        let saved = agent.take("allow")
+        precondition(saved.remember == true && saved.id == job.id && saved.workload == .moe &&
+                     saved.mib == 64 && saved.seconds == 45 && saved.adaptive == true)
+        let rule = DeviceAccess(workload: .moe, adaptive: true, mib: 64, seconds: 45, link: "wifi")
+        let device = DeviceInfo(fingerprint: peerKey, blocked: false, access: rule)
+        var automatic = session("auto", "active", known: true, mib: 64, workload: .moe, adaptive: true)
+        let manual = automatic
+        automatic.automatic = true
+        precondition(!automatic.matches(manual))
+        update(screen(automatic, known: [device], persistent: true))
+        precondition(model.savedPermissions.count == 1 && model.pending == nil)
+        model.revokeAccess(newKey)
+        model.revokeAccess(peerKey)
+        let revoke = try JSONSerialization.jsonObject(with: JSONEncoder().encode(agent.take("revokeAccess"))) as! [String: Any]
+        precondition(revoke.count == 2 && revoke["fingerprint"] as? String == peerKey)
+        var failed = screen(job, known: [device], persistent: true)
+        failed.accessError = "Automatic access paused."
+        failed.retryAccess = true
+        update(failed)
+        precondition(model.notice == failed.accessError && !model.canRemember(job))
+        approve(job)
+        model.revokeAccess(peerKey)
+        precondition(agent.take("revokeAccess").fingerprint == peerKey)
+        failed = screen(persistent: true)
+        failed.retryAccess = true
+        update(failed)
+        model.retryAccess()
+        let retry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(agent.take("retryAccess"))) as! [String: Any]
+        precondition(retry.count == 1)
+        update(screen(known: [DeviceInfo(fingerprint: peerKey, blocked: false)], persistent: true))
+        model.retryAccess()
+        model.revokeAccess(peerKey)
+        precondition(model.savedPermissions.isEmpty && agent.commands.isEmpty)
     }
 
     @MainActor static func providersTest() {
@@ -402,11 +588,14 @@ struct ModelTests {
     static func hardwareTests() throws {
         let raw = """
         {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":false,"browse":false,"offer":false,
-         "links":[],"peers":[],"known":[],"limit":1024,"incoming":null,"notice":"",
+         "links":[],"peers":[],"limit":1024,"incoming":null,"notice":"",
+         "known":[{"fingerprint":"\(peerKey)","blocked":false,
+                   "access":{"workload":"moe","adaptive":false,"mib":2048,"seconds":100,"link":"first"}}],
+         "budget":{"totalMiB":16384,"availableMiB":2048,"reserveMiB":2048,"lowMiB":0,"recommendedMiB":0,"maximumMiB":0},
          "hardware":{"os":"darwin","arch":"arm64","cpu":"","threads":8,"totalMiB":16384,"availableMiB":2048,"gpu":""},
          "outgoings":[{"id":"job","state":"active","fingerprint":"\(peerKey)","known":true,
          "mib":16,"seconds":100,"remaining":70,"used":0,"progress":100,"route":"first","reason":"",
-         "result":"Completed","workload":"moe","adaptive":false,"peer":"provider",
+         "result":"Completed","workload":"moe","adaptive":false,"peer":"provider","automatic":false,
          "hardware":{"os":"linux","arch":"amd64","threads":4,"totalMiB":8192},
          "metrics":[{"link":"first","rttMs":2.25,"p95Ms":3.5,"mibPerSec":94.5,"samples":9,"selected":true},
                     {"link":"second","rttMs":7,"p95Ms":10,"mibPerSec":7,"samples":9,"selected":false}]}]}
@@ -414,7 +603,11 @@ struct ModelTests {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(raw.utf8))
         precondition(snapshot.hardware?.system == "macOS" && snapshot.hardware?.threads == 8)
         precondition(Hardware.memory(snapshot.hardware?.totalMiB) == "16 GiB")
+        precondition(snapshot.budget?.ceiling == 0 && snapshot.budget?.reserveMiB == 2048)
+        precondition(snapshot.known.first?.access == DeviceAccess(workload: .moe, adaptive: false, mib: 2048,
+                                                                seconds: 100, link: "first"))
         let provider = snapshot.outgoings[0]
+        precondition(provider.automatic == false)
         precondition(provider.hardware?.system == "Linux" && provider.hardware?.cpu == nil && provider.hardware?.gpu == nil)
         precondition(Hardware.memory(provider.hardware?.availableMiB) == "Unknown" && Hardware.memory(0) == "Unknown")
         precondition(provider.metrics?.count == 2 && provider.metrics?.first?.p95Ms == 3.5)
@@ -440,7 +633,7 @@ struct ModelTests {
         output.write(Data((value + "\ninvalid\n" + value + "\n").utf8))
     }
 
-    @MainActor static func localModelTests() {
+    @MainActor static func localModelTests() throws {
         let reply = #"{"text":"Answer","count":2,"ttft_ms":42,"decode_tps":11.25,"elapsed_ms":132,"peak_bytes":null}"#
         let frame = Data((reply + "\n").utf8)
         let result = LocalGeneration.parse(frame, limit: 2)
@@ -452,6 +645,35 @@ struct ModelTests {
         let invalid = reply.replacingOccurrences(of: "11.25", with: "-1")
         precondition(LocalGeneration.parse(Data((invalid + "\n").utf8), limit: 2) == nil)
         precondition(LocalGeneration.parse(Data(repeating: 10, count: 1_048_577), limit: 2) == nil)
+        func input(_ backend: LocalBackend, cpu: Bool = true, metal: Bool = false,
+                   available: Bool = true, stream: Bool = false) -> LocalModelRunner.Input? {
+            LocalModelRunner.Input(backend: backend, path: "fixture", prompt: "test", limit: 2, stream: stream,
+                                   allowCPU: cpu, allowMetal: metal, hasMetal: available)
+        }
+        func fields(_ input: LocalModelRunner.Input) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(input)) as! [String: Any]
+        }
+        let cpu = try fields(input(.llama, available: false)!)
+        precondition(cpu["gpu_layers"] == nil && cpu["stream"] == nil)
+        let gpu = try fields(input(.llama, metal: true)!)
+        precondition(gpu["gpu_layers"] as? Int == -1 && gpu["stream"] == nil)
+        let mlx = try fields(input(.mlx, metal: true, stream: true)!)
+        precondition(mlx["gpu_layers"] == nil && mlx["stream"] as? Bool == true)
+        precondition(input(.llama, cpu: false, metal: true) == nil)
+        precondition(input(.llama, metal: true, available: false) == nil)
+        precondition(input(.llama, metal: true, stream: true) == nil)
+        precondition(input(.mlx) == nil && input(.mlx, metal: true, available: false) == nil)
+        precondition(LocalGeneration.parse(frame, limit: 2, offload: true) == nil)
+        for value in ["1", "65536", "0", "-1", "65537", "true", "1.5"] {
+            let data = Data((reply.dropLast() + ",\"offloaded\":" + value + "}\n").utf8)
+            let output = LocalGeneration.parse(data, limit: 2, offload: true)
+            if value == "1" || value == "65536" {
+                precondition(output?.offloaded == Int(value))
+            } else {
+                precondition(output == nil)
+            }
+            precondition(LocalGeneration.parse(data, limit: 2) == nil)
+        }
         let runner = LocalModelRunner()
         runner.cancel()
         precondition(!runner.running && runner.result == nil && runner.error == nil)
@@ -460,10 +682,13 @@ struct ModelTests {
     @MainActor static func main() async throws {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         try modelTests()
+        configurationTests()
         try workloadTests()
         try expertTests()
+        budgetTests()
+        try accessTests()
         try hardwareTests()
-        localModelTests()
+        try localModelTests()
         providersTest()
         let bridge = AgentBridge()
         var received = 0
@@ -480,6 +705,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, Qwen approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, memory budget, access rules, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen approvals, safety reset and local agent bridge")
     }
 }

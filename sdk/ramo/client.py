@@ -14,6 +14,7 @@ from typing import TypedDict
 from ._pipe import Pipe, ProtocolError, RamoError, Unavailable
 
 MIB = 1024 * 1024
+MAX_GRANT_MIB = 65536
 CHUNK = 262144
 MODEL = "Ramo Mini MoE v1"
 Tokens = list[int] | tuple[int, ...]
@@ -223,7 +224,7 @@ class Terms:
             raise ValueError("Compute requires explicit model and CPU consent. Only qwen requires GPU consent.")
         if self.adaptive and self.workload != "moe":
             raise ValueError("Adaptive placement requires a moe grant.")
-        _integer(self.mib, 384 if qwen else (16 if compute else 1), 1024)
+        _integer(self.mib, 384 if qwen else (16 if compute else 1), MAX_GRANT_MIB)
         _integer(self.seconds, 1, 600)
 
     def _fields(self):
@@ -273,9 +274,12 @@ class Grants:
 class Client:
     """Create one outbound-only private agent. Use as a context manager."""
 
-    def __init__(self, agent=None):
+    def __init__(self, agent=None, *, persistent=False):
+        if type(persistent) is not bool:
+            raise ValueError("Choose a temporary or persistent SDK identity.")
+        self._persistent = persistent
         self._owner = (os.getpid(), threading.current_thread())
-        self._pipe = Pipe(agent)
+        self._pipe = Pipe(agent, persistent=True) if persistent else Pipe(agent)
         self._scope = object()
         self._seq = 0
         self._selected = ()
@@ -321,6 +325,8 @@ class Client:
             screen = reply.get("screen")
             if not isinstance(screen, dict) or "outgoings" not in screen:
                 raise ProtocolError("The agent does not support this SDK.")
+            if screen.get("callerPersistent", False) is not self._persistent:
+                raise ProtocolError("The agent could not establish the requested SDK identity.")
             if screen.get("persistent") or screen.get("offer") or screen.get("incoming"):
                 raise ProtocolError("Expected a temporary, outbound-only agent.")
             if self._seq > 1 and screen.get("fingerprint") != self.fingerprint:
@@ -365,6 +371,21 @@ class Client:
         """Local CPU, memory and display hints. No discovery or compute is started."""
         self.refresh()
         return _hardware(self._screen.get("hardware"), local=True)
+
+    @property
+    def budget(self):
+        """Live local headroom in MiB, before any user-selected ceiling."""
+        self.refresh()
+        raw = self._screen.get("budget")
+        if not isinstance(raw, dict):
+            raise Unavailable("Use a matching Ramo agent with live memory budgets.")
+        keys = ("totalMiB", "availableMiB", "reserveMiB", "lowMiB", "recommendedMiB", "maximumMiB")
+        b = {key: _count(raw.get(key)) for key in keys}
+        if (b["availableMiB"] > b["totalMiB"] or not
+                b["lowMiB"] <= b["recommendedMiB"] <= b["maximumMiB"] <= min(
+                    MAX_GRANT_MIB, max(0, b["availableMiB"] - b["reserveMiB"]))):
+            raise ProtocolError("Inconsistent local memory budget.")
+        return b
 
     @property
     def links(self):

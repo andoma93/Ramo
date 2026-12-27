@@ -1,12 +1,16 @@
 # Ramo protocol v3
 
-**Developer preview 0.7.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload requires support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.8.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
-The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. No links are selected at startup. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The owners make every approval decision in the desktop UI.
+The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. No links are selected at startup. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request or save a narrowly scoped permission.
 
-The [Python SDK and CLI](../sdk/) start a fresh outbound-only `ramo-agent --sdk` child for each caller. Its temporary identity stays in memory. There is no local HTTP service, shared credential or operation to attach to a different caller's grant. Closing the pipe stops the child and ends its sessions. The local user account remains a trust boundary.
+The desktop tags each local `configure` or `reset` command with an increasing positive `configID`. Snapshots echo the last processed ID so the UI can ignore earlier network settings. An acknowledgement indicates that the agent processed the command. The new snapshot supplies the actual enabled links, sharing state and limit.
+
+The [Python SDK and CLI](../sdk/) start a fresh outbound-only child for each caller. The default `ramo-agent --sdk` generates a temporary identity in memory. Closing the pipe ends all of that caller's sessions. There is no local HTTP service or operation to attach to another caller's grant.
+
+Opting into `Client(persistent=True)` launches `ramo-agent --sdk-device`. This [SDK identity](sdk_identity.go) uses a separate entry in the OS credential store. Startup fails if the agent cannot load or create it. The SDK checks `callerPersistent` in the local snapshot. Both SDK modes leave the desktop's `persistent` flag false and cannot offer resources. **Programs running as the same OS user can share the persistent SDK identity.** A provider that remembers it trusts that account's SDK callers. A temporary caller gets a different certificate on the next launch.
 
 [SDK commands](sdk.go) use strictly increasing positive sequence numbers. Each command receives a matching reply with the current screen, an error string and any result fields. The SDK polls with `snapshot` for revocation, expiry and link loss. It retires stale handles using the current outgoing sessions and the agent's recorded end reasons. The agent bounds input lines at 384 KiB. The Python client bounds replies at 1 MiB. Binary block payloads and expert packet bodies are base64 on these local JSON pipes only.
 
@@ -26,14 +30,33 @@ The [trained model client](../MODELS.md) has two distinct ways to share an exper
 
 ## Identity and approval
 
-The desktop agent creates a local Ed25519 key and a self-issued certificate. [go-keyring](https://github.com/zalando/go-keyring) uses Keychain, Secret Service or Windows Credential Manager. If protected storage fails, the identity is temporary and pairing decisions apply only until exit. A file in the user's configuration directory stores public certificate fingerprints and block decisions, keyed by local identity. Forgetting or blocking a device closes both directions for that fingerprint. A new key requires another comparison. Blocking cannot stop a device from generating a new identity.
+The desktop agent creates a local Ed25519 key and a self-issued certificate. [go-keyring](https://github.com/zalando/go-keyring) uses Keychain, Secret Service or Windows Credential Manager. If protected storage fails, the desktop identity is temporary and pairing decisions apply only until exit. A new key requires another comparison. Blocking cannot stop a device from generating a new identity.
 
 1. Opt in to browse or offer on selected interfaces. DNS-SD advertises `_ramo._tcp` with a temporary alias, run ID and `v=3`. Candidate IDs group untrusted hints. Announcements expire locally after 13 seconds with another 20 seconds of offline visibility. Only v3 announcements are eligible. Numeric manual entry stays on a selected private or link-local subnet.
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
-4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds. The provider's monotonic clock is authoritative. A new lease always requires a new decision. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the expert layout revision for `qwen`.
+4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the expert layout revision for `qwen`.
 5. After the final grant the requester may use one fresh, pinned `profile` connection for a [limited profile](profile.go). The provider verifies the live grant, its wire ID and the requester's identity. An older peer can close this optional channel. The requester treats a missing profile as unknown. The local [hardware inventory](hardware/) never enters DNS-SD.
 6. Before attaching the data channel the [route selector](probes.go) tries `probe4` on each verified interface. A readiness byte precedes a 1 KiB warm-up, 21 small echoes and three 256 KiB echoes. Only an early close or reset before readiness allows a fresh legacy `probe` with its original warm-up, three one-byte echoes and one 256 KiB echo. The provider caps recognized probes at 16 per grant. See [scheduling](../SCHEDULING.md) for selection and timing details.
+
+### Allow until revoked
+
+Pairing alone never grants access. On a desktop with a persistent identity the owner can set `remember=true` on a local `allow` decision. The [rule](policy.go) takes effect after both owners accept the final terms and the worker starts successfully. There is one rule per requester certificate for the local identity. Saving another replaces it. A one-time approval leaves an existing rule unchanged.
+
+- A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review. A saved Qwen environment is checked again before use.
+- The provider must still be offering on that interface. Startup always leaves sharing off. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
+- The provider sees `automatic=true` on a session approved by a saved rule. The local `known[].access` view exposes only workload, adaptive flag, MiB, seconds and link. Closing the current session retains the rule. A peer can request another bounded session while sharing remains enabled. There is no cumulative time or byte allowance.
+- `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice are local. They add no fields to v3 peer packets.
+
+The [private peer file](policy_store.go) in the user's configuration directory stores fingerprints, block decisions and any saved permissions, including the local virtual environment directory for Qwen. Legacy pairing files grant no automatic access. Older agents reject the versioned format while permissions exist. Revoke saved permissions before downgrading. A separate commit marker prevents restoring an old peer file alone from restoring grants. A full backup can restore both files. Anyone controlling the local account can change them.
+
+If saving fails, `accessError` stays visible and automatic approval pauses. The desktop still shows the previous decisions. A revocation stops the incoming session immediately. When `retryAccess` is true, use **Retry saving** before quitting. This retries outstanding removals and blocks only. Pending changes are held in memory, so a restart can bring back earlier permissions if saving never succeeds.
+
+### Provider memory budget
+
+The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The current maximum is the remaining available memory after this reserve, capped at 65,536 MiB (64 GiB) per grant. The low and recommended values are 40% and 70% of that maximum, rounded down to whole MiB. The initial agent limit is the recommendation clamped to 1–1,024 MiB. Owners must explicitly raise it to share more. An initial limit of 1 MiB cannot override a zero budget.
+
+The desktop receives refreshed estimates about once per second. The provider checks current availability on each manual or automatic approval, at acceptance and after worker startup. Low memory or a pressure signal stops new grants. Three consecutive low readings, or a single reading below half the reserve, end an active incoming grant. The memory worker also checks headroom before allocations and periodically during uploads. These checks reduce risk. A quota measures payload bytes and cannot cap total process or accelerator memory.
 
 ## Frames and lifecycle
 
@@ -52,7 +75,7 @@ For storage grants the data channel uses the same fixed-size binary headers as t
 | 5 | Inspect usage | None |
 | 6 | Close the worker | Private local pipe only |
 
-Status values are 0 for success, 1 for invalid or disallowed requests, 2 for capacity, 3 for incomplete data and 4 for expiry. Each operation waits for its reply. A block is immutable once fully written. Incomplete writes count against the budget. The maximum is 256 live blocks with a total payload of at most 1 GiB. Transfers use bounded staging buffers. The desktop checks available memory with a 256 MiB reserve when approving. Payload quota and resident memory are different measurements.
+Status values are 0 for success, 1 for invalid or disallowed requests, 2 for capacity, 3 for incomplete data and 4 for expiry. Each operation waits for its reply. A block is immutable once fully written. Incomplete writes count against the budget. A grant permits up to 256 live blocks within its approved payload quota. Transfers use bounded staging buffers.
 
 When the last block of a store that reached 64 MiB is released, the supervisor retires that process and checks a fresh empty worker before responding. The deadline and used block IDs carry over. A worker crash ends permission. There is no crash recovery of private data.
 
@@ -70,9 +93,9 @@ The [benchmark](inference/benchmark.go) checks router outputs and scores against
 
 ### Qwen3 expert frames
 
-Only the SDK or its CLI can request `qwen`. Only an Apple silicon Mac can approve it. The `request`, `offer`, `accept` and `ready` packets require revision `qwen3-mlx-q4-v1`, `model=true`, `cpu=true`, `gpu=true`, `adaptive=false` and 384–1,024 MiB. The revision identifies a binary layout. It cannot establish the provenance of the uploaded weights. Like `moe`, this workload favors the lowest sum of median and p95 round-trip times among verified links.
+Only the SDK or its CLI can request `qwen`. Only an Apple silicon Mac can approve it. The `request`, `offer`, `accept` and `ready` packets require revision `qwen3-mlx-q4-v1`, `model=true`, `cpu=true`, `gpu=true`, `adaptive=false` and at least 384 MiB. A larger grant still permits only one fixed bank at a time. The revision identifies a binary layout. It cannot establish the provenance of the uploaded weights. Like `moe`, this workload favors the lowest sum of median and p95 round-trip times among verified links.
 
-The provider owner selects a trusted local Python virtual environment with the SDK and MLX installed. Its absolute directory appears only in the desktop's local `allow` command as `environment`. It stays out of snapshots and peer messages. The [provider](expert_darwin_arm64.go) checks for local files `pyvenv.cfg` and executable `bin/python`. After both owners agree, the [agent](expert.go) runs that interpreter directly with `-I -B -m ramo._expert_worker` and offline library settings. The peer cannot specify an interpreter, module, command or model path.
+The provider owner selects a trusted local Python virtual environment with the SDK and MLX installed. The desktop supplies its absolute directory as `environment` in the local `allow` command. It stays out of snapshots and peer messages. The [provider](expert_darwin_arm64.go) checks for local files `pyvenv.cfg` and executable `bin/python`. After both owners agree, the [agent](expert.go) runs that interpreter directly with `-I -B -m ramo._expert_worker` and offline library settings. The peer cannot specify an interpreter, module, command or model path. Revoke saved access if the environment changes or is no longer trusted.
 
 The [worker](../sdk/ramo/_expert_worker.py) has 30 seconds to send a single unframed `0x01` on its private pipe before the agent acknowledges readiness. Startup counts against the lease. Subsequent requests and replies on both the worker pipe and TLS data channel have a one-byte marker `0xa7`, a four-byte big-endian unsigned body length and a body of 1–262,145 bytes. The local SDK operation `expert` carries only the body in `data`. Each request waits for its reply.
 
@@ -102,7 +125,7 @@ The SDK operations `place` and `schedule` are local coordinator commands. They n
 
 Losing a control or data connection ends that lease. A detected local interface loss or change of interface index or prefixes deselects the link, removes its discovery routes and cancels any in-progress connection check. Grants using that link for control or data end. Existing grants on unaffected links continue. The app does not silently select a replacement route.
 
-Explicit network or quota changes, **Stop all** and desktop safety resets on detected sleep, lock or memory pressure end all sessions in that app. Revoking one grant preserves the opposite direction and other providers. A new request needs a new approval.
+Explicit network or quota changes, **Stop all** and desktop safety resets on detected sleep, lock or memory pressure end all sessions in that app. Stopping sessions leaves saved rules in place. Use **Revoke access** to withdraw a saved permission.
 
 ## Scope
 

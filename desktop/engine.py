@@ -6,7 +6,42 @@ import re
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+
+MAX_MIB = 65536
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Local estimates from the latest agent snapshot. Never infer an approval limit."""
+
+    maximum: int = 0
+    reserve: int = 0
+    low: int = 0
+    recommended: int = 0
+
+    @classmethod
+    def read(cls, snapshot):
+        data = snapshot.get("budget") or {}
+        values = tuple(data.get(key) for key in ("maximumMiB", "reserveMiB", "lowMiB", "recommendedMiB"))
+        if not all(type(v) is int and v >= 0 for v in values):
+            return cls()
+        maximum, reserve, low, recommended = values
+        if not low <= recommended <= maximum or not reserve:
+            return cls()
+        return cls(min(maximum, MAX_MIB), reserve, min(low, MAX_MIB), min(recommended, MAX_MIB))
+
+    def risk(self, value):
+        if not self.maximum:
+            return "Unavailable"
+        if value > self.maximum:
+            return "Over budget"
+        if value <= self.low:
+            return "Low risk"
+        if value <= self.recommended:
+            return "Moderate risk"
+        return "High risk"
 
 
 def binaries():
@@ -94,16 +129,23 @@ def fingerprint(value):
                      for j in (0, 32))
 
 
-def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False, cpu=False, adaptive=False):
+def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False, cpu=False, adaptive=False,
+             remember=False, persistent=False):
     if not session or session["state"] != {"confirm": "verify", "allow": "pending", "accept": "offer"}[op]:
         raise ValueError("The request is no longer available.")
     fingerprint(session["fingerprint"])
     if op in ("allow", "confirm") and not session["known"] and not checked:
         raise ValueError("Compare the full fingerprints on both computers before continuing.")
     command = {"op": op, "id": session["id"]}
+    if remember:
+        if op != "allow" or persistent is not True or not session.get("route"):
+            raise ValueError("Ongoing access needs a saved local identity and a verified link.")
+        command["remember"] = True
     if op == "allow":
-        command.update(mib=number(mib, min(limit, session["mib"])),
-                       seconds=number(seconds, session["seconds"]))
+        if limit <= 0:
+            raise ValueError("No memory is available for approval.")
+        command.update(mib=number(mib, min(MAX_MIB, limit, session["mib"])),
+                       seconds=number(seconds, min(600, session["seconds"])))
     workload = session.get("workload", "")
     if workload not in ("", "moe", "blocks"):
         raise ValueError("Unknown workload.")

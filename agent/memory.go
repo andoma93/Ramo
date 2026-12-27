@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/andoma93/Ramo/agent/hardware"
 )
 
 const chunk = 256 << 10
@@ -142,6 +144,8 @@ func (a *agent) forward(c net.Conn, s *session) {
 	w := s.worker
 	var highest, floor uint64
 	peak := 0
+	var nextCheck time.Time
+	var transferred uint64
 	buf := make([]byte, chunk)
 	for {
 		var h header
@@ -158,6 +162,23 @@ func (a *agent) forward(c net.Conn, s *session) {
 		}
 		if s.ctx.Err() != nil || !time.Now().Before(s.deadline) {
 			return
+		}
+		// An offer can outlive a major change in host load. Check again
+		// before each new reservation and during large sequential uploads.
+		if h[0] == allocate || (h[0] == write && (transferred >= 32*MiB || time.Now().After(nextCheck))) {
+			a.mu.Lock()
+			total := a.hardware.TotalMiB
+			a.mu.Unlock()
+			b := budgetFor(total, hardware.AvailableMiB(), hardware.Pressure())
+			if b.MaximumMiB == 0 || (h[0] == allocate && h.size() > uint64(b.MaximumMiB)*MiB) {
+				a.end(s, "Host memory changed. The provider stopped this transfer to protect its reserve.")
+				return
+			}
+			transferred = 0
+			nextCheck = time.Now().Add(time.Second)
+		}
+		if h[0] == write {
+			transferred += h.size()
 		}
 		id := binary.BigEndian.Uint64(h[1:9])
 		if h[0] == allocate && id <= floor {
@@ -281,7 +302,7 @@ func (a *agent) exercise(s *session, block uint64) {
 	}
 	src, dst := make([]byte, chunk), make([]byte, chunk)
 	// Regenerate the exact source for comparison. The requester only needs
-	// two reusable chunks even when the approved grant is one GiB.
+	// two reusable chunks even for multi-GiB transfers.
 	seed := rand.Uint64()
 	for pass, op := range []byte{write, read} {
 		random := rand.NewPCG(seed, block)

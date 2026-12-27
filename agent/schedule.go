@@ -43,7 +43,7 @@ func (a *agent) plan(ctx context.Context, q query, r *reply) error {
 		return errWorkload
 	}
 	if q.Op == "place" {
-		if q.Workload != "blocks" || q.Model || q.Cpu || q.Local || len(q.Providers) == 0 || len(q.Jobs) != 0 || q.Size < 1 || q.Size > 1024*MiB {
+		if q.Workload != "blocks" || q.Model || q.Cpu || q.Local || len(q.Providers) == 0 || len(q.Jobs) != 0 || q.Size < 1 || q.Size > maxGrantMiB*MiB {
 			return errWorkload
 		}
 	} else {

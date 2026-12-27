@@ -111,7 +111,7 @@ class Guard:
         self.last = time.time()
         self.asleep = sleep_time()
 
-    def check(self, grant_mib=0):
+    def check(self, grant_mib=0, reserve_mib=0):
         """Return a reason to reset, or an empty string when work may proceed."""
         now, asleep = time.time(), sleep_time()
         gap, slept = now - self.last, asleep - self.asleep
@@ -129,8 +129,9 @@ class Guard:
             return "Could not verify the desktop session or free memory."
         if not unlocked:
             return "An unlocked local desktop session is required."
-        if free < MARGIN + grant_mib * MIB:
-            return "Insufficient memory. Leave at least 256 MiB free after the grant."
+        reserve = max(MARGIN, reserve_mib * MIB)
+        if free < reserve + grant_mib * MIB:
+            return f"Insufficient memory. Leave at least {reserve // MIB} MiB free after the grant."
         return ""
 
 

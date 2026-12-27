@@ -3,9 +3,11 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .model import LocalModel
-from .client import Client, GOALS, LeaseEnded, MIB, MODEL, RamoError, Terms
+from .pool import GenerationPool
+from .client import Client, GOALS, LeaseEnded, MAX_GRANT_MIB, MIB, MODEL, RamoError, Terms
 
 
 def _safe(text):
@@ -170,8 +172,10 @@ def _expert_terms(args):
     sharing = args.expert_layer is not None
     if args.backend == "mlx" and not args.gpu:
         raise ValueError("MLX requires --cpu and --gpu.")
-    if args.backend == "llama" and (args.gpu or args.stream_experts):
-        raise ValueError("The GGUF backend supports local CPU execution only.")
+    if args.backend == "llama" and (args.gpu != bool(args.gpu_layers) or args.stream_experts):
+        raise ValueError("GGUF offload requires --gpu and --gpu-layers. Streaming requires MLX.")
+    if args.backend == "mlx" and (args.gpu_layers or args.threads is not None):
+        raise ValueError("CPU thread limits and --gpu-layers are GGUF options.")
     if args.resident_layers is not None:
         if not args.stream_experts or not 1 <= args.resident_layers <= 255:
             raise ValueError("--resident-layers requires --stream-experts and a count from 1 to 255.")
@@ -198,8 +202,8 @@ def _expert_terms(args):
         raise ValueError("Select exactly one provider and one valid expert layer.")
     mib = args.mib if args.mib is not None else 384
     if args.remote_compute:
-        if not 384 <= mib <= 1024:
-            raise ValueError("Remote computation requires 384 to 1024 MiB.")
+        if not 384 <= mib <= MAX_GRANT_MIB:
+            raise ValueError("Remote computation requires 384 to 65536 MiB.")
         return Terms(mib, 600, workload="qwen", model=True, cpu=True, gpu=True)
     return Terms(mib, 600)
 
@@ -225,7 +229,10 @@ def _generate(args):
     terms = _expert_terms(args)
     prompt = input("Local completion prompt: ")
     with LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu,
-                    stream=args.stream_experts, resident_layers=args.resident_layers, timeout=args.timeout) as model:
+                    stream=args.stream_experts, resident_layers=args.resident_layers, timeout=args.timeout,
+                    gpu_layers=args.gpu_layers, threads=args.threads) as model:
+        if args.gpu_layers:
+            print(f"GGUF layers on GPU  •  {model.offloaded_layers}")
         baseline_ids = None
         for repetition in range(1, args.repetitions + 1):
             baseline = model.generate(prompt, max_tokens=args.max_tokens)
@@ -237,7 +244,7 @@ def _generate(args):
         if terms is None:
             return 0
         _approve_experts(args, terms)
-        with Client(args.agent) as client:
+        with Client(args.agent, persistent=args.persistent) as client:
             for link in client.links:
                 print(f"{_safe(link.id)}  •  {_safe(link.title)}")
             target, = _targets(client, args)
@@ -269,8 +276,37 @@ def _generate(args):
     return 0
 
 
+def _hardware_test(args):
+    """Test two private llama.cpp workers on one local checkpoint."""
+    path = Path(args.model).expanduser().resolve()
+    if not path.is_file() or path.suffix.lower() != ".gguf" or not args.gpu_layers:
+        raise ValueError("Choose a local GGUF and a nonzero GPU layer count.")
+    if not 1 <= args.max_tokens <= 128:
+        raise ValueError("Choose 1 to 128 tokens per job.")
+    estimate = (path.stat().st_size + MIB - 1) // MIB + 512
+    print(f"Two GGUF workers with a starting estimate of {estimate} MiB each. "
+          "Runtime and context costs vary. Use a short public test prompt.")
+    prompt = input("Local calibration and batch prompt: ")
+
+    def worker(layers):
+        return lambda: LocalModel("llama", path, cpu=True, gpu=bool(layers), gpu_layers=layers,
+                                  threads=args.threads, context=512, timeout=args.timeout)
+
+    with Client(args.agent) as client:
+        with GenerationPool({"cpu": worker(0), "gpu": worker(args.gpu_layers)},
+                            required_mib={"cpu": estimate, "gpu": estimate},
+                            budget=lambda: client.budget["maximumMiB"]) as pool:
+            calibration = pool.calibrate(prompt, max_tokens=args.max_tokens)
+            report = pool.compare([prompt] * args.jobs, max_tokens=args.max_tokens,
+                                  repetitions=args.repetitions)
+            print(json.dumps(dict(calibration_ms=calibration, **report), allow_nan=False))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
+    parser.add_argument("--persistent", action="store_true",
+                        help="Use the OS key store for a stable, outbound-only SDK identity")
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate", allow_abbrev=False,
@@ -278,7 +314,9 @@ def main():
     generate.add_argument("--backend", choices=("mlx", "llama"), required=True)
     generate.add_argument("--model", required=True, help="Local MLX directory or single GGUF file")
     generate.add_argument("--cpu", action="store_true", required=True, help="Allow local CPU use")
-    generate.add_argument("--gpu", action="store_true", help="Allow local Metal use for MLX")
+    generate.add_argument("--gpu", action="store_true", help="Allow local GPU execution")
+    generate.add_argument("--gpu-layers", type=int, default=0, help="GGUF GPU layers, -1 for all or 0 for CPU only")
+    generate.add_argument("--threads", type=int, help="GGUF CPU thread count, at most the visible CPU count")
     generate.add_argument("--stream-experts", action="store_true", help="Stream later Qwen3 MoE expert banks from disk")
     generate.add_argument("--resident-layers", type=int, metavar="N",
                           help="With --stream-experts, keep the first N expert banks in memory (1 to 255, default half rounded up)")
@@ -295,6 +333,17 @@ def main():
     generate.add_argument("--manual", action="append", nargs=3, metavar=("LINK", "IP", "PORT"))
     generate.add_argument("--mib", type=int, help="Requested provider limit in MiB (default 384)")
     generate.set_defaults(providers=1, wait=3)
+    bench = commands.add_parser("benchmark-hardware", allow_abbrev=False,
+                                help="Compare GGUF CPU and GPU workers on identical local jobs")
+    bench.add_argument("--model", required=True, help="Local GGUF file")
+    bench.add_argument("--cpu", action="store_true", required=True)
+    bench.add_argument("--gpu", action="store_true", required=True)
+    bench.add_argument("--gpu-layers", type=int, default=-1)
+    bench.add_argument("--threads", type=int, help="CPU threads per worker")
+    bench.add_argument("--jobs", type=int, default=8, choices=range(2, 65), metavar="N")
+    bench.add_argument("--max-tokens", type=int, default=12)
+    bench.add_argument("--repetitions", type=int, default=5, choices=range(3, 11))
+    bench.add_argument("--timeout", type=int, default=180)
     commands.add_parser("info", help="Show local hardware and links without browsing")
     local = commands.add_parser("local", help="Run the fixed model locally after consent")
     local.add_argument("tokens", type=int, nargs="+")
@@ -320,9 +369,11 @@ def main():
                          help="CPU jobs using the supplied IDs, 1 to 64, default 8 with --goal")
     args = parser.parse_args()
     try:
+        if args.command == "benchmark-hardware":
+            return _hardware_test(args)
         if args.command == "generate":
             return _generate(args)
-        with Client(args.agent) as client:
+        with Client(args.agent, persistent=args.persistent) as client:
             if args.command == "local":
                 if args.jobs and not args.goal:
                     raise ValueError("--jobs requires --goal.")
@@ -332,10 +383,11 @@ def main():
                 else:
                     print("Predictions", client.local(args.tokens, model=True, cpu=True))
                 return 0
-            print("Temporary caller fingerprint", client.fingerprint)
+            print("Persistent caller fingerprint" if args.persistent else "Temporary caller fingerprint", client.fingerprint)
             if args.command == "info":
                 print("Local hardware  • ", _hardware(client.hardware))
-                print("GPU execution is disabled.")
+                print("Sharing budget (MiB)", json.dumps(client.budget))
+                print("GPU availability requires an explicit runtime check.")
             for link in client.links:
                 print(f"{_safe(link.id)}  •  {_safe(link.title)}  •  {_safe(link.address)}")
             if args.command == "info":

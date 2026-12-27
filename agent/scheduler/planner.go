@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// MaxGrantMiB caps the logical payload of one approved 64-bit worker.
+const MaxGrantMiB = 64 * 1024
+
 type Goal string
 
 const (
@@ -104,14 +107,14 @@ type Store struct {
 // using the combined echo rate and a tail allowance per synchronous chunk.
 // Throughput penalizes destinations with a high fraction of quota in use.
 func Place(goal Goal, stores []Store, size, chunk int) (int, error) {
-	if !goal.Valid() || size <= 0 || size > 1<<30 || chunk < 1 || len(stores) > 8 {
+	if !goal.Valid() || size <= 0 || size > MaxGrantMiB<<20 || chunk < 1 || len(stores) > 8 {
 		return -1, ErrNoFit
 	}
 	best, most := -1, -1
 	fastest := math.Inf(1)
 	for i, w := range stores {
 		free := w.Limit - w.Used
-		if w.Limit < 1 || w.Limit > 1<<30 || w.Used < 0 || free < size || w.MiBPerSec <= 0 || w.RTTMS < 0 || w.P95MS < w.RTTMS {
+		if w.Limit < 1 || w.Limit > MaxGrantMiB<<20 || w.Used < 0 || free < size || w.MiBPerSec <= 0 || w.RTTMS < 0 || w.P95MS < w.RTTMS {
 			continue
 		}
 		operations := float64(1 + (size-1)/chunk)

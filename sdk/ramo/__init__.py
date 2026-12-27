@@ -8,7 +8,10 @@ from .client import (
 
 from .model import ExpertStorage, Generation, LocalModel, RemoteExperts
 
+from .pool import BatchResult, GenerationPool
+
 __all__ = [
+    "BatchResult", "GenerationPool",
     "ExpertStorage", "Generation", "LocalModel", "RemoteExperts",
     "CHUNK", "MIB", "MODEL", "BenchmarkReport", "Block", "Client", "Declined", "Grants", "Lease",
     "Hardware", "LeaseEnded", "Link", "LinkMetric", "ProtocolError", "RamoError", "ScheduleJob",

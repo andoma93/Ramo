@@ -79,7 +79,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		return
 	}
 	a.mu.Lock()
-	if ctx.Err() != nil || !a.offer || !a.enabled[link] || a.known[pin] {
+	if ctx.Err() != nil || !a.offer || !a.enabled[link] || a.deniedLocked(pin) {
 		a.mu.Unlock()
 		return
 	}
@@ -101,12 +101,15 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		s.State = "pending"
 		a.in = s
 		a.notice = ""
+		if c, ok := a.savedApprovalLocked(s); ok {
+			a.approveLocked(s, c, true)
+		}
 		a.changed()
 		a.mu.Unlock()
 		a.control(c, s, true)
 	case "profile":
 		s := a.in
-		if !a.live(s) || s.State != "active" || s.profileSent || p.Id != s.wire || s.Fingerprint != pin {
+		if !a.live(s) || !s.allowsLink(link) || s.State != "active" || s.profileSent || p.Id != s.wire || s.Fingerprint != pin {
 			a.mu.Unlock()
 			return
 		}
@@ -120,7 +123,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		}
 	case "probe", "probe4", "data":
 		s := a.in
-		if !a.live(s) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
+		if !a.live(s) || !s.allowsLink(link) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
 			a.mu.Unlock()
 			return
 		}
@@ -224,7 +227,7 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 			a.notice = "Different identities on these routes. Select one link and verify both screens."
 			return
 		}
-		if len(verified) == 0 || a.known[pin] {
+		if len(verified) == 0 || a.deniedLocked(pin) {
 			a.notice = "No eligible Ramo peer responded. Check the link, port and version."
 			return
 		}
@@ -314,6 +317,18 @@ func (a *agent) control(c *tls.Conn, s *session, provider bool) {
 	a.end(s, reason)
 	<-done
 }
+
+// The provider starts the lease when it receives accept, before starting
+// the worker. Use the send time locally so readiness never adds time back.
+func (s *session) acceptOfferLocked() {
+	now := time.Now()
+	s.accepted = true
+	s.State = "waiting"
+	s.leaseEnd = now.Add(time.Duration(s.Seconds) * time.Second)
+	s.deadline = minTime(s.leaseEnd, now.Add(reviewTime))
+	s.send <- s.terms("accept")
+}
+
 func (a *agent) transition(s *session, p packet, provider bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -322,7 +337,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		return false
 	}
 	if provider {
-		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || p.Mib > a.limit {
+		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || !a.admitLocked(s) {
 			return false
 		}
 		s.accepted = true
@@ -358,14 +373,13 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 			s.State = "offer"
 			return true
 		}
-		s.accepted = true
-		s.send <- s.terms("accept")
+		s.acceptOfferLocked()
 	case "ready":
-		if !s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds {
+		if !s.accepted || s.leaseEnd.IsZero() || p.Mib != s.Mib || p.Seconds != s.Seconds {
 			return false
 		}
 		s.State = "active"
-		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		s.deadline = s.leaseEnd
 		a.rememberLocked(s)
 		go a.fetchProfile(s)
 	default:
@@ -375,6 +389,10 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 }
 
 func (a *agent) providerReadyLocked(s *session) {
+	if !a.admitLocked(s) {
+		a.endLocked(s, "Access or available memory changed. No grant activated.")
+		return
+	}
 	s.State = "active"
 	a.rememberLocked(s)
 	s.send <- s.terms("ready")

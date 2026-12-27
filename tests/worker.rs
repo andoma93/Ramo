@@ -101,14 +101,14 @@ fn cli_enforces_both_limits() {
         &["0", "1"],
         &["-1", "1"],
         &["1", "601"],
-        &["1073741825", "1"],
+        &["68719476737", "1"],
         &["1", "1", "1"],
     ] {
         let result = Command::new(BIN).args(args).output().unwrap();
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
     }
-    let mut w = Worker::new(1 << 30, 600);
+    let mut w = Worker::new(64 << 30, 600);
     assert_eq!(w.call(STATUS, 0, 0, 0), (0, 0));
     w.close();
 }
@@ -267,5 +267,17 @@ fn transfer_and_verify_256_mib_with_bounded_client_buffers() {
             "payload differs at chunk offset {offset}"
         );
     }
+    w.close();
+}
+
+#[test]
+fn multi_gib_reservation_and_partial_release() {
+    let n: u64 = 3 << 30;
+    let mut w = Worker::new(n as usize, 30);
+    assert_eq!(w.call(ALLOCATE, 1, 0, n), (0, n));
+    assert_eq!(w.write(1, 0, &[1; 64]), (0, n));
+    assert_eq!(w.call(ALLOCATE, 2, 0, 1), (2, n));
+    assert_eq!(w.call(READ, 1, 0, 1), (3, n));
+    assert_eq!(w.call(RELEASE, 1, 0, 0), (0, 0));
     w.close();
 }

@@ -185,7 +185,7 @@ func (a *agent) resetLocked(reason string) {
 
 func (a *agent) configureLocked(c command) {
 	a.resetLocked("Network settings changed. Previous sessions ended.")
-	if c.Limit < 1 || c.Limit > 1024 {
+	if c.Limit < 1 || c.Limit > maxGrantMiB {
 		return
 	}
 	a.limit = c.Limit

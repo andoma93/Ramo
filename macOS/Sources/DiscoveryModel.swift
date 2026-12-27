@@ -12,10 +12,13 @@ final class DiscoveryModel: ObservableObject {
     @Published private(set) var review = 0
     @Published var notificationWarning = false
     @Published private var message = ""
+    @Published private var desired: AgentCommand?
+    private var configID = 0
 
     private let agent: AgentConnection
     private let canApprove: @MainActor () -> Bool
     private let availableMiB: () -> Int
+    let metalName: String?
     private var events: DesktopEvents?
     private var started = false
     private var wifiTest = false
@@ -40,20 +43,44 @@ final class DiscoveryModel: ObservableObject {
     private var interfaceNames: [String: String] = [:]
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
-         availableMiB: @escaping () -> Int = { MacSafety.availableMiB }) {
+         availableMiB: @escaping () -> Int = { MacSafety.availableMiB }, metalName: String? = MacSafety.metalName) {
         self.agent = agent ?? AgentBridge()
         self.canApprove = canApprove
         self.availableMiB = availableMiB
+        self.metalName = metalName
     }
 
     var alias: String { snapshot?.alias ?? "Ramo" }
-    var browsing: Bool { snapshot?.browse == true }
-    var offering: Bool { snapshot?.offer == true }
-    var networks: [LinkInfo] { snapshot?.links ?? [] }
+    // Consecutive edits compose against the last local choice, even when the
+    // agent coalesces updates or a previous snapshot arrives between clicks.
+    var configuring: Bool { desired != nil }
+    var browsing: Bool { desired?.browse ?? (snapshot?.browse == true) }
+    var offering: Bool { desired?.offer ?? (snapshot?.offer == true) }
+    var sharingLimit: Int? { desired?.limit ?? snapshot?.limit }
+    var networks: [LinkInfo] {
+        let links = snapshot?.links ?? []
+        guard let selection = desired?.links else { return links }
+        return links.map {
+            LinkInfo(id: $0.id, title: $0.title, address: $0.address, enabled: selection.contains($0.id), port: 0)
+        }
+    }
     var enabled: [LinkInfo] { networks.filter { $0.enabled && !$0.address.isEmpty } }
     var peers: [PeerInfo] { snapshot?.peers ?? [] }
     static let providerLimit = 8
     var providers: [Session] { snapshot?.outgoings ?? [] }
+    var budget: MemoryBudget { snapshot?.budget ?? .unavailable }
+    var hasMetal: Bool { metalName?.isEmpty == false }
+    var savedPermissions: [DeviceInfo] { snapshot?.known.filter { !$0.blocked && $0.access != nil } ?? [] }
+
+    func grantLimit(_ request: Session) -> Int {
+        min(request.mib, sharingLimit ?? 0, budget.ceiling)
+    }
+
+    func canRemember(_ session: Session) -> Bool {
+        accessError == nil && snapshot?.persistent == true && session.matches(pending) && session.automatic != true &&
+        enabled.contains(where: { $0.id == session.route })
+    }
+
     var borrowedMiB: Int { providers.filter(\.granted).reduce(0) { $0 + $1.mib } }
     var hasSessions: Bool { snapshot?.incoming != nil || !providers.isEmpty }
     func canRequest(_ peer: PeerInfo) -> Bool {
@@ -65,10 +92,11 @@ final class DiscoveryModel: ObservableObject {
         return "\(alias) · \(session.fingerprint.prefix(8))"
     }
     var ready: Bool { started && snapshot != nil && !resetting && !pressure }
-    var canRequest: Bool { ready && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
-    var notice: String { message.isEmpty ? (snapshot?.notice ?? "") : message }
+    var canRequest: Bool { ready && !configuring && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
+    var accessError: String? { snapshot?.accessError.flatMap { $0.isEmpty ? nil : $0 } }
+    var notice: String { accessError ?? (message.isEmpty ? (snapshot?.notice ?? "") : message) }
     var pending: Session? {
-        guard ready, let request = snapshot?.incoming, request.state == "pending", validTime(request) else { return nil }
+        guard ready, !configuring, let request = snapshot?.incoming, request.state == "pending", validTime(request) else { return nil }
         return request
     }
 
@@ -98,6 +126,8 @@ final class DiscoveryModel: ObservableObject {
         events?.stop()
         events = nil
         agent.stop()
+        desired = nil
+        configID = 0
         requested = nil
         reviews.removeAll()
         snapshot = nil
@@ -111,6 +141,9 @@ final class DiscoveryModel: ObservableObject {
             message = "The local Ramo agent stopped. Reopen Ramo to try again."
             return
         }
+        // A matching set of values is insufficient after on/off/on. Accept
+        // only snapshots produced after the latest configure or safety reset.
+        guard (next.configID ?? 0) == configID else { return }
         if resetting {
             guard next.idle, !next.links.contains(where: \.enabled) else { return }
             resetting = false
@@ -120,6 +153,7 @@ final class DiscoveryModel: ObservableObject {
         let previous = snapshot
         updateReviews(previous, next)
         snapshot = next
+        if configuring { desired = nil }
         idle = next.idle && !localRunActive
         if previous?.incoming?.id != next.incoming?.id || previous?.outgoings.map(\.id) != next.outgoings.map(\.id) {
             message = ""
@@ -138,7 +172,7 @@ final class DiscoveryModel: ObservableObject {
 
     func setLocalRunActive(_ active: Bool) {
         localRunActive = active
-        idle = !active && (!started || (ready && snapshot?.idle == true))
+        idle = !active && (!started || (ready && !configuring && snapshot?.idle == true))
     }
 
     func setPressure(_ high: Bool) {
@@ -151,12 +185,14 @@ final class DiscoveryModel: ObservableObject {
         guard started else { return }
         wifiTest = false
         resetting = true
+        desired = nil
+        configID += 1
         requested = nil
         reviews.removeAll()
         snapshot = nil
         events?.updatePending(nil)
         message = reason
-        agent.send(AgentCommand(op: "reset"))
+        agent.send(AgentCommand(op: "reset", configID: configID))
     }
 
     private func send(_ command: AgentCommand) {
@@ -167,12 +203,18 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private func configure(browse: Bool? = nil, offer: Bool? = nil, links: [String]? = nil, limit: Int? = nil) {
-        guard ready, let snapshot else { return }
+        guard ready, let quota = limit ?? sharingLimit else { return }
         let selected = links ?? enabled.map(\.id)
-        let quota = limit ?? snapshot.limit
-        guard (1...1024).contains(quota) else { return }
-        send(AgentCommand(op: "configure", browse: !selected.isEmpty && (browse ?? browsing),
-                          offer: !selected.isEmpty && (offer ?? offering), links: selected, limit: quota))
+        guard (1...MemoryBudget.protocolLimit).contains(quota) else { return }
+        configID += 1
+        let command = AgentCommand(op: "configure", browse: !selected.isEmpty && (browse ?? browsing),
+                                   offer: !selected.isEmpty && (offer ?? offering), links: selected,
+                                   limit: quota, configID: configID)
+        desired = command
+        requested = nil
+        reviews.removeAll()
+        events?.updatePending(nil)
+        send(command)
     }
 
     func setBrowsing(_ on: Bool) { configure(browse: on) }
@@ -183,7 +225,10 @@ final class DiscoveryModel: ObservableObject {
         configure(offer: on)
     }
 
-    func setLimit(_ mib: Int) { configure(limit: mib) }
+    func setLimit(_ mib: Int) {
+        guard mib > 0, mib <= budget.ceiling else { return }
+        configure(limit: mib)
+    }
 
     func setEnabled(_ id: String, _ on: Bool) {
         guard networks.contains(where: { $0.id == id && (!$0.address.isEmpty || !on) }) else { return }
@@ -229,7 +274,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private func validRequest(_ mib: Int, _ seconds: Int, _ workload: Workload, _ permissions: ComputeConsent) -> Bool {
-        canRequest && workload.desktopRequestable && (workload.minimumMiB...1024).contains(mib) &&
+        canRequest && workload.desktopRequestable && (workload.minimumMiB...MemoryBudget.protocolLimit).contains(mib) &&
         (1...600).contains(seconds) && permissions.allows(workload, adaptive: permissions.adaptive)
     }
 
@@ -260,7 +305,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private func consent(_ session: Session, compared: Bool) -> Bool {
-        guard ready, validTime(session), let snapshot, !session.id.isEmpty,
+        guard ready, !configuring, validTime(session), let snapshot, !session.id.isEmpty,
               [session.fingerprint, snapshot.fingerprint].allSatisfy({
                   $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit)
               }), session.known || compared,
@@ -292,25 +337,31 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool,
-               permissions: ComputeConsent = ComputeConsent(), environment: URL? = nil) {
+               permissions: ComputeConsent = ComputeConsent(), environment: URL? = nil, remember: Bool = false) {
         guard offering, !localRunActive, let snapshot, session.matches(pending),
+              session.automatic != true, !remember || canRemember(session),
               permissions.allows(session.workload, adaptive: session.adaptive),
-              mib >= session.workload.minimumMiB, mib <= min(1024, snapshot.limit, session.mib),
+              mib >= session.workload.minimumMiB, mib <= min(snapshot.limit, session.mib, MemoryBudget.protocolLimit),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
         if session.workload == .qwen {
-            guard let environment, LocalModelRunner.interpreter(in: environment) != nil else {
+            guard hasMetal, let environment, LocalModelRunner.interpreter(in: environment) != nil else {
                 message = "Choose a trusted local Python environment with Ramo and MLX installed."
                 return
             }
         } else if environment != nil { return }
         guard consent(session, compared: compared) else { return }
-        guard availableMiB() >= mib + 256 else {
-            message = "Free memory or reduce the grant. Approval requires 256 MiB of headroom."
+        guard budget.ceiling > 0 else {
+            message = "Sharing is paused until this Mac has a usable memory budget."
+            return
+        }
+        guard mib <= budget.ceiling, availableMiB() >= mib + budget.reserveMiB else {
+            message = "Free memory or reduce the grant. Keep \(Hardware.memory(budget.reserveMiB)) available for this Mac."
             return
         }
         send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
                           cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive,
-                          gpu: session.workload == .qwen ? permissions.gpu : nil, environment: environment?.path))
+                          gpu: session.workload == .qwen ? permissions.gpu : nil, environment: environment?.path,
+                          remember: remember))
     }
 
     func canAccept(_ session: Session) -> Bool {
@@ -366,5 +417,15 @@ final class DiscoveryModel: ObservableObject {
     func forget(_ fingerprint: String) {
         guard snapshot?.known.contains(where: { $0.fingerprint == fingerprint }) == true else { return }
         send(AgentCommand(op: "forget", fingerprint: fingerprint))
+    }
+
+    func revokeAccess(_ fingerprint: String) {
+        guard savedPermissions.contains(where: { $0.fingerprint == fingerprint }) else { return }
+        send(AgentCommand(op: "revokeAccess", fingerprint: fingerprint))
+    }
+
+    func retryAccess() {
+        guard snapshot?.retryAccess == true else { return }
+        send(AgentCommand(op: "retryAccess"))
     }
 }

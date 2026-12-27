@@ -4,17 +4,20 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.7.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.8.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
 ## What you can try
 
+- **Set a live sharing limit.** Drag the slider, enter an exact number or use the recommendation. The provider keeps a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
+- **Approve a known peer until revoked.** Save a narrow permission after checking fingerprints. New sessions still require the owner to offer on the approved link. [Review or revoke a decision](RESOURCES.md#grant-and-revoke-access).
+- **Compare CPU and GPU execution.** Test a local GGUF on the GPU and compare independent requests using the [hardware benchmark](RESOURCES.md#benchmark-independent-generations).
 - **Borrow memory from several computers.** Request up to eight direct grants. Each provider sets its own quota and deadline. Check the combined capacity, then revoke one grant and read a block on another provider.
 - **Compare resources and connections.** See local CPU, display and memory hints. An approved peer can share its OS, architecture, logical CPU count and RAM tier. The agent compares verified links before the first transfer.
 - **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
-- **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU. No model or Python runtime is bundled.
+- **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
 - **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. The last option needs a separate grant and an MLX environment on both Macs. Activations can disclose prompt information.
 - **See the [two-Mac Wi-Fi test](MODELS.md#two-macs-over-wi-fi).** A warm cache nearly matched local decode on the repeated prompt. Moving to a different prompt required new network reads and slowed generation.
 
@@ -22,7 +25,7 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.7.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.7.0/Ramo-0.7.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.8.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.8.0/Ramo-0.8.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -85,7 +88,7 @@ The simulator trusts its in-process endpoints. Identifiers are local to one simu
 3. On first contact, open **Fingerprint & devices** on the lender. Compare the entire lender fingerprint with the one displayed by the requester. Cancel if they differ. Choose **Confirm & request**.
 4. On the lender, open **Pending** or use **Review** in the notification. Compare the requester's entire fingerprint with the one on the requesting screen. Choose **Allow once**. If the lender reduces the amount or duration, the requester must accept the new terms.
 5. On the requester, choose **Test memory**. Ramo probes verified routes, writes generated bytes, reads them back, compares them and releases the block. The permission stays active until stopped or expired.
-6. On the lender, choose **Stop sharing** during another test. The opposite grant, if any, stays active. A new request always needs a new decision. Losing a local interface ends sessions using it. Explicitly changing the network settings or quota ends every session in that app.
+6. On the lender, choose **Stop sharing** during another test. The opposite grant, if any, stays active. A matching saved permission can approve a future request. Use **Revoke access** to withdraw the permission itself. Losing a local interface ends sessions using it. Explicitly changing the network settings or quota ends every session in that app.
 
 The [Linux and Windows preview](desktop/README.md) uses the same protocol and a separate desktop layout. See [validation](VALIDATION.md) for the limits of current testing.
 
@@ -96,7 +99,7 @@ All computers are equal peers. The requester is the **coordinator** for one job.
 | Screen | Information | Actions |
 | --- | --- | --- |
 | Nearby | Unverified discovery names and available connections | Request memory, enter an address, inspect connections |
-| Incoming request | Requesting device, verification state, purpose, memory limit, duration, and optional compute | Allow once, reduce limits, decline, block |
+| Incoming request | Requesting device, verification state, purpose, memory limit, duration, and optional compute | Allow once, approve until revoked, reduce limits, decline, block |
 | Sharing now | Device, bytes reserved and in use, current connection, time left, and memory pressure | Stop one session or stop all sharing |
 | Settings | Allowed networks, resource limits, paired devices, and notification status | Pause offers, forget a device, change limits |
 
@@ -131,7 +134,7 @@ The first command asks for local CPU and model permission. The second runs a pre
 
 ### Try the scheduler
 
-1. Open **CPU & memory** on macOS or **Diagnostics** on Linux and Windows. Information unavailable to the OS is labeled unknown. The scheduler only runs CPU jobs.
+1. Open **CPU & memory** on macOS or **Diagnostics** on Linux and Windows. Information unavailable to the OS is labeled unknown. The built-in demo schedules CPU jobs. The SDK can also schedule real GGUF jobs on the CPU and GPU.
 2. After an approved CPU request, select a goal and choose **Run scheduler**. The desktop assigns eight generated jobs between the local worker and that provider. Setup and batch timings are shown separately. Use the [Python client](sdk/README.md) to nominate several providers.
 3. Review the measured links after the first operation. Storage favors payload rate. CPU calls favor a low median and p95 round-trip time. A manual link selection still limits the possible routes.
 
@@ -168,7 +171,7 @@ Coordinator  <------ local discovery ------>  Provider agent
 
 Only offering peers open a listener for incoming requests. The desktop app owns the consent UI. Disabling offers withdraws the announcement. Applying changed settings stops all sessions in that app. Either owner can end an individual grant at any time.
 
-Each Python client starts an outbound-only agent with its own temporary identity over private pipes. It can neither attach to an existing desktop grant nor approve incoming requests. No private device keys cross the SDK boundary. The provider verifies a fingerprint and workload. The protocol does not attest the calling application's identity.
+Each Python client starts an outbound-only agent with private pipes and a temporary identity by default. An opt-in stable SDK identity uses a separate OS credential store entry. It can neither attach to an existing desktop grant nor approve incoming requests. No private device keys cross the SDK boundary. The provider verifies a fingerprint and workload. The protocol does not attest the calling application's identity.
 
 ### Platform choices
 
@@ -189,7 +192,7 @@ Use [DNS-based Service Discovery](https://www.rfc-editor.org/rfc/rfc6763.html) o
 3. **Keep every route.** Track service instance, local interface index, address family, scoped address, port, and expiry. Preserve the zone for link-local IPv6. Remove stale routes on withdrawal, expiry, sleep, and interface changes.
 4. **Verify identity.** Treat announcements as hints. Group tentative matches visually, then merge confirmed routes only when the remote device proves the same identity. Two computers with the same display name must stay distinct. Never copy trust from an address or alias.
 5. **Choose a path.** After approval, measure round-trip time, variation, and useful throughput with bounded probes. Bind each trial to its intended interface and check the actual route. For compute, prefer the lowest sum of median and p95 round-trip time. For storage, prefer high throughput. Allow a manual override.
-6. **Handle changes.** Keep the selected route for the life of the grant. A lost control or data route ends the affected grant. Request fresh approval to reconnect. Other sessions on unaffected links continue.
+6. **Handle changes.** Keep the selected route for the life of the grant. A lost control or data route ends the affected grant. Request a fresh lease to reconnect. Other sessions on unaffected links continue.
 
 Wi-Fi, Ethernet, and an active [Thunderbolt IP bridge](https://support.apple.com/guide/mac-help/mchld53dd2f5/mac) can all carry the same protocol. Discover usable IP paths through the OS. If the OS cannot identify the physical link, show **Wired** or **Unknown**. Test Thunderbolt between Macs first. Other combinations require explicit compatibility tests.
 
@@ -199,24 +202,26 @@ If no peer is reachable, keep local work available. For a job that needs more re
 
 ## Permissions
 
-Discovery, pairing, and resource access are separate decisions. Remembering a device only helps recognize it next time. Every new resource request needs the provider's approval.
+Discovery, pairing, and resource access are separate decisions. Remembering a device only helps recognize it next time. Each request needs either a one-time approval or an explicit matching [standing permission](RESOURCES.md#grant-and-revoke-access).
 
 ### Request flow
 
 1. The coordinator selects a device and sends a bounded request with an ID, requested operations, maximum bytes, purpose, and duration. A request may ask for memory alone.
-2. The provider receives the request directly, adds it to **Pending**, and asks its own OS to show a **local notification**. All notifications originate on the device displaying them. An offline peer receives no alert.
+2. Unless a matching rule applies, the provider receives the request directly, adds it to **Pending**, and asks its own OS to show a **local notification**. All notifications originate on the device displaying them. An offline peer receives no alert.
 3. On first contact, both owners verify the device identities on their screens. A changed identity requires new verification. The local user must unlock the device to approve.
 4. The provider may reduce the requested quota or duration. If limits change, the coordinator must accept the reduced offer before any allocation. Declining, dismissing, or ignoring a notification never grants access.
 5. The provider issues a **lease**, a temporary permission tied to the verified requester, allowed operations, final quota, and deadline. Check it on every operation. A lease identifier alone grants nothing.
 6. Either party may close the session. The provider can revoke it locally, even while disconnected. Cancel queued work, reject further operations, discard late responses, release buffers, and report a reason to the coordinator when reachable.
 
-Ask for [notification permission on macOS](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications) when the owner enables sharing. If notifications are disabled, keep the request visible in the app. Linux desktops may lack notification buttons. Windows notifications must run in a non-elevated app. A machine without an active approval UI cannot approve new requests.
+Ask for [notification permission on macOS](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications) when the owner enables sharing. If notifications are disabled, keep the request visible in the app. Linux desktops may lack notification buttons. Windows notifications must run in a non-elevated app. Creating a standing permission requires an active approval screen.
 
 ### Preview limits and defaults
 
 | Setting | Initial value | Reason |
 | --- | --- | --- |
 | Incoming request | Expires after 60 seconds | Prevent stale approvals |
+| Memory | Up to 1 GiB initially, adjustable to the live maximum | Keep headroom for local work |
+| Standing permission | Off | Require explicit consent for each scope |
 | Session | 10 minutes, no automatic extension | Keep the owner's decision time-limited |
 | Concurrent leases | One incoming grant per desktop agent and up to eight outgoing providers per agent | Keep local accounting simple while allowing both roles |
 | Lost connection | Release immediately on detection in the desktop preview | A new request is required after a lost connection |
@@ -228,7 +233,7 @@ Use a provider-owned deadline. A lost session cannot be resumed. A stopped or ex
 ### Trust and privacy
 
 - Use a maintained [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) implementation. Keep the first contact restricted to pairing and review. For the prototype, compare the full certificate fingerprints on the two screens in both directions. Store verified public identities locally and require mutual authentication for data transfers. Have the pairing design reviewed before release.
-- Generate each desktop identity locally. Store private material in the OS credential store. SDK agents always use temporary identities. If protected storage is unavailable, disable remembered pairing. Forgetting a device revokes its active leases and removes the saved identity.
+- Generate each desktop identity locally. Store private material in the OS credential store. SDK identities are temporary unless the caller explicitly opts into persistence. If protected storage is unavailable, disable remembered pairing. Forgetting a device revokes its active leases and removes the saved identity.
 - Treat providers as trusted with the data they receive. Transport encryption protects traffic in transit. A provider with control of its machine may inspect data in use. Explain this before sending model data or prompts. Revocation cannot retract bytes already delivered.
 - Keep diagnostics local and opt-in. Exclude prompts, payloads, keys, device names, network addresses, and file locations from exported logs. Use synthetic data for public reports.
 
@@ -275,7 +280,7 @@ The context manager releases the block. The agent publishes a block only after t
 
 ## Build plan
 
-Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Run physical tests with internet access disabled and all required software already installed.
+Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Version 0.8.0 covers hardware budgets, scoped access and measured CPU/GPU scheduling in steps 17–21. Run physical tests with internet access disabled and all required software already installed.
 
 ### Step 1 — Prove the permission model locally
 
@@ -299,7 +304,7 @@ Checked items describe implementation work. Physical validation and performance 
 - [x] Wire **Review** and **Decline** to the local pending request. Recheck that the request is current when the owner clicks.
 - [x] Add **Stop sharing**, **Block**, and **Forget device**. Merge verified routes and keep same-name devices separate.
 
-**Local tests cover fresh approval, expiry, changed certificates and simulated lock state.** Test on physical Macs. Pass when a paired Mac still needs approval for each new request. An expired notification, a changed identity, or a locked screen cannot open a session.
+**Local tests cover fresh approval, expiry, changed certificates and simulated lock state.** Test on physical Macs. Pass when a paired Mac without a standing permission still needs approval for each new request. An expired notification, a changed identity, or a locked screen cannot open a session.
 
 ### Step 4 — Transfer real bytes
 
@@ -395,6 +400,34 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Require explicit permissions for weights, activations, CPU and Metal. Accept one fixed-layout Qwen3 bank at a time. Run the router on the requesting Mac and combine the selected experts on the provider.
 - [x] Compare the returned IDs with local output, account for the full bank and release it. Test the installed MLX worker using two processes on one Mac.
 - [ ] Benchmark remote computation on two Macs over Wi-Fi and Thunderbolt. Compare with the fastest local runtime and a matched Infer Ring run before claiming any speed advantage.
+
+### Step 17 — Set a live memory budget
+
+- [x] Measure available host RAM, subtract a reserve and show low, moderate and high risk ranges. Provide a slider, a precise amount and a recommendation on desktop platforms.
+- [x] Refresh the budget as the machine changes. Require an explicit action to increase the sharing limit. Keep a zero live budget closed to new grants.
+
+### Step 18 — Authorize a peer until revoked
+
+- [x] Keep one-time approval as the default. Save a separate local rule for a verified identity, interface, workload, permissions, memory and maximum session duration. Support a separate stable SDK identity.
+- [x] Stop active access on revocation and test a fresh request after restarting the provider. Keep offering off after launch and recheck memory before every new session.
+
+### Step 19 — Support larger grants under pressure
+
+- [x] Carry quotas above 1 GiB through the SDK, placement code, supervisor and storage worker. Charge the full block at allocation and commit memory progressively. Verify an actual 1.25 GiB block on loopback.
+- [x] Recheck available memory during uploads. End an affected grant when headroom runs out. Keep a 64 GiB per-grant protocol ceiling.
+- [ ] Repeat large transfers under controlled load on different physical computers and compare peak RSS with logical quotas.
+
+### Step 20 — Verify hardware at execution time
+
+- [x] Separate hardware labels from runtime support. Require explicit permission for GPU use. Check actual GGUF layer offload before reporting success. Support a thread limit, partial placement and full offload in the SDK.
+- [x] Compare real CPU and Metal generations on an M5. Account for unified memory once.
+- [ ] Test discrete GPU memory and a compatible build on an actual RX 580. Verify its available VRAM and output before including it in a deployment plan.
+
+### Step 21 — Schedule independent trained generations
+
+- [x] Calibrate explicitly selected workers, check available RAM before launch, preserve input order, compare generated IDs and avoid automatic retries. Benchmark one worker against a concurrent pool.
+- [x] Use the measured result for comparable batches only. Require a 5% median gain and a win in at least 80% of paired runs. Record the [M5 measurements](RESOURCES.md#measurements).
+- [ ] Repeat with varied prompt lengths, independent physical GPUs, power and thermal measurements and the full Qwen3 MoE layer on a second Mac.
 
 ## Benchmarks
 

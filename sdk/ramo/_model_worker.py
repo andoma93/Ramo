@@ -7,15 +7,16 @@ import time
 from pathlib import Path
 
 
-def load(backend, path, context, stream, resident_layers=None):
+def load(backend, path, context, stream, resident_layers=None, gpu_layers=0, threads=None):
     if backend == "mlx":
         from ramo._mlx import MLXBackend
         return MLXBackend(path, context, stream, resident_layers)
     elif backend == "llama":
-        os.environ["GGML_METAL_DEVICES"] = "0"
+        if not gpu_layers:
+            os.environ["GGML_METAL_DEVICES"] = "0"
         os.environ.pop("GGML_BACKEND_PATH", None)
         from ramo._llama import LlamaBackend
-        return LlamaBackend(path, context)
+        return LlamaBackend(path, context, gpu_layers, threads)
     else:
         raise ValueError("Unknown backend.")
 
@@ -87,8 +88,9 @@ def run(channel, source):
         path, context = Path(request["path"]), request["context"]
         if request["op"] != "load" or not path.is_absolute():
             raise ValueError("Invalid local configuration.")
-        model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"))
-        send(done=True)
+        model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"),
+                     request.get("gpu_layers", 0), request.get("threads"))
+        send(done=True, offloaded=getattr(model, "offloaded", 0))
         for line in source:
             request = json.loads(line)
             if request["op"] == "generate":
@@ -106,7 +108,9 @@ def run(channel, source):
     except Exception:
         # Native library messages can contain prompts or private file names.
         send(error={
-            "load": "Cannot load this checkpoint. Check its format, context, runtime and available memory.",
+            "load": ("Cannot confirm GPU offload. Check the GGUF runtime, GPU support and memory."
+                     if request.get("gpu_layers") else
+                     "Cannot load this checkpoint. Check its format, context, runtime and available memory."),
             "remote": "Select a resident Qwen3 MoE layer matching a supported MLX layout.",
             "attach": "Use a supported Qwen3 MoE layer with affine 4-bit experts.",
             "generate": "Generation failed. Check the vocabulary, context and available memory.",

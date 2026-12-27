@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -26,25 +27,30 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
-	hardware       hardware.Profile
-	mu             sync.Mutex
-	run            string
-	me             *identity
-	known          map[string]bool
-	links          map[string]*network
-	enabled        map[string]bool
-	candidates     map[string]*candidate
-	slots          chan struct{}
-	browse, offer  bool
-	limit          int
-	notice, worker string
-	in             *session
-	out            []*session
-	ended          map[string]string
-	order          []string
-	connecting     context.CancelFunc
-	updates        chan struct{}
-	lastPrompt     time.Time
+	hardware        hardware.Profile
+	pressureSamples int
+	sdkPersistent   bool
+	configID        int
+	accessError     string
+	pendingAccess   map[string]string // Unsaved revocations, blocks and forget decisions only.
+	mu              sync.Mutex
+	run             string
+	me              *identity
+	known           map[string]bool
+	links           map[string]*network
+	enabled         map[string]bool
+	candidates      map[string]*candidate
+	slots           chan struct{}
+	browse, offer   bool
+	limit           int
+	notice, worker  string
+	in              *session
+	out             []*session
+	ended           map[string]string
+	order           []string
+	connecting      context.CancelFunc
+	updates         chan struct{}
+	lastPrompt      time.Time
 }
 type session struct {
 	profileSent bool
@@ -53,8 +59,9 @@ type session struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deadline    time.Time
-	wire        string // Local notification IDs are independent of peer-chosen IDs.
-	controlLink string // The data channel may later choose another link.
+	leaseEnd    time.Time // Requester starts its clock when it accepts the final offer.
+	wire        string    // Local notification IDs are independent of peer-chosen IDs.
+	controlLink string    // The data channel may later choose another link.
 	routes      []route
 	send        chan packet
 	worker      *worker
@@ -64,12 +71,19 @@ type session struct {
 	nextBlock   uint64
 	data        net.Conn
 	compute     *engine
-	environment string // Only the provider's reviewed local choice. Never serialized.
+	environment string      // Only the provider's reviewed local choice. Never serialized.
+	remember    *accessRule // Commit only after the accepted worker is ready.
+	scoped      bool        // Keep all provider-side connections on the reviewed link.
 	bank        expertBank
 }
 
 func newAgent(me *identity, path string) *agent {
-	a := &agent{hardware: hardware.Detect(), me: me, run: randomID(), known: me.peers(), links: inventory(), limit: 1024,
+	// Each agent reads a fresh copy of the local pairing decisions.
+	local := *me
+	me = &local
+	profile := hardware.Detect()
+	initial := budgetFor(profile.TotalMiB, profile.AvailableMiB, false)
+	a := &agent{hardware: profile, me: me, run: randomID(), known: me.peers(), links: inventory(), limit: min(1024, max(1, initial.RecommendedMiB)),
 		worker: path, ended: make(map[string]string), updates: make(chan struct{}, 1), slots: make(chan struct{}, 16)}
 	a.resetLocked("")
 	if a.known == nil {
@@ -119,25 +133,44 @@ func (a *agent) end(s *session, reason string) {
 }
 
 func (a *agent) rememberLocked(s *session) {
-	if s.Known {
+	if (s.Known && s.remember == nil) || a.accessError != "" {
 		return
 	}
-	a.known[s.Fingerprint] = false
-	s.Known = true
-	if !a.me.save(a.known) {
-		a.notice = "Pairing applies to this run only. Saving the device failed."
+	next := *a.me
+	db := maps.Clone(a.known)
+	db[s.Fingerprint] = false
+	if s.remember != nil {
+		next.access = maps.Clone(a.me.access)
+		next.access[s.Fingerprint] = *s.remember
+		s.remember = nil
 	}
+	if !next.save(db) {
+		a.disableAccessLocked("Decision not saved. Automatic approvals paused. Check storage before quitting. Earlier permissions may return after restart.")
+		return
+	}
+	a.useDecisionsLocked(&next, db)
+	s.Known = true
 }
 func (a *agent) snapshot() screen {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := screen{Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
+	v := screen{CallerPersistent: a.sdkPersistent, Budget: a.currentBudgetLocked(), Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
+	v.Hardware.AvailableMiB = v.Budget.AvailableMiB
+	v.ConfigID = a.configID
+	v.AccessError, v.RetryAccess = a.accessError, len(a.pendingAccess) > 0
+	if v.AccessError != "" {
+		v.Notice = v.AccessError
+	}
 	for id, n := range a.links {
 		v.Links = append(v.Links, linkView{id, n.title(), a.enabled[id], n.displayAddress(), n.port})
 	}
 	for k, b := range a.known {
-		v.Known = append(v.Known, person{k, b})
+		p := person{Fingerprint: k, Blocked: b}
+		if rule, ok := a.me.access[k]; ok && !b {
+			p.Access = &rule.accessView
+		}
+		v.Known = append(v.Known, p)
 	}
 	for id, p := range a.candidates {
 		if time.Since(p.last) > 33*time.Second {
@@ -186,6 +219,10 @@ func (a *agent) tick() {
 	a.mu.Lock()
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
+	a.applyPressureLocked(available)
+	if a.in != nil && a.in.Automatic && !a.me.current() {
+		a.disableAccessLocked("Saved decisions changed. Automatic access stopped. Reopen Ramo to review.")
+	}
 	a.refreshLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
@@ -196,12 +233,15 @@ func (a *agent) tick() {
 }
 
 func validTerms(mib, seconds int) bool {
-	return mib >= 1 && mib <= 1024 && seconds >= 1 && seconds <= 600
+	return mib >= 1 && mib <= maxGrantMiB && seconds >= 1 && seconds <= 600
 }
 func (a *agent) action(c command) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	defer a.changed()
+	if (c.Op == "reset" || c.Op == "configure") && c.ConfigID > 0 {
+		a.configID = c.ConfigID
+	}
 	if c.Op == "reset" {
 		a.resetLocked("Sharing stopped. Select a trusted link again.")
 		return
@@ -213,23 +253,19 @@ func (a *agent) action(c command) {
 	case "configure":
 		a.configureLocked(c)
 		return
-	case "forget", "block":
+	case "forget", "block", "revokeAccess":
 		if !validID(c.Fingerprint, 64) {
 			return
 		}
 		for _, s := range append([]*session{a.in}, a.out...) {
-			if s != nil && s.Fingerprint == c.Fingerprint {
-				a.endLocked(s, "Device removed. Access ended.")
+			if s != nil && s.Fingerprint == c.Fingerprint && (s == a.in || c.Op != "revokeAccess") {
+				a.endLocked(s, "Access ended by the owner.")
 			}
 		}
-		if c.Op == "block" {
-			a.known[c.Fingerprint] = true
-		} else {
-			delete(a.known, c.Fingerprint)
-		}
-		if !a.me.save(a.known) {
-			a.notice = "Could not save this decision. It applies to this run only."
-		}
+		a.restrictLocked(c)
+		return
+	case "retryAccess":
+		a.retryAccessLocked()
 		return
 	case "request", "manual":
 		if c.Workload == "qwen" {
@@ -247,7 +283,7 @@ func (a *agent) action(c command) {
 			c.Seconds = 600
 		}
 		if !validTerms(c.Mib, c.Seconds) {
-			a.notice = "Choose 1–1024 MiB and 1–600 seconds."
+			a.notice = fmt.Sprintf("Choose 1–%d MiB and 1–600 seconds.", maxGrantMiB)
 			return
 		}
 		if !c.permits(c.Workload, c.Adaptive, c.Mib) {
@@ -284,24 +320,9 @@ func (a *agent) action(c command) {
 		s.deadline = time.Now().Add(reviewTime)
 		go a.request(s)
 	case c.Op == "allow" && s == a.in && s.State == "pending":
-		if !validTerms(c.Mib, c.Seconds) || !validWork(s.Workload, s.Adaptive, c.Mib) || c.Mib > s.Mib || c.Seconds > s.Seconds || c.Mib > a.limit {
-			a.notice = "Choose limits within the request and your local quota."
-			return
-		}
-		if s.Workload == "qwen" {
-			if _, ok := expertInterpreter(c.Environment); !ok {
-				a.notice = "Select a local Python virtual environment with the installed MLX worker."
-				return
-			}
-			s.environment = c.Environment
-		}
-		s.Mib, s.Seconds = c.Mib, c.Seconds
-		s.State = "waiting"
-		s.send <- s.terms("offer")
+		a.approveLocked(s, c, false)
 	case c.Op == "accept" && s != a.in && s.State == "offer":
-		s.accepted = true
-		s.State = "waiting"
-		s.send <- s.terms("accept")
+		s.acceptOfferLocked()
 	case c.Op == "schedule" && s != a.in && s.State == "active":
 		goal := scheduler.Goal(c.Goal)
 		if s.Workload != "moe" || !goal.Valid() || !c.permits(s.Workload, s.Adaptive, s.Mib) {
@@ -379,6 +400,17 @@ func main() {
 				os.Exit(2)
 			}
 			newAgent(loadRecord(generate()), workerPath).runSDK(os.Stdin, os.Stdout)
+		case "--sdk-device":
+			if len(os.Args) != 2 {
+				os.Exit(2)
+			}
+			d := sdkDevice()
+			if d == nil {
+				os.Exit(1)
+			}
+			a := newAgent(d, workerPath)
+			a.sdkPersistent = true
+			a.runSDK(os.Stdin, os.Stdout)
 		case "--inference-worker":
 			os.Exit(childMain(os.Args[2:]))
 		default:

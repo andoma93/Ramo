@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/andoma93/Ramo/agent/hardware"
 	"github.com/andoma93/Ramo/agent/inference"
 )
 
@@ -106,17 +107,23 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.Environment != "" {
+	if c.Environment != "" || c.Remember {
 		return errWorkload
 	}
 	switch c.Op {
 	case "snapshot":
+		// Pool admissions require a fresh sample even between heartbeat ticks.
+		available := hardware.AvailableMiB()
+		a.mu.Lock()
+		a.hardware.AvailableMiB = available
+		a.applyPressureLocked(available)
+		a.mu.Unlock()
 		return nil
 	case "reset":
 		a.action(c)
 		return nil
 	case "configure":
-		if c.Offer || c.Limit < 1 || c.Limit > 1024 {
+		if c.Offer || c.Limit < 1 || c.Limit > maxGrantMiB {
 			return errWorkload
 		}
 		a.action(c)

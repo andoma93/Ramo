@@ -75,7 +75,7 @@ class GenerateCLI(unittest.TestCase):
             SHARE + ["--prefetch", "1"], SHARE + ["--cache-mib", "0", "--prefetch", "1"],
             SHARE + ["--cache-mib", "1", "--prefetch", "5"], SHARE + ["--prefetch", "-1"],
             REMOTE + ["--cache-mib", "1"], REMOTE + ["--prefetch", "1"],
-            REMOTE + ["--mib", "383"], REMOTE + ["--mib", "1025"],
+            REMOTE + ["--mib", "383"], REMOTE + ["--mib", "65537"],
             ["--repetitions", "0"], ["--repetitions", "11"],
             ["--resident-layers", "1"], ["--stream-experts", "--resident-layers", "0"],
             ["--stream-experts", "--resident-layers", "256"],

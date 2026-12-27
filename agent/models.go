@@ -3,6 +3,8 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	ConfigID    int      `json:"configID,omitempty"`
+	Remember    bool     `json:"remember,omitempty"`    // Local approval only.
 	Environment string   `json:"environment,omitempty"` // Local approval only.
 	Goal        string   `json:"goal,omitempty"`
 	Workload    string   `json:"workload"`
@@ -26,22 +28,27 @@ type command struct {
 	Fingerprint string   `json:"fingerprint"`
 }
 type screen struct {
-	Hardware    hardware.Profile  `json:"hardware"`
-	Outgoings   []sessionView     `json:"outgoings"`
-	Ended       map[string]string `json:"ended"`
-	Connecting  bool              `json:"connecting"`
-	Alias       string            `json:"alias"`
-	Fingerprint string            `json:"fingerprint"`
-	Persistent  bool              `json:"persistent"`
-	Browse      bool              `json:"browse"`
-	Offer       bool              `json:"offer"`
-	Limit       int               `json:"limit"`
-	Links       []linkView        `json:"links"`
-	Peers       []peerView        `json:"peers"`
-	Known       []person          `json:"known"`
-	Notice      string            `json:"notice"`
-	Incoming    *sessionView      `json:"incoming"`
-	Outgoing    *sessionView      `json:"outgoing"`
+	ConfigID         int               `json:"configID,omitempty"`
+	AccessError      string            `json:"accessError,omitempty"`
+	RetryAccess      bool              `json:"retryAccess,omitempty"`
+	CallerPersistent bool              `json:"callerPersistent,omitempty"`
+	Budget           memoryBudget      `json:"budget"`
+	Hardware         hardware.Profile  `json:"hardware"`
+	Outgoings        []sessionView     `json:"outgoings"`
+	Ended            map[string]string `json:"ended"`
+	Connecting       bool              `json:"connecting"`
+	Alias            string            `json:"alias"`
+	Fingerprint      string            `json:"fingerprint"`
+	Persistent       bool              `json:"persistent"`
+	Browse           bool              `json:"browse"`
+	Offer            bool              `json:"offer"`
+	Limit            int               `json:"limit"`
+	Links            []linkView        `json:"links"`
+	Peers            []peerView        `json:"peers"`
+	Known            []person          `json:"known"`
+	Notice           string            `json:"notice"`
+	Incoming         *sessionView      `json:"incoming"`
+	Outgoing         *sessionView      `json:"outgoing"`
 }
 type linkView struct {
 	Id      string `json:"id"`
@@ -58,10 +65,12 @@ type peerView struct {
 	Compatible bool     `json:"compatible"`
 }
 type person struct {
-	Fingerprint string `json:"fingerprint"`
-	Blocked     bool   `json:"blocked"`
+	Fingerprint string      `json:"fingerprint"`
+	Blocked     bool        `json:"blocked"`
+	Access      *accessView `json:"access,omitempty"`
 }
 type sessionView struct {
+	Automatic   bool          `json:"automatic"`
 	Hardware    *peerHardware `json:"hardware,omitempty"`
 	Metrics     []linkMetric  `json:"metrics,omitempty"`
 	Workload    string        `json:"workload"`

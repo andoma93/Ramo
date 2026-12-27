@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 
 enum LocalBackend: String, Encodable {
     case llama, mlx
+
+    func allowed(cpu: Bool, metal: Bool, available: Bool) -> Bool {
+        cpu && (!metal || available) && (self == .llama || metal)
+    }
 }
 
 struct LocalGeneration: Decodable {
@@ -14,16 +18,18 @@ struct LocalGeneration: Decodable {
     let ttftMS, decodeTPS: Double?
     let elapsedMS: Double
     let peakBytes: Int?
+    let offloaded: Int?
 
     enum CodingKeys: String, CodingKey {
-        case text, count
+        case text, count, offloaded
         case ttftMS = "ttft_ms", decodeTPS = "decode_tps", elapsedMS = "elapsed_ms", peakBytes = "peak_bytes"
     }
 
-    static func parse(_ line: Data, limit: Int) -> LocalGeneration? {
+    static func parse(_ line: Data, limit: Int, offload: Bool = false) -> LocalGeneration? {
         guard line.count <= 1_048_576, line.last == 10, !line.dropLast().contains(10),
               let result = try? JSONDecoder().decode(Self.self, from: line),
               (0...limit).contains(result.count), (result.peakBytes ?? 0) >= 0,
+              offload ? (1...65_536).contains(result.offloaded ?? 0) : result.offloaded == nil,
               [result.elapsedMS, result.ttftMS, result.decodeTPS].compactMap({ $0 }).allSatisfy({
                   $0.isFinite && $0 >= 0
               }) else { return nil }
@@ -33,11 +39,30 @@ struct LocalGeneration: Decodable {
 
 @MainActor
 final class LocalModelRunner: ObservableObject {
-    private struct Input: Encodable {
+    struct Input: Encodable {
         let backend: LocalBackend
         let path, prompt: String
         let limit: Int
         let stream: Bool?
+        let gpuLayers: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case backend, path, prompt, limit, stream
+            case gpuLayers = "gpu_layers"
+        }
+
+        init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
+              allowCPU: Bool, allowMetal: Bool, hasMetal: Bool) {
+            guard backend.allowed(cpu: allowCPU, metal: allowMetal, available: hasMetal),
+                  !stream || backend == .mlx, (1...128).contains(limit), prompt.utf8.count <= 32768,
+                  !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            self.backend = backend
+            self.path = path
+            self.prompt = prompt
+            self.limit = limit
+            self.stream = stream ? true : nil
+            self.gpuLayers = backend == .llama && allowMetal ? -1 : nil
+        }
     }
 
     @Published private(set) var running = false
@@ -82,7 +107,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.7.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.8.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -99,19 +124,17 @@ final class LocalModelRunner: ObservableObject {
 
     func start(model: DiscoveryModel, environment: URL, backend: LocalBackend, checkpoint: URL,
                prompt: String, limit: Int, allowCPU: Bool, allowMetal: Bool, stream: Bool = false) {
-        guard !running, !model.localRunActive, model.ready, !model.hasSessions,
+        guard !running, !model.localRunActive, model.ready, !model.configuring, !model.hasSessions,
               model.snapshot?.connecting != true, NSApp?.isActive == true else { return }
         clear()
-        guard allowCPU, allowMetal == (backend == .mlx), (1...128).contains(limit),
-              (!stream || backend == .mlx), prompt.utf8.count <= 32768,
-              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
+                                stream: stream, allowCPU: allowCPU, allowMetal: allowMetal, hasMetal: model.hasMetal),
               Self.validCheckpoint(checkpoint, for: backend),
               let python = Self.interpreter(in: environment) else {
             error = "Check your selections and approve the resources for this run."
             return
         }
-        let input = Input(backend: backend, path: checkpoint.path, prompt: prompt, limit: limit,
-                          stream: stream ? true : nil)
+        let offload = input.gpuLayers != nil
         guard var data = try? JSONEncoder().encode(input), data.count < 65536 else {
             error = "Shorten the prompt and try again."
             return
@@ -129,7 +152,7 @@ final class LocalModelRunner: ObservableObject {
             "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "TRANSFORMERS_OFFLINE": "1",
             "TOKENIZERS_PARALLELISM": "false", "LANG": "en_US.UTF-8"
         ]
-        if backend == .llama { environment["GGML_METAL_DEVICES"] = "0" }
+        if backend == .llama && !offload { environment["GGML_METAL_DEVICES"] = "0" }
         process.environment = environment
         let writer = stdin.fileHandleForWriting
         guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
@@ -162,7 +185,7 @@ final class LocalModelRunner: ObservableObject {
 
         let reader = stdout.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async { [weak self, data] in
-            let result = Self.exchange(input: data, limit: limit, writer: writer, reader: reader)
+            let result = Self.exchange(input: data, limit: limit, offload: offload, writer: writer, reader: reader)
             if result == nil { Self.stop(process) }
             process.waitUntilExit()
             DispatchQueue.main.async { [weak self] in
@@ -170,6 +193,8 @@ final class LocalModelRunner: ObservableObject {
                 self.finish()
                 if process.terminationStatus == 0, let result {
                     self.result = result
+                } else if offload {
+                    self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -177,7 +202,7 @@ final class LocalModelRunner: ObservableObject {
         }
     }
 
-    private nonisolated static func exchange(input: Data, limit: Int, writer: FileHandle,
+    private nonisolated static func exchange(input: Data, limit: Int, offload: Bool, writer: FileHandle,
                                               reader: FileHandle) -> LocalGeneration? {
         defer { try? reader.close() }
         do {
@@ -188,7 +213,7 @@ final class LocalModelRunner: ObservableObject {
         var bytes = [UInt8](repeating: 0, count: 16384)
         while true {
             let count = Darwin.read(reader.fileDescriptor, &bytes, bytes.count)
-            if count == 0 { return LocalGeneration.parse(line, limit: limit) }
+            if count == 0 { return LocalGeneration.parse(line, limit: limit, offload: offload) }
             if count < 0 && errno == EINTR { continue }
             guard count > 0, line.count + count <= 1_048_576 else { return nil }
             line.append(contentsOf: bytes[..<count])
@@ -237,12 +262,12 @@ struct LocalModelSheet: View {
     @State private var selectionError: String?
 
     private var available: Bool {
-        model.ready && !model.hasSessions && model.snapshot?.connecting != true
+        model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true
     }
 
     private var canStart: Bool {
         available && !runner.running && !model.localRunActive && environment != nil && checkpoint != nil &&
-            allowCPU && allowMetal == (backend == .mlx) && prompt.utf8.count <= 32768 &&
+            backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) && prompt.utf8.count <= 32768 &&
             !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -307,16 +332,20 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Select a trusted Python environment with Ramo SDK 0.7.0 and the matching backend installed. Only open models you trust.")
+            Text("Select a trusted Python environment with Ramo SDK 0.8.0 and the matching backend installed. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
-                Text("MLX · Metal").tag(LocalBackend.mlx)
+                Text("MLX · Metal").tag(LocalBackend.mlx).disabled(!model.hasMetal)
             }
             .pickerStyle(.segmented)
             .onChange(of: backend) { _, _ in
                 checkpoint = nil
                 clearPermissions()
+            }
+            if !model.hasMetal {
+                Text("MLX requires a Metal device on Apple silicon. GGUF uses the CPU by default.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
                 selection("Environment", url: environment, python: true)
@@ -337,12 +366,26 @@ struct LocalModelSheet: View {
             HStack(spacing: 20) {
                 Toggle("Allow local CPU", isOn: $allowCPU)
                 if backend == .mlx { Toggle("Allow Metal GPU", isOn: $allowMetal) }
+                else if model.hasMetal {
+                    Toggle("Allow Metal GPU for all GGUF layers", isOn: $allowMetal)
+                        .disabled(environment == nil || checkpoint == nil)
+                        .help("Choose a trusted environment and GGUF file to enable GPU offload")
+                }
             }
             if backend == .mlx {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("Read some Qwen3 MoE experts from disk", isOn: $stream)
                     Text("Uses less memory for large models. Generation is slower.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if model.hasMetal {
+                if allowMetal {
+                    Label("GPU layers use shared memory and may slow other apps. This run requires a Metal-enabled build of llama.cpp.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("CPU only by default. Choose a trusted environment and a GGUF file to request GPU offload.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -435,6 +478,10 @@ struct LocalModelSheet: View {
                     Spacer()
                     metric("MLX peak", ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory))
                         .help("Peak MLX allocations. Excludes mapped files and other process memory.")
+                }
+                if let layers = result.offloaded {
+                    Spacer()
+                    metric("GPU layers", String(layers)).help("Layers offloaded by llama.cpp for this run")
                 }
             }
         }

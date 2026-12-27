@@ -5,7 +5,7 @@ import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from engine import Agent, decision, fingerprint, number
+from engine import MAX_MIB, Agent, Budget, decision, fingerprint, number
 from guard import Guard, MIB, alert
 
 
@@ -22,7 +22,7 @@ def row(parent):
 
 
 def button(parent, text, command, style="TButton"):
-    item = ttk.Button(parent, text=text, command=command, style=style)
+    item = ttk.Button(parent, text=text, command=command, style=style, width=0)
     item.pack(side="left", padx=(0, 6), pady=2)
     return item
 
@@ -32,6 +32,80 @@ def field(parent, label, initial, width=6):
     value = tk.StringVar(value=str(initial))
     ttk.Entry(parent, textvariable=value, width=width).pack(side="left", padx=(0, 12))
     return value
+
+
+class MemoryControl(ttk.Frame):
+    """Keep the text entry authoritative when the live slider range changes."""
+
+    def __init__(self, parent, label, initial, *, request=False, seconds=None):
+        super().__init__(parent)
+        self.pack(fill="x", pady=2)
+        self.edit = row(self)
+        self.value = field(self.edit, label, initial)
+        self.seconds = field(self.edit, "Seconds", seconds) if seconds is not None else None
+        self.request = request
+        self.approvals = []
+        self.position = tk.DoubleVar()
+        self.slider = ttk.Scale(self, orient="horizontal", variable=self.position, command=self.drag)
+        self.slider.pack(fill="x")
+        if not request:
+            self.suggest = button(self.edit, "Suggest", self.use_suggestion)
+            self.risk = line(self, style="Quiet.TLabel")
+            self.details = line(self, style="Quiet.TLabel")
+        self.trace = self.value.trace_add("write", self.refresh)
+        self.update_budget(Budget())
+
+    def destroy(self):
+        self.value.trace_remove("write", self.trace)
+        super().destroy()
+
+    def update_budget(self, budget, ceiling=MAX_MIB, minimum=1):
+        self.budget = budget
+        self.minimum = minimum
+        self.ceiling = min(ceiling, MAX_MIB)
+        self.maximum = min(self.ceiling, budget.maximum) if not self.request else MAX_MIB
+        self.slider.configure(from_=minimum, to=max(minimum + 1, self.maximum))
+        self.slider.state(["!disabled" if self.maximum > minimum else "disabled"])
+        if not self.request:
+            self.suggestion = min(self.maximum, budget.recommended)
+            self.suggest.state(["!disabled" if self.suggestion >= minimum else "disabled"])
+            if self.maximum >= minimum:
+                reserve = f"Host reserve {budget.reserve} MiB"
+                text = f"Max {self.maximum} MiB  ·  {reserve}"
+            elif budget.reserve:
+                text = f"No grant  ·  Host reserve {budget.reserve} MiB"
+            else:
+                text = "No grant available. Check Diagnostics."
+            self.details.configure(text=text)
+        self.refresh()
+
+    def drag(self, value):
+        amount = max(self.minimum, min(round(float(value)), self.maximum))
+        self.value.set(str(amount))
+
+    def use_suggestion(self):
+        if self.suggestion >= self.minimum:
+            self.value.set(str(self.suggestion))
+
+    def refresh(self, *_):
+        try:
+            amount = number(self.value.get(), self.ceiling)
+        except ValueError:
+            amount = 0
+        self.position.set(max(self.minimum, min(amount, self.maximum)))
+        if self.request:
+            return
+        valid = self.minimum <= amount <= self.maximum
+        risk = self.budget.risk(amount)
+        if self.maximum < self.minimum:
+            risk = "Unavailable"
+        elif amount < self.minimum:
+            risk = f"Use {self.minimum}–{self.ceiling} MiB"
+        text = f"{risk}  ·  Suggested {self.suggestion} MiB" if self.suggestion >= self.minimum else risk
+        style = {"Low risk": "Low", "Moderate risk": "Moderate"}.get(risk, "High")
+        self.risk.configure(text=text, style=style + ".TLabel")
+        for action, permitted in self.approvals:
+            action.state(["!disabled" if permitted and valid else "disabled"])
 
 
 def table(parent, columns, height):
@@ -64,7 +138,22 @@ def replace_rows(tree, rows):
 
 def work_name(session):
     return {"": "Synthetic memory test", "blocks": "SDK application data",
-            "moe": "Ramo Mini MoE v1 · CPU only"}[session.get("workload", "")]
+            "moe": "Ramo Mini MoE v1 · CPU only"}.get(session.get("workload", ""), "Unsupported workload")
+
+
+def access_summary(access):
+    detail = work_name(access)
+    if access.get("workload") == "moe":
+        detail += " · adaptive " + ("on" if access["adaptive"] else "off")
+    return (f"{detail}\nLink {access['link']}  ·  Up to {access['mib']} MiB and {access['seconds']} s per grant")
+
+
+def permission_prompt(session, command):
+    access = dict(command, link=session["route"])
+    return (f"{fingerprint(session['fingerprint'])}\n\n{access_summary(access)}\n\n"
+            "While offering is on, this identity can repeat matching requests without another prompt. "
+            "This replaces any saved permission for the device. Stop sharing ends only the current grant. "
+            "Choose Devices → Revoke access to remove this permission.")
 
 
 def providers(state):
@@ -136,12 +225,18 @@ class Diagnostics(tk.Toplevel):
              "Quiet.TLabel", wraplength=680)
         button(row(body), "Close", self.destroy)
 
-    def render(self, hardware, provider, index):
+    def render(self, hardware, provider, index, budget):
         self.local.configure(text=f"{hardware_summary(hardware)}  ·  Available RAM estimate "
                                   f"{memory_size(hardware.get('availableMiB'))}")
+        ready = f"RAM budget {budget.maximum} MiB" if budget.maximum else "RAM grant unavailable"
+        if budget.reserve:
+            ready += f"   ·   Host reserve {budget.reserve} MiB"
+        cpu = ("Mini MoE CPU budget available" if budget.maximum >= 16
+               else "Mini MoE CPU grants need at least 16 MiB")
         self.labels.configure(text=f"CPU   {hardware.get('cpu') or 'Unknown'}\n"
-                              f"GPU   {hardware.get('gpu') or 'Unknown'}\n"
-                              "Device names stay local. GPU execution is disabled.")
+                              f"Display   {hardware.get('gpu') or 'Unknown'}\n{ready}\n{cpu}\n"
+                              "Use Test memory or Run benchmark on an approved grant to verify execution. "
+                              "Device names are local OS labels. This desktop does not test or enable GPU execution.")
         active = provider and provider["state"] in ("active", "testing")
         self.heading.configure(text=f"Borrowing · Provider {index + 1}" if active else "Provider diagnostics")
         self.remote.configure(text=hardware_summary(provider.get("hardware")) if active
@@ -161,8 +256,12 @@ class SessionPane:
         self.goal = tk.StringVar(value=GOALS[0])
 
     def render(self, session, limit):
-        fields = ("id", "state", "fingerprint", "known", "mib", "seconds")
-        signature = tuple(session[k] for k in fields) + (work_name(session), session.get("adaptive")) if session else ()
+        fields = ("id", "state", "fingerprint", "known", "mib", "seconds", "workload", "adaptive", "automatic")
+        signature = tuple(session.get(k) for k in fields) if session else ()
+        if session and session["state"] == "pending":
+            signature += (session["route"], self.app.state["persistent"], self.app.access_error, limit)
+        elif session and self.incoming:
+            signature += (bool(self.app.saved_permission(session["fingerprint"])),)
         if signature != self.signature:
             self.signature = signature
             for child in self.page.winfo_children():
@@ -174,6 +273,9 @@ class SessionPane:
                 line(self.page, "Turn on Offer memory to receive requests." if self.incoming
                      else "Choose a computer in Nearby to request memory.")
         if session:
+            if session["state"] == "pending":
+                self.amount.update_budget(self.app.budget, min(limit, session["mib"]),
+                                          16 if session.get("workload") == "moe" else 1)
             if not self.incoming and session["state"] in ("active", "testing"):
                 self.provider.configure(text=hardware_summary(session.get("hardware")))
             self.status.configure(text=(
@@ -195,6 +297,8 @@ class SessionPane:
         detail = work_name(session)
         if session.get("adaptive"):
             detail += " · adaptive"
+        if session.get("automatic"):
+            detail += " · Approved by saved permission"
         line(self.page, detail, "Quiet.TLabel")
         self.status = line(self.page)
         if state == "pending":
@@ -217,23 +321,38 @@ class SessionPane:
                     continue
                 checks[name] = tk.BooleanVar()
                 ttk.Checkbutton(choices, text=title, variable=checks[name]).pack(side="left", padx=(0, 10))
-        mib, secs = None, None
         if state == "pending":
-            edit = row(self.page)
-            mib = field(edit, "Offer MiB", min(limit, session["mib"]))
-            secs = field(edit, "Seconds", session["seconds"])
+            maximum = min(limit, session["mib"])
+            self.amount = MemoryControl(self.page, "Offer MiB", min(maximum, self.app.budget.maximum or maximum),
+                                        seconds=session["seconds"])
 
-        def approve(op):
+        def approve(op, remember=False):
             def send():
-                cmd = decision(op, session, checked.get(), limit,
-                               mib.get() if mib else None, secs.get() if secs else None,
+                offer = self.amount if op == "allow" else None
+                cmd = decision(op, session, checked.get(), min(limit, self.app.budget.maximum),
+                               offer.value.get() if offer else None, offer.seconds.get() if offer else None,
+                               remember=remember, persistent=self.app.state["persistent"],
                                **{name: value.get() for name, value in checks.items()})
-                self.app.send(cmd, grant=cmd.get("mib", 0))
+                if remember and not messagebox.askyesno("Allow until revoked?", permission_prompt(session, cmd),
+                                                        default=messagebox.NO, parent=self.app.root):
+                    return
+                if offer:
+                    self.app.approve(session, cmd)
+                else:
+                    self.app.send(cmd)
             self.app.try_action(send)
 
         actions = row(self.page)
         if state == "pending":
-            button(actions, "Allow once", lambda: approve("allow"), "Primary.TButton")
+            once = button(actions, "Allow once", lambda: approve("allow"), "Primary.TButton")
+            remember = button(actions, "Allow until revoked", lambda: approve("allow", True))
+            supported = session.get("workload", "") in ("", "moe", "blocks")
+            ongoing = self.app.state["persistent"] and bool(session["route"]) and not self.app.access_error
+            self.amount.approvals = [(once, supported), (remember, supported and ongoing)]
+            if self.app.access_error:
+                line(self.page, "Ongoing access is suspended. Review saved permissions in Devices.", "Quiet.TLabel")
+            elif not ongoing:
+                line(self.page, "Ongoing access needs a saved local identity and a verified link.", "Quiet.TLabel")
         elif state == "verify":
             button(actions, "Confirm and request", lambda: approve("confirm"), "Primary.TButton")
         elif state == "offer":
@@ -247,6 +366,11 @@ class SessionPane:
             close = "Cancel"
         button(actions, close, lambda: self.app.send({"op": "close", "id": key}))
         button(actions, "Block", lambda: self.app.send({"op": "block", "fingerprint": session["fingerprint"]}))
+        if self.incoming and state != "pending" and self.app.saved_permission(session["fingerprint"]):
+            button(actions, "Revoke access", lambda: self.app.send(
+                {"op": "revokeAccess", "fingerprint": session["fingerprint"]}))
+            line(self.page, "Stop sharing ends this grant. Revoke access also removes the saved permission.",
+                 "Quiet.TLabel", wraplength=455)
         if compute and not self.incoming and state == "active":
             line(self.page, "8 generated jobs for the local CPU and this provider", "Quiet.TLabel")
             schedule = row(self.page)
@@ -268,7 +392,11 @@ class Desktop:
     def __init__(self, root, agent, guard):
         self.root, self.agent, self.guard = root, agent, guard
         self.state = {}
+        self.budget = Budget()
         self.config = self.peer_rows = self.known_rows = None
+        self.config_id = 0
+        self.awaiting = ""
+        self.access_error = ""
         self.checked = set()
         self.blocked = ""
         self.alert_id = None
@@ -286,10 +414,14 @@ class Desktop:
         style.configure(".", font="TkDefaultFont", foreground=ink, background=bg)
         style.configure("Heading.TLabel", font=("TkDefaultFont", 14, "bold"))
         style.configure("Quiet.TLabel", foreground="#405F6B")
+        style.configure("Low.TLabel", foreground=accent)
+        style.configure("Moderate.TLabel", foreground="#815000")
+        style.configure("High.TLabel", foreground="#9F2424")
         style.configure("Code.TLabel", font="TkFixedFont", foreground=accent)
         style.configure("TButton", padding=(9, 6))
         style.configure("Primary.TButton", background=accent, foreground="white")
-        style.map("Primary.TButton", background=[("active", "#00564D")])
+        style.map("Primary.TButton", background=[("disabled", "#D5DEE0"), ("active", "#00564D")],
+                  foreground=[("disabled", "#465E66")])
         style.configure("TNotebook.Tab", padding=(12, 8))
         style.configure("Treeview", background="white", fieldbackground="white", rowheight=26)
         style.map("Treeview", background=[("selected", accent)], foreground=[("selected", "white")])
@@ -316,20 +448,24 @@ class Desktop:
         self.hardware = line(left, style="Quiet.TLabel", wraplength=310)
         ttk.Separator(left).pack(fill="x", pady=8)
         line(left, "Trusted links", "Heading.TLabel")
-        self.links = table(left, [("Use", 50), ("Link", 162), ("Port", 66)], 3)
+        self.links = table(left, [("Use", 50), ("Link", 162), ("Port", 66)], 2)
         self.links.bind("<Double-1>", self.toggle)
         self.links.bind("<space>", self.toggle)
         self.links.bind("<<TreeviewSelect>>", self.show_address)
         self.link_address = line(left, "Select a link to see its local address.", "Quiet.TLabel", wraplength=310)
-        button(row(left), "Toggle selected link", self.toggle)
+        toggle = button(row(left), "Toggle selected link", self.toggle)
         modes = row(left)
         self.browse, self.offer = tk.BooleanVar(), tk.BooleanVar()
-        ttk.Checkbutton(modes, text="Browse nearby", variable=self.browse).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(modes, text="Offer memory", variable=self.offer).pack(side="left")
-        prefs = row(left)
-        self.limit = field(prefs, "Limit in MiB", 1024)
-        button(prefs, "Apply", lambda: self.try_action(self.configure), "Primary.TButton")
-        line(left, "Choose trusted links only. Offering publishes a temporary name. Applying changes ends all sessions.",
+        browse = ttk.Checkbutton(modes, text="Browse nearby", variable=self.browse)
+        browse.pack(side="left", padx=(0, 12))
+        offer = ttk.Checkbutton(modes, text="Offer memory", variable=self.offer)
+        offer.pack(side="left")
+        self.sharing = MemoryControl(left, "Limit MiB", 1024)
+        self.limit = self.sharing.value
+        apply = button(self.sharing.edit, "Apply", lambda: self.try_action(self.configure), "Primary.TButton")
+        self.settings = (toggle, browse, offer, apply)
+        self.update_settings()
+        line(left, "Offering publishes a temporary name. Applying changes ends all sessions.",
              "Quiet.TLabel", wraplength=310)
 
         self.tabs = ttk.Notebook(outer)
@@ -351,9 +487,8 @@ class Desktop:
         line(nearby, "Nearby computers", "Heading.TLabel")
         line(nearby, "Names are unverified. Confirm the full fingerprints before sharing.", "Quiet.TLabel", wraplength=465)
         self.peers = table(nearby, [("Computer", 140), ("Links", 140), ("Status", 105)], 4)
-        terms = row(nearby)
-        self.mib = field(terms, "Request MiB", 256)
-        self.seconds = field(terms, "Seconds", 600)
+        self.request_amount = MemoryControl(nearby, "Request MiB", 256, request=True, seconds=600)
+        self.mib, self.seconds = self.request_amount.value, self.request_amount.seconds
         modes = row(nearby)
         self.compute, self.adaptive = tk.BooleanVar(), tk.BooleanVar()
         ttk.Checkbutton(modes, text="Mini MoE v1 on both CPUs", variable=self.compute).pack(side="left")
@@ -375,14 +510,21 @@ class Desktop:
 
         people = self.pages[3]
         line(people, "Remembered and blocked computers", "Heading.TLabel", wraplength=450)
-        self.known = table(people, [("Fingerprint prefix", 200), ("State", 120)], 6)
+        self.known = table(people, [("Fingerprint prefix", 200), ("State", 175)], 5)
         self.known.bind("<<TreeviewSelect>>", self.show_identity)
         self.known_identity = line(people, style="Code.TLabel")
-        line(people, "Forgetting removes the local record. Both actions end sessions with that computer.",
+        self.access = line(people, wraplength=450)
+        line(people, "Revoke access removes the permission and ends this device’s incoming grant. "
+             "Block and Forget also end outgoing sessions.",
              "Quiet.TLabel", wraplength=450)
         actions = row(people)
+        self.revoke = button(actions, "Revoke access", lambda: self.try_action(
+            lambda: self.change_device("revokeAccess")))
+        self.revoke.state(["disabled"])
         for op in ("forget", "block"):
             button(actions, op.capitalize(), lambda name=op: self.try_action(lambda: self.change_device(name)))
+        self.retry = button(actions, "Retry saving", lambda: self.send(dict(op="retryAccess")))
+        self.retry.pack_forget()
 
     def try_action(self, fn):
         try:
@@ -397,16 +539,20 @@ class Desktop:
         self.link_address.configure(text=text)
 
     def toggle(self, _event=None):
+        if self.awaiting or self.ended or self.blocked:
+            return
         key = selected(self.links)
         if key:
             self.checked.symmetric_difference_update([key])
             self.links.set(key, "Use", "Yes" if key in self.checked else "—")
 
     def configure(self):
+        if self.awaiting or self.ended or self.blocked:
+            return
         if (self.browse.get() or self.offer.get()) and not self.checked:
             raise ValueError("Select a trusted link before enabling discovery or offers.")
         cmd = dict(op="configure", browse=self.browse.get(), offer=self.offer.get(),
-                   limit=number(self.limit.get(), 1024), links=sorted(self.checked))
+                   limit=number(self.limit.get(), MAX_MIB), links=sorted(self.checked))
         enabled = {link["id"] for link in self.state.get("links") or [] if link["enabled"]}
         if self.checked == enabled and all(self.state.get(k) == cmd[k] for k in ("browse", "offer", "limit")):
             return
@@ -416,7 +562,7 @@ class Desktop:
         if len(providers(self.state)) >= 8 or self.state.get("connecting"):
             raise ValueError("Wait for review or close one of the eight providers.")
         route = self.route.get() if self.route.current() > 0 else ""
-        cmd = dict(link=route, mib=number(self.mib.get(), 1024), seconds=number(self.seconds.get(), 600))
+        cmd = dict(link=route, mib=number(self.mib.get(), MAX_MIB), seconds=number(self.seconds.get(), 600))
         if self.compute.get():
             if cmd["mib"] < 16:
                 raise ValueError("This model needs at least 16 MiB.")
@@ -454,7 +600,7 @@ class Desktop:
         selected = self.selected_provider()
         self.outgoing.render(selected, self.state.get("limit", 0))
         if self.diagnostics is not None and self.diagnostics.winfo_exists():
-            self.diagnostics.render(self.state.get("hardware") or {}, selected, self.selection.current())
+            self.diagnostics.render(self.state.get("hardware") or {}, selected, self.selection.current(), self.budget)
 
     def schedule(self, key, goal):
         selected = self.selected_provider()
@@ -485,31 +631,93 @@ class Desktop:
     def show_identity(self, _event=None):
         key = selected(self.known)
         self.known_identity.configure(text=fingerprint(key) if key else "")
+        access = self.saved_permission(key)
+        self.access.configure(text=access_summary(access) if access else
+                              "No ongoing access." if key else "Select a device to review access.")
+        self.revoke.state(["!disabled" if access and not self.ended else "disabled"])
+
+    def saved_permission(self, key):
+        return next((p.get("access") for p in self.known_rows or []
+                     if p["fingerprint"] == key and not p["blocked"]), None)
 
     def change_device(self, op):
         key = selected(self.known)
         if not key:
             raise ValueError("Select a computer first.")
+        if op == "revokeAccess" and not self.saved_permission(key):
+            raise ValueError("Select a computer with ongoing access.")
         self.send(dict(op=op, fingerprint=key))
 
+    def approve(self, session, command):
+        # A modal confirmation can process new snapshots before it returns.
+        current = self.state.get("incoming") or {}
+        fields = ("id", "state", "fingerprint", "route", "known", "mib", "seconds", "workload", "adaptive")
+        if (self.blocked or current.get("state") != "pending" or command["id"] != current.get("id")
+                or any(current.get(key) != session.get(key) for key in fields)
+                or (command.get("remember") and (not self.state["persistent"] or self.access_error))):
+            raise ValueError("This request changed. Review the current request.")
+        if command["mib"] > min(self.state["limit"], self.budget.maximum):
+            raise ValueError("The memory budget changed. Review the current limit.")
+        self.send(command, grant=command["mib"])
+
     def reset(self):
-        self.config = None
         self.send({"op": "reset"})
 
+    def update_settings(self):
+        disabled = self.ended or self.awaiting or self.blocked or not self.state
+        for control in self.settings:
+            control.state(["disabled" if disabled else "!disabled"])
+
+    def clear_selection(self):
+        self.offer.set(False)
+        self.browse.set(False)
+        self.checked.clear()
+        for key in self.links.get_children():
+            self.links.set(key, "Use", "—")
+        self.route.configure(values=["Automatic"])
+        self.route.current(0)
+        self.clear_alert()
+        self.clear_alert = lambda: None
+        self.alert_id = None
+        self.incoming.render(None, 0)
+        self.tabs.tab(1, text="Pending")
+
+    def show_notice(self):
+        if self.access_error:
+            retry = " Open Devices → Retry saving." if self.state.get("retryAccess") else ""
+            text = self.access_error + retry
+        elif self.blocked:
+            text = self.blocked + " Sharing stopped. Reapply settings when ready."
+        else:
+            text = self.state.get("notice") or "Review and revoke saved permissions in Devices."
+        self.notice.configure(text=text, style="High.TLabel" if self.access_error else "Quiet.TLabel")
+
     def check(self, grant=0):
-        reason = self.guard.check(grant)
+        reason = self.guard.check(grant, self.budget.reserve) if grant else self.guard.check()
         if reason and not self.blocked:
             self.reset()
-        self.blocked = reason
-        if reason:
-            self.notice.configure(text=reason + " Sharing stopped. Reapply settings when ready.")
+        if self.blocked != reason and not self.ended:
+            self.blocked = reason
+            self.update_settings()
+            self.show_notice()
         return not reason
 
     def send(self, command, grant=0):
         if self.ended:
             return False
-        if command["op"] not in ("close", "reset", "block") and not self.check(grant):
+        op = command["op"]
+        if op not in ("close", "reset", "block", "forget", "revokeAccess", "retryAccess") and (
+                self.awaiting or not self.check(grant)):
             return False
+        if op in ("configure", "reset"):
+            self.config_id += 1
+            command = dict(command, configID=self.config_id)
+            self.awaiting = op
+            self.config = None
+            self.update_settings()
+            self.summary.configure(text="Stopping sharing…" if op == "reset" else "Applying settings…")
+            if op == "reset":
+                self.clear_selection()
         try:
             self.agent.send(command)
             return True
@@ -518,7 +726,26 @@ class Desktop:
             return False
 
     def render(self, state):
+        # A queued snapshot can predate a lock or Stop all, even after the
+        # guard has recovered. Only the matching child acknowledgement counts.
+        revision = state.get("configID", 0)
+        if self.ended or type(revision) is not int or revision != self.config_id:
+            return
+        if self.awaiting == "reset" and (state["offer"] or state["browse"] or
+                                         any(link["enabled"] for link in state["links"] or [])):
+            raise ValueError("The agent did not reset its settings.")
+        self.awaiting = ""
+        first = not self.state
         self.state = state
+        self.update_settings()
+        previous_error = self.access_error
+        self.access_error = state.get("accessError") or ""
+        if state.get("retryAccess"):
+            self.retry.pack(side="left", padx=(0, 6), pady=2)
+        else:
+            self.retry.pack_forget()
+        self.budget = Budget.read(state)
+        self.sharing.update_budget(self.budget)
         self.alias.configure(text=state["alias"])
         self.identity.configure(text=fingerprint(state["fingerprint"]))
         self.storage.configure(text="Saved device identity" if state["persistent"] else "Temporary identity for this launch")
@@ -532,7 +759,10 @@ class Desktop:
             self.config = config
             self.browse.set(state["browse"])
             self.offer.set(state["offer"])
-            self.limit.set(state["limit"])
+            limit = state["limit"]
+            if first and self.budget.maximum and not state["offer"]:
+                limit = min(limit, self.budget.maximum)
+            self.limit.set(limit)
             self.checked = {l["id"] for l in links if l["enabled"]}
             replace_rows(self.links, [(l["id"], (
                 "Yes" if l["enabled"] else "—", l["title"], l["port"] or "—")) for l in links])
@@ -546,10 +776,12 @@ class Desktop:
                 p["name"], ", ".join(p["links"] or []),
                 "Incompatible" if not p["compatible"] else "Available" if p["available"] else "Offline"
             )) for p in self.peer_rows])
-        if self.known_rows != (state["known"] or []):
+        if self.known_rows != (state["known"] or []) or previous_error != self.access_error:
             self.known_rows = state["known"] or []
             replace_rows(self.known, [(p["fingerprint"], (
-                p["fingerprint"][:20], "Blocked" if p["blocked"] else "Remembered"
+                p["fingerprint"][:20], "Blocked" if p["blocked"] else
+                "Suspended" if p.get("access") and self.access_error else
+                "Until revoked" if p.get("access") else "Remembered"
             )) for p in self.known_rows])
             self.show_identity()
         self.incoming.render(state["incoming"], state["limit"])
@@ -562,8 +794,7 @@ class Desktop:
             self.clear_alert()
             self.alert_id = next_id
             self.clear_alert = alert(self.root.winfo_id()) if next_id and not self.blocked else lambda: None
-        if not self.blocked:
-            self.notice.configure(text=state["notice"] or "Memory access always requires approval.")
+        self.show_notice()
 
     def watch(self):
         if not self.ended:
@@ -588,13 +819,18 @@ class Desktop:
 
     def failed(self):
         self.ended = True
-        self.clear_alert()
+        self.clear_selection()
+        self.update_settings()
         self.agent.close()
         self.summary.configure(text="Agent stopped")
-        self.notice.configure(text="The local agent stopped. Close and reopen Ramo.")
+        self.notice.configure(text=(self.access_error + " " if self.access_error else "")
+                              + "The local agent stopped. Close and reopen Ramo.")
         self.state = {"limit": 0}
+        self.budget = Budget()
+        self.sharing.update_budget(self.budget)
         self.selection.configure(values=[], state="disabled")
-        self.incoming.render(None, 0)
+        self.retry.pack_forget()
+        self.revoke.state(["disabled"])
         self.show_provider()
 
     def exit(self):
