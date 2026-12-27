@@ -1,0 +1,355 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	mdns "github.com/libp2p/zeroconf/v2"
+)
+
+const serviceType = "_ramo._tcp"
+
+type network struct {
+	listening string
+	iface     net.Interface
+	prefixes  []netip.Prefix
+	port      int
+}
+type route struct {
+	link   string
+	index  int
+	source netip.Addr
+	target netip.AddrPort
+	run    string
+}
+type candidate struct {
+	peerView
+	routes map[route]time.Time
+	last   time.Time
+}
+
+func alias(run string) string { return "Ramo " + run[:6] }
+func local(ip netip.Addr) bool {
+	return (ip.IsLinkLocalUnicast() || ip.IsPrivate()) && !ip.Is4In6()
+}
+func inventory() map[string]*network {
+	all, _ := net.Interfaces()
+	links := make(map[string]*network)
+	for _, n := range all {
+		if n.Flags&(net.FlagLoopback|net.FlagPointToPoint|net.FlagUp) != net.FlagUp || n.Index <= 0 {
+			continue
+		}
+		if runtime.GOOS == "darwin" && !strings.HasPrefix(n.Name, "en") && !strings.HasPrefix(n.Name, "bridge") {
+			continue
+		}
+		addrs, _ := n.Addrs()
+		l := &network{iface: n}
+		for _, v := range addrs {
+			p, e := netip.ParsePrefix(v.String())
+			if e == nil && p.Bits() > 0 && local(p.Addr()) {
+				l.prefixes = append(l.prefixes, p)
+			}
+		}
+		if len(l.prefixes) == 0 {
+			continue
+		}
+		slices.SortFunc(l.prefixes, func(x, y netip.Prefix) int { return x.Addr().Compare(y.Addr()) })
+		links[n.Name] = l
+	}
+	return links
+}
+
+func scoped(ip netip.Addr, link string) netip.Addr {
+	if ip.Is6() && ip.IsLinkLocalUnicast() {
+		return ip.WithZone(link)
+	}
+	return ip
+}
+func (n *network) find(ip netip.Addr, port int, run string) (route, bool) {
+	if !local(ip) || port <= 0 || port > 65535 || (ip.Zone() != "" && (!ip.IsLinkLocalUnicast() || ip.Zone() != n.iface.Name)) {
+		return route{}, false
+	}
+	ip = ip.WithZone("")
+	for _, p := range n.prefixes {
+		if p.Contains(ip) {
+			if ip.Is4() && p.Bits() <= 30 {
+				v := ip.As4()
+				mask := uint32(0xffffffff) >> p.Bits()
+				host := (uint32(v[0])<<24 | uint32(v[1])<<16 | uint32(v[2])<<8 | uint32(v[3])) & mask
+				if host == mask || host == 0 {
+					return route{}, false
+				}
+			}
+			id := n.iface.Name
+			return route{id, n.iface.Index, scoped(p.Addr(), id), netip.AddrPortFrom(scoped(ip, id), uint16(port)), run}, true
+		}
+	}
+	return route{}, false
+}
+func (r route) dial(ctx context.Context) (net.Conn, error) {
+	d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(r.source, 0))}
+	if r.index > 0 {
+		d.Control = func(_, _ string, raw syscall.RawConn) error {
+			var err error
+			if e := raw.Control(func(fd uintptr) { err = bindLink(fd, r.index, r.source.Is6()) }); e != nil {
+				return e
+			}
+			return err
+		}
+	}
+	return d.DialContext(ctx, "tcp", r.target.String())
+}
+
+func (a *agent) refreshLocked() {
+	next := inventory()
+	for id := range a.enabled {
+		old, n := a.links[id], next[id]
+		if old == nil || n == nil || old.iface.Index != n.iface.Index || !slices.Equal(old.prefixes, n.prefixes) {
+			a.resetLocked("Network changed. Select a trusted link again.")
+			break
+		}
+		n.port, n.listening = old.port, old.listening
+	}
+	a.links = next
+}
+func (a *agent) resetLocked(reason string) {
+	a.networkCancel()
+	if a.connecting != nil {
+		a.connecting()
+		a.connecting = nil
+	}
+	for _, l := range a.listeners {
+		l.Close()
+	}
+	a.listeners = nil
+	for _, l := range a.links {
+		l.port = 0
+		l.listening = ""
+	}
+	a.enabled = make(map[string]bool)
+	a.browse = false
+	a.offer = false
+	a.candidates = make(map[string]*candidate)
+	a.endLocked(a.in, reason)
+	a.endLocked(a.out, reason)
+	a.notice = reason
+}
+
+func (a *agent) configureLocked(c command) {
+	a.resetLocked("Network settings changed. Previous sessions ended.")
+	if c.Limit < 1 || c.Limit > 1024 {
+		return
+	}
+	a.limit = c.Limit
+	for _, id := range c.Links {
+		if a.links[id] != nil {
+			a.enabled[id] = true
+		}
+	}
+	if len(a.enabled) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.networkCancel = cancel
+	a.browse, a.offer, a.notice = c.Browse, c.Offer, ""
+	for id := range a.enabled {
+		n := *a.links[id]
+		if a.browse {
+			for _, v := range []mdns.IPType{mdns.IPv4, mdns.IPv6} {
+				if slices.ContainsFunc(n.prefixes, func(p netip.Prefix) bool { return p.Addr().Is4() == (v == mdns.IPv4) }) {
+					go a.browseOn(ctx, n, v)
+				}
+			}
+		}
+		if !a.offer {
+			continue
+		}
+		var ips []string
+		for _, p := range n.prefixes {
+			ip := scoped(p.Addr(), id)
+			addr := net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(n.port)))
+			l, e := net.ListenTCP("tcp", addr)
+			if e != nil {
+				continue
+			}
+			n.port = l.Addr().(*net.TCPAddr).Port
+			ips = append(ips, p.Addr().String())
+			a.listeners = append(a.listeners, l)
+			go a.listen(ctx, l, n)
+		}
+		a.links[id].port = n.port
+		if len(ips) > 0 {
+			a.links[id].listening = ips[0]
+		}
+		if len(ips) == 0 {
+			a.notice = "No listener on " + id + ". Check local network permission."
+			continue
+		}
+		go a.announce(ctx, n, ips)
+	}
+}
+func (a *agent) discoveryError(ctx context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() == nil {
+		a.notice = "Multicast unavailable. Check network permissions or enter the address manually."
+		a.changed()
+	}
+}
+func (a *agent) announce(ctx context.Context, n network, ips []string) {
+	srv, e := mdns.RegisterProxy(alias(a.run), serviceType, "local", n.port, "ramo-"+strings.ToLower(a.run), ips, []string{"v=2", "run=" + a.run}, []net.Interface{n.iface}, mdns.TTL(12))
+	if e != nil {
+		a.discoveryError(ctx)
+		return
+	}
+	<-ctx.Done()
+	srv.Shutdown()
+}
+func (a *agent) browseOn(ctx context.Context, n network, family mdns.IPType) {
+	// Renew the bounded browse window even when a library coalesces repeated replies.
+	for ctx.Err() == nil {
+		trial, stop := context.WithTimeout(ctx, 6*time.Second)
+		entries := make(chan *mdns.ServiceEntry, 32)
+		done := make(chan error, 1)
+		go func() {
+			done <- mdns.Browse(trial, serviceType, "local", entries, mdns.SelectIPTraffic(family), mdns.SelectIfaces([]net.Interface{n.iface}))
+		}()
+	read:
+		for {
+			select {
+			case v, ok := <-entries:
+				if !ok {
+					entries = nil
+					continue
+				}
+				a.mu.Lock()
+				if ctx.Err() == nil {
+					a.recordLocked(n, v)
+				}
+				a.mu.Unlock()
+			case err := <-done:
+				if err != nil && trial.Err() == nil {
+					stop()
+					a.discoveryError(ctx)
+					return
+				}
+				break read
+			}
+		}
+		stop()
+	}
+}
+
+func (a *agent) recordLocked(n network, v *mdns.ServiceEntry) {
+	var run, version string
+	for _, s := range v.Text {
+		if strings.HasPrefix(s, "run=") {
+			run = strings.TrimPrefix(s, "run=")
+		}
+		if strings.HasPrefix(s, "v=") {
+			version = strings.TrimPrefix(s, "v=")
+		}
+	}
+	if run == a.run || !validID(run, 32) || version != "2" {
+		return
+	}
+	for _, ip := range append(slices.Clone(v.AddrIPv4), v.AddrIPv6...) {
+		address, err := netip.ParseAddr(ip.String())
+		if err != nil {
+			continue
+		}
+		r, ok := n.find(address, v.Port, run)
+		if !ok {
+			continue
+		}
+		p := a.candidates[run]
+		if p == nil {
+			if len(a.candidates) >= 64 {
+				return
+			}
+			p = &candidate{peerView: peerView{Id: run, Name: alias(run), Compatible: true}, routes: make(map[route]time.Time)}
+			a.candidates[run] = p
+		}
+		if _, ok := p.routes[r]; !ok && len(p.routes) >= 16 {
+			continue
+		}
+		p.last = time.Now()
+		p.routes[r] = p.last.Add(13 * time.Second)
+		a.changed()
+	}
+}
+func (a *agent) routesLocked(c command) []route {
+	if c.Op == "manual" {
+		n := a.links[c.Link]
+		ip, e := netip.ParseAddr(c.Address)
+		if !a.enabled[c.Link] || n == nil || e != nil {
+			return nil
+		}
+		r, ok := n.find(ip, c.Port, "")
+		if !ok {
+			return nil
+		}
+		for _, v := range a.links {
+			for _, p := range v.prefixes {
+				if p.Addr() == ip.WithZone("") {
+					return nil
+				}
+			}
+		}
+		return []route{r}
+	}
+	p := a.candidates[c.Peer]
+	if !a.browse || p == nil {
+		return nil
+	}
+	var list []route
+	for r, expires := range p.routes {
+		if time.Now().Before(expires) && a.enabled[r.link] && (c.Link == "" || r.link == c.Link) {
+			list = append(list, r)
+		}
+	}
+	slices.SortFunc(list, func(x, y route) int { return x.target.Compare(y.target) })
+	return list
+}
+
+func (a *agent) listen(ctx context.Context, l net.Listener, n network) {
+	for {
+		c, e := l.Accept()
+		if e != nil {
+			return
+		}
+		addr := c.RemoteAddr().(*net.TCPAddr).AddrPort()
+		if _, ok := n.find(addr.Addr(), int(addr.Port()), ""); !ok {
+			c.Close()
+			continue
+		}
+		select {
+		case a.slots <- struct{}{}:
+			go func() { defer func() { <-a.slots }(); a.serve(ctx, c, n.iface.Name) }()
+		default:
+			c.Close()
+		}
+	}
+}
+
+func (n *network) displayAddress() string {
+	if n.listening != "" {
+		return n.listening
+	}
+	return n.prefixes[0].Addr().String()
+}
+func (n *network) title() string {
+	if runtime.GOOS == "linux" && strings.HasPrefix(n.iface.Name, "wl") {
+		return "Wi-Fi · " + n.iface.Name
+	}
+	if strings.HasPrefix(n.iface.Name, "bridge") {
+		return "Wired bridge · " + n.iface.Name
+	}
+	return n.iface.Name
+}

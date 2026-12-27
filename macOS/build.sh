@@ -2,6 +2,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 sh macOS/sparkle.sh
+cargo build --offline --locked --release --bin ramo-worker
+(cd agent && go mod download && go mod verify && go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" -o ../dist/ramo-agent .)
+python3 agent/licenses.py
 sparkle=dist/dependencies/Sparkle
 stage=$(mktemp -d dist/ramo-build.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
@@ -10,6 +13,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resourc
 ditto --noextattr --norsrc "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 cp LICENSE "$app/Contents/Resources/Ramo-LICENSE.txt"
+cp dist/THIRD_PARTY.txt "$app/Contents/Resources/"
+cp dist/ramo-agent "$app/Contents/MacOS/"
+cp "${CARGO_TARGET_DIR:-target}/release/ramo-worker" "$app/Contents/MacOS/"
+for helper in ramo-agent ramo-worker; do
+    codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$helper"
+done
 plutil -lint macOS/Info.plist
 cp macOS/Info.plist "$app/Contents/Info.plist"
 xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \

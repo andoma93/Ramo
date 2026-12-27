@@ -1,23 +1,17 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--wifi" ]; }; then
-    echo "Usage: sh macOS/test.sh [--wifi]" >&2
+if [ "$#" -ne 0 ]; then
+    echo "Usage: sh macOS/test.sh" >&2
     exit 2
 fi
 mkdir -p dist
 stage=$(mktemp -d dist/ramo-tests.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
-build_test() {
-    xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx14.0" \
-        -warnings-as-errors "$@" -o "$stage/test"
-}
-build_test macOS/Sources/Directory.swift macOS/Tests/DirectoryTests.swift
+xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx14.0" \
+    -warnings-as-errors macOS/Sources/AgentBridge.swift macOS/Sources/MacSafety.swift \
+    macOS/Sources/DiscoveryModel.swift macOS/Sources/NearbyView.swift macOS/Sources/Sessions.swift \
+    macOS/Tests/ModelTests.swift -o "$stage/test"
+# Only this temporary sibling can be launched by the bridge test.
+cp "$stage/test" "$stage/ramo-agent"
 "$stage/test"
-build_test macOS/Sources/LocalLink.swift macOS/Tests/LocalLinkTests.swift
-"$stage/test"
-if [ "$#" -eq 1 ]; then
-    build_test macOS/Sources/Directory.swift macOS/Sources/LocalLink.swift \
-        macOS/Sources/DiscoveryModel.swift macOS/Tests/WiFiSmoke.swift
-    "$stage/test" --wifi
-fi

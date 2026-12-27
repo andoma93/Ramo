@@ -7,3 +7,9 @@ description = "Peer-owned memory leases and an offline two-peer simulator"
 
 [lib]
 path = "src/lib.rs"
+
+[[bin]]
+name = "ramo-worker"
+path = "src/worker.rs"
+# The worker is tested as a child process in tests/worker.rs.
+test = false

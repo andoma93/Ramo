@@ -1,0 +1,340 @@
+import SwiftUI
+
+private struct Fingerprint: View {
+    let title: String
+    let value: String
+
+    private var grouped: String {
+        let chunks = stride(from: 0, to: value.count, by: 4).map { String(value.dropFirst($0).prefix(4)) }
+        return chunks.prefix(8).joined(separator: " ") + "\n" + chunks.dropFirst(8).joined(separator: " ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            Text(verbatim: grouped).font(.system(.body, design: .monospaced))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct Limits: View {
+    @Binding var mib: String
+    @Binding var seconds: String
+    let maxMiB, maxSeconds: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Memory")
+            TextField("MiB", text: $mib).frame(width: 60).accessibilityLabel("Memory in MiB")
+            Text("MiB")
+            Spacer()
+            Text("Duration")
+            TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
+            Text("sec")
+        }
+        Text("Up to \(maxMiB) MiB for \(maxSeconds) seconds.")
+            .font(.callout).foregroundStyle(.secondary)
+    }
+}
+
+private extension String {
+    func within(_ maximum: Int) -> Int? {
+        guard utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(self), n > 0, n <= maximum else { return nil }
+        return n
+    }
+}
+
+@MainActor
+struct SessionCard: View {
+    @ObservedObject var model: DiscoveryModel
+    let session: Session
+    let incoming: Bool
+    @State private var compared = false
+    @State private var mib: String
+    @State private var seconds: String
+
+    init(model: DiscoveryModel, session: Session, incoming: Bool) {
+        self.model = model
+        self.session = session
+        self.incoming = incoming
+        _mib = State(initialValue: String(min(session.mib, model.snapshot?.limit ?? 0)))
+        _seconds = State(initialValue: String(session.seconds))
+    }
+
+    private var pending: Bool { incoming && session.state == "pending" }
+    private var verify: Bool { !incoming && session.state == "verify" }
+    private var granted: Bool { ["active", "testing"].contains(session.state) }
+    private var title: String {
+        switch session.state {
+        case "pending": "Pending · Incoming request"
+        case "verify": "Review this computer"
+        case "waiting": incoming ? "Waiting for acceptance" : "Waiting for approval"
+        case "offer": incoming ? "Waiting for acceptance" : "Review reduced offer"
+        case "active", "testing": incoming ? "Sharing now" : "Borrowing now"
+        default: "Connecting…"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label(title, systemImage: incoming ? "arrow.up.right" : "arrow.down.left")
+                    .font(.headline).foregroundStyle(.teal)
+                Spacer()
+                Text("\(session.remaining) sec left").monospacedDigit().foregroundStyle(.secondary)
+            }
+            Text("\(session.mib) MiB · \(session.seconds) seconds · \(model.label(session.route))")
+                .fontWeight(.medium)
+            if !session.reason.isEmpty {
+                Text(verbatim: session.reason).textSelection(.enabled).font(.callout).foregroundStyle(.secondary)
+            }
+            if !session.known && (pending || verify || session.state == "waiting") {
+                Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
+                Fingerprint(title: "Other computer", value: session.fingerprint)
+                if verify || pending {
+                    Text("Open Fingerprint & devices on the other computer. Match every group in Other computer above to its own fingerprint.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Toggle("I compared the full fingerprint on both screens.", isOn: $compared)
+                        .toggleStyle(.checkbox)
+                } else {
+                    Text("Keep this screen visible for the other owner to compare fingerprints.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                DisclosureGroup(session.known ? "Remembered device" : "Connection fingerprints") {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
+                        Fingerprint(title: "Other computer", value: session.fingerprint)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+                }
+            }
+            if granted {
+                Text("\(session.used) bytes in use · \(session.mib) MiB reserved")
+                    .monospacedDigit().font(.callout)
+                if session.state == "testing" {
+                    ProgressView("Testing memory · \(session.progress)%", value: Double(session.progress), total: 100)
+                }
+                if !session.result.isEmpty {
+                    Text(verbatim: session.result).textSelection(.enabled)
+                }
+            }
+            if pending {
+                Limits(mib: $mib, seconds: $seconds,
+                       maxMiB: min(session.mib, model.snapshot?.limit ?? 0), maxSeconds: session.seconds)
+            }
+            Divider()
+            actions
+        }
+        .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(pending ? Color.teal : Color.secondary.opacity(0.2)))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var actions: some View {
+        let amount = mib.within(min(session.mib, model.snapshot?.limit ?? 0))
+        let duration = seconds.within(session.seconds)
+        let reduced = amount != session.mib || duration != session.seconds
+        let mustCompare = !session.known && !compared
+        return HStack {
+            if !session.fingerprint.isEmpty {
+                Button("Block", role: .destructive) { model.block(session.fingerprint) }
+                    .help("Block this fingerprint and end its sessions")
+            }
+            Spacer()
+            if granted {
+                Button(incoming ? "Stop sharing" : "Stop borrowing") { model.close(session) }
+                if !incoming {
+                    Button("Test memory") { model.test(session) }
+                        .buttonStyle(.borderedProminent).disabled(session.state != "active")
+                        .help("Write, read and verify synthetic data across this grant")
+                }
+            } else {
+                Button(pending || session.state == "offer" ? "Decline" : "Cancel") { model.close(session) }
+                if pending {
+                    Button(reduced ? "Offer less" : "Allow once") {
+                        if let amount, let duration {
+                            model.allow(session, mib: amount, seconds: duration, compared: compared)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(amount == nil || duration == nil || mustCompare || model.pending == nil)
+                } else if verify {
+                    Button("Confirm & request") { model.confirm(session, compared: compared) }
+                        .buttonStyle(.borderedProminent).disabled(mustCompare)
+                } else if !incoming && session.state == "offer" {
+                    Button("Accept offer") { model.accept(session) }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+struct DevicesSheet: View {
+    @ObservedObject var model: DiscoveryModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Fingerprint & devices").font(.title2.bold())
+            Fingerprint(title: model.alias, value: model.snapshot?.fingerprint ?? "")
+            Text("Compare every group on the other screen. Remembered computers still need permission each time.")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+            Divider()
+            if let devices = model.snapshot?.known, !devices.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(devices) { device in
+                            Fingerprint(title: device.blocked ? "Blocked" : "Remembered", value: device.fingerprint)
+                            HStack {
+                                if !device.blocked {
+                                    Button("Block", role: .destructive) { model.block(device.fingerprint) }
+                                }
+                                Button(device.blocked ? "Forget & unblock" : "Forget device") {
+                                    model.forget(device.fingerprint)
+                                }
+                            }
+                            Divider()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 200)
+                Text("Blocking or forgetting a computer ends its sessions.")
+                    .foregroundStyle(.secondary).font(.callout)
+            } else {
+                Text("No saved devices.").foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24).frame(width: 460)
+    }
+}
+
+@MainActor
+struct QuotaSheet: View {
+    @ObservedObject var model: DiscoveryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var mib: String
+
+    init(model: DiscoveryModel) {
+        self.model = model
+        _mib = State(initialValue: String(model.snapshot?.limit ?? 1024))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Sharing limit").font(.title2.bold())
+            Text("Choose 1–1,024 MiB. Ramo checks for an additional 256 MiB of headroom before approval.")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("Sharing limit in MiB", text: $mib).frame(width: 80)
+                Text("MiB")
+            }
+            if model.hasSessions { Text("Changing this limit ends both sessions.") }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save limit") {
+                    if let amount = mib.within(1024) { model.setLimit(amount); dismiss() }
+                }
+                .disabled(mib.within(1024) == nil || !model.ready)
+            }
+        }
+        .padding(24).frame(width: 360)
+    }
+}
+
+@MainActor
+struct RequestSheet: View {
+    @ObservedObject var model: DiscoveryModel
+    let peer: PeerInfo?
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: String
+    @State private var address = ""
+    @State private var port = ""
+    @State private var mib = "256"
+    @State private var seconds = "600"
+
+    init(model: DiscoveryModel, peer: PeerInfo?) {
+        self.model = model
+        self.peer = peer
+        _selected = State(initialValue: peer == nil ? (model.enabled.first?.id ?? "") : "")
+    }
+
+    private var links: [LinkInfo] {
+        guard let peer else { return model.enabled }
+        guard let live = model.peers.first(where: { $0.id == peer.id && $0.available && $0.compatible }) else { return [] }
+        return model.enabled.filter { live.links.contains($0.id) }
+    }
+    private var ip: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validIP: Bool { DiscoveryModel.numeric(ip, on: selected) }
+    private var canRequest: Bool {
+        guard model.canRequest, !links.isEmpty, mib.within(1024) != nil, seconds.within(600) != nil else { return false }
+        let hasLink = links.contains { $0.id == selected }
+        if peer != nil { return selected.isEmpty || hasLink }
+        return hasLink && validIP && port.within(65535) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(peer?.name ?? "Enter address").font(.title2.bold())
+            Text(peer == nil ? "Enter the IP address and port shown by Ramo on the other computer." :
+                    "Names are unverified. Review the computer’s fingerprint before sending a request.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
+                GridRow {
+                    Text("Network")
+                    Picker("Network", selection: $selected) {
+                        if peer != nil { Text("Automatic").tag("") }
+                        ForEach(links) { link in Text(verbatim: model.label(link.id)).tag(link.id) }
+                        if !links.contains(where: { $0.id == selected }) && (!selected.isEmpty || peer == nil) {
+                            Text("Choose a network").tag(selected)
+                        }
+                    }
+                    .labelsHidden().disabled(links.isEmpty)
+                }
+                if peer == nil {
+                    GridRow {
+                        Text("IP address")
+                        TextField("IPv4 or IPv6", text: $address).accessibilityLabel("IP address")
+                    }
+                    GridRow {
+                        Text("Port")
+                        TextField("1–65535", text: $port).accessibilityLabel("Port")
+                    }
+                }
+            }
+            if links.isEmpty {
+                Text("There is no active connection to this computer.")
+            } else if !ip.isEmpty && !validIP {
+                Text("Enter a numeric local address. An IPv6 zone must match the selected network.")
+            } else if !port.isEmpty && port.within(65535) == nil {
+                Text("Enter a port between 1 and 65535.")
+            }
+            Divider()
+            Limits(mib: $mib, seconds: $seconds, maxMiB: 1024, maxSeconds: 600)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Review connection") {
+                    guard canRequest, let amount = mib.within(1024), let duration = seconds.within(600) else { return }
+                    if let peer {
+                        model.request(peer.id, link: selected, mib: amount, seconds: duration)
+                    } else if let number = port.within(65535) {
+                        model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration)
+                    }
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction).disabled(!canRequest)
+            }
+        }
+        .padding(24).frame(width: 440)
+    }
+}

@@ -1,0 +1,36 @@
+# Desktop validation
+
+Run on a trusted network with synthetic data. Differentiate same-host socket tests from two-computer results. No result here measures AI throughput.
+
+| Configuration | Evidence | Still required |
+| --- | --- | --- |
+| macOS, one Apple silicon Mac | Rust worker, two loopback TLS peers, Swift model and subprocess bridge. Two temporary identities also discovered each other on the Wi-Fi interface and verified a 1 MiB block on the same host. | Clean installation, local alert delivery, real lock, sleep and pressure |
+| macOS to macOS | Direct peer protocol implemented | Two physical Macs on Wi-Fi, Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
+| Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
+| Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
+| IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
+| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+
+## Run the checks
+
+From the repository root, use stable Rust and Go 1.26 or later. Download Go modules once before going offline. The desktop integration tests require the release worker. Omitting `RAMO_WORKER` skips those tests. See [the workflow](.github/workflows/desktop.yml) for Windows paths.
+
+```sh
+cargo test --locked --offline
+cargo build --release --locked --offline --bin ramo-worker
+export RAMO_WORKER="$PWD/target/release/ramo-worker"
+(cd agent && go mod download && go mod verify && go vet ./... && go test -count=1 -v ./...)
+```
+
+On macOS run `sh macOS/test.sh` too. On a trusted link only, set `RAMO_TEST_LINK` to its local interface name and repeat the Go tests. The opt-in test offers two temporary peers for a short time and accepts only its own verified test identities. Use `go test -race -count=1 ./...` in `agent` for race detection with a supported native compiler.
+
+The integration suite transfers 256 MiB over TLS and compares every byte. It checks read-before-commit, one byte over quota, closing twice, interrupted writes, worker loss, reduced offers, changed certificates, stale consent, forgetting, blocking and independent revocation. When the live payload falls to zero the test also checks that the original large worker exited. Observe the worker separately in the operating system's process monitor. A process allocator may keep freed pages resident until exit.
+
+## Physical run sheet
+
+1. Install the same build on both machines. Disconnect internet access while preserving the local link. Start with discovery and offering off.
+2. Follow the [demo](README.md#desktop-demo). Decline once. Ignore a second request for 60 seconds. Check that the old notification cannot approve a new one. Check blocked and forgotten identities. Repeat with notifications disabled.
+3. Try a reduced offer, then 256 MiB for 600 seconds. Compare the full fingerprints both ways. Record the selected link, probe results, elapsed time, verified bytes and resident memory before, during and after release. Repeat with each link forced and with two links enabled.
+4. Grant access in both directions. Stop one transfer partway through and verify the other direction still works. Reconnect and confirm that a fresh request is required.
+5. Test cancellation, unplug, lock, sleep, wake and pressure separately. Confirm release within 15 seconds of detected loss. A reset may stop both directions. No setting should silently restore a grant.
+6. Repeat in reverse and with manual IPv4 and scoped IPv6 entry. Record OS, app version, link type, requested and final limits, success or failure, and time to release. Exclude machine names, user paths, addresses, fingerprints and payloads from shared reports.

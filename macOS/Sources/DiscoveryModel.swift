@@ -1,378 +1,272 @@
 import Combine
+import Darwin
 import Foundation
-import Network
 
-/// Local Bonjour discovery only. No memory API or trust decision is reachable here.
 @MainActor
 final class DiscoveryModel: ObservableObject {
-    static let serviceType = "_ramo._tcp"
-    let alias: String
-    private let runID: String
-    @Published private(set) var browsing = false
-    @Published private(set) var offering = false
-    @Published private(set) var networks: [LinkInfo] = []
-    @Published private(set) var peers: [PeerInfo] = []
-    @Published private(set) var notice: String?
-    @Published private(set) var manualStatus: String?
+    @Published private(set) var snapshot: Snapshot?
+    @Published private(set) var resetting = false
+    @Published private(set) var pressure = false
+    @Published private(set) var idle = false
+    @Published private(set) var review = 0
+    @Published var notificationWarning = false
+    @Published private var message = ""
 
-    private var directory: PeerDirectory
-    private let monitor = NWPathMonitor()
-    private var links: [LocalLink] = []
-    private var selected = Set<String>()
-    private var initialized = false
-    private var browsers: [String: NWBrowser] = [:]
-    private var listeners: [String: NWListener] = [:]
-    private var registered = Set<String>()
-    private var snapshots: [String: Set<NWBrowser.Result>] = [:]
-    private var messages: [String: String] = [:]
-    @Published private(set) var checkingAddress = false
-    private var pending: NWConnection? {
-        didSet { checkingAddress = pending != nil }
-    }
-    private var manualLink: String?
-    private var manualDeadline: TimeInterval?
-    private var timer: Timer?
-    private let diagnostics: Bool
-    private var previousSummary = ""
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private let agent: AgentConnection
+    private let canApprove: @MainActor () -> Bool
+    private let availableMiB: () -> Int
+    private var events: DesktopEvents?
+    private var started = false
+    private var wifiTest = false
+    private var lastSnapshotTime = 0.0
+    private var confirmed: Session?
+    private var interfaceNames: [String: String] = [:]
 
-    init(diagnostics: Bool = false) {
-        let id = UUID().uuidString
-        runID = id
-        alias = "Ramo " + id.prefix(6)
-        directory = PeerDirectory(ownID: id)
-        self.diagnostics = diagnostics
+    init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
+         availableMiB: @escaping () -> Int = { MacSafety.availableMiB }) {
+        self.agent = agent ?? AgentBridge()
+        self.canApprove = canApprove
+        self.availableMiB = availableMiB
     }
 
-    private func log(_ text: String) {
-        if diagnostics {
-            FileHandle.standardOutput.write(Data((text + "\n").utf8))
-        }
+    var alias: String { snapshot?.alias ?? "Ramo" }
+    var browsing: Bool { snapshot?.browse == true }
+    var offering: Bool { snapshot?.offer == true }
+    var networks: [LinkInfo] { snapshot?.links ?? [] }
+    var enabled: [LinkInfo] { networks.filter { $0.enabled && !$0.address.isEmpty } }
+    var peers: [PeerInfo] { snapshot?.peers ?? [] }
+    var hasSessions: Bool { snapshot?.incoming != nil || snapshot?.outgoing != nil }
+    var ready: Bool { started && snapshot != nil && !resetting && !pressure }
+    var canRequest: Bool { ready && !enabled.isEmpty && snapshot?.outgoing == nil && snapshot?.connecting != true }
+    var notice: String { message.isEmpty ? (snapshot?.notice ?? "") : message }
+    var pending: Session? {
+        guard ready, let request = snapshot?.incoming, request.state == "pending", validTime(request) else { return nil }
+        return request
     }
 
-    func start(wifiTest: Bool = false) {
-        log("Session \(alias)")
-        monitor.pathUpdateHandler = { [weak self] path in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.update(path, wifiTest: wifiTest)
-            }
+    func label(_ id: String) -> String {
+        if let name = interfaceNames[id] { return "\(name) · \(id)" }
+        return networks.first { $0.id == id }?.title ?? id
+    }
+
+    func isWiFi(_ id: String) -> Bool { interfaceNames[id] == "Wi-Fi" }
+
+    func start(wifiTest: Bool = false, monitorSystem: Bool = true) {
+        guard !started else { return }
+        started = true
+        self.wifiTest = wifiTest
+        if monitorSystem {
+            events = DesktopEvents()
+            events?.start(self)
         }
-        monitor.start(queue: .main)
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if let deadline = self.manualDeadline, self.now >= deadline { self.clearManual() }
-                // Reconcile the current local snapshot even if macOS coalesces
-                // callbacks while the window is inactive. This sends no queries.
-                for (id, browser) in self.browsers where browser.state == .ready {
-                    self.consume(browser.browseResults, on: id)
-                }
-                self.directory.prune(now: self.now)
-                self.showPeers()
-            }
-        }
+        do {
+            try agent.start { [weak self] value in self?.receive(value) }
+        } catch { receive(nil) }
     }
 
     func stop() {
-        monitor.cancel()
-        timer?.invalidate()
-        clearManual()
-        for id in Set(browsers.keys).union(listeners.keys) {
-            stopBrowser(id)
-            stopOffer(id)
-        }
+        guard started else { return }
+        started = false
+        events?.stop()
+        events = nil
+        agent.stop()
+        snapshot = nil
+        idle = true
     }
 
-    func setBrowsing(_ on: Bool) {
-        browsing = on
-        synchronize()
-    }
-
-    func setOffering(_ on: Bool) {
-        offering = on
-        synchronize()
-    }
-
-    func setEnabled(_ id: String, _ on: Bool) {
-        if on { selected.insert(id) } else { selected.remove(id) }
-        synchronize()
-    }
-
-    func refresh() {
-        for id in Set(browsers.keys).union(listeners.keys) {
-            stopBrowser(id)
-            stopOffer(id)
-        }
-        messages.removeAll()
-        update(monitor.currentPath, wifiTest: false)
-    }
-
-    private func update(_ path: NWPath, wifiTest: Bool) {
-        let next = LocalLink.inventory(path)
-        for old in links {
-            let current = next.first { $0.id == old.id }
-            if current?.interface?.index != old.interface?.index {
-                stopBrowser(old.id)
-                stopOffer(old.id)
-                if old.id == manualLink { clearManual() }
-                // Do not automatically publish after an interface goes away.
-                selected.remove(old.id)
-            }
-        }
-        links = next
-        if !initialized, let wifi = links.first(where: { $0.wifi && $0.interface != nil }) {
-            initialized = true
-            selected.insert(wifi.id)
-            if wifiTest {
-                browsing = true
-                offering = true
-            }
-        }
-        synchronize()
-    }
-
-    private func synchronize() {
-        let enabled = links.filter { selected.contains($0.id) && $0.interface != nil }
-        let ids = Set(enabled.map(\.id))
-        for id in Array(browsers.keys) where !browsing || !ids.contains(id) { stopBrowser(id) }
-        for id in Array(listeners.keys) where !offering || !ids.contains(id) { stopOffer(id) }
-        if let id = manualLink, !ids.contains(id) { clearManual() }
-        if ids.isEmpty {
-            offering = false
-            browsing = false
-        }
-        for link in enabled {
-            guard let interface = link.interface else { continue }
-            if browsing && browsers[link.id] == nil { browse(link, interface) }
-            if offering && listeners[link.id] == nil { publish(link, interface) }
-        }
-        render()
-    }
-
-    private func stopBrowser(_ id: String) {
-        browsers.removeValue(forKey: id)?.cancel()
-        snapshots.removeValue(forKey: id)
-        directory.remove(on: id, now: now)
-        messages.removeValue(forKey: "browse-" + id)
-    }
-
-    private func stopOffer(_ id: String) {
-        listeners.removeValue(forKey: id)?.cancel()
-        registered.remove(id)
-        messages.removeValue(forKey: "offer-" + id)
-    }
-
-    private func showPeers() {
-        let snapshot = directory.peers
-        if peers != snapshot { peers = snapshot }
-        let active = snapshot.filter { $0.available && $0.compatible }
-        // Log only a well-formed temporary alias, never a free-form service name.
-        let labels = active.map { peer in
-            peer.name == "Ramo " + peer.id.prefix(6) ? peer.name : "Other instance"
-        }.joined(separator: ", ")
-        let summary = "Available \(active.count) [\(labels)]"
-        if summary != previousSummary {
-            previousSummary = summary
-            log(summary)
-        }
-    }
-
-    private func render() {
-        notice = messages.values.sorted().first
-        networks = links.map { link in
-            let id = link.id
-            let isEnabled = selected.contains(id)
-            let available = link.interface != nil
-            var details: [String] = []
-            if !available {
-                details.append("No active IP link")
-            } else if !isEnabled {
-                details.append("Not selected")
-            } else {
-                if let browser = browsers[id] {
-                    details.append(browser.state == .ready ? "Browsing" : "Browser paused")
-                }
-                if let listener = listeners[id] {
-                    if registered.contains(id), let port = listener.port {
-                        details.append("Port \(port.rawValue)")
-                        if let address = LocalLink.addressLabel(on: id) { details.append(address) }
-                    } else { details.append(messages["offer-" + id] == nil ? "Starting offer" : "Unconfirmed") }
-                }
-                if details.isEmpty { details.append("Ready") }
-            }
-            return LinkInfo(id: id, title: link.title, symbol: link.wifi ? "wifi" : "cable.connector",
-                            enabled: isEnabled, available: available, detail: details.joined(separator: " · "))
-        }
-        showPeers()
-    }
-
-    private func message(for error: NWError, on title: String) -> String {
-        if case .dns(let code) = error, code == -65570 {
-            return "Allow Ramo in System Settings → Privacy & Security → Local Network, then refresh."
-        }
-        return "\(title) discovery is unavailable. Check Local Network permission and the link, then refresh."
-    }
-
-    private func browse(_ link: LocalLink, _ interface: NWInterface) {
-        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."),
-                                using: LocalLink.parameters(on: interface))
-        let id = link.id
-        browsers[id] = browser
-        browser.stateUpdateHandler = { [weak self, weak browser] state in
-            DispatchQueue.main.async {
-                guard let self, let browser, self.browsers[id] === browser else { return }
-                let key = "browse-" + id
-                switch state {
-                case .ready:
-                    self.messages.removeValue(forKey: key)
-                    self.log("Browser ready on \(link.title)")
-                case .waiting(let error), .failed(let error):
-                    self.messages[key] = self.message(for: error, on: link.title)
-                    self.log("Browser paused on \(link.title) \(error)")
-                    self.snapshots.removeValue(forKey: id)
-                    self.directory.remove(on: id, now: self.now)
-                default: break
-                }
-                self.render()
-            }
-        }
-        browser.browseResultsChangedHandler = { [weak self, weak browser] _, _ in
-            DispatchQueue.main.async {
-                guard let self, let browser, self.browsers[id] === browser, browser.state == .ready else { return }
-                self.consume(browser.browseResults, on: id)
-                self.showPeers()
-            }
-        }
-        browser.start(queue: .main)
-    }
-
-    private func consume(_ results: Set<NWBrowser.Result>, on id: String) {
-        guard snapshots[id] != results, let link = links.first(where: { $0.id == id }),
-              let interface = link.interface else { return }
-        snapshots[id] = results
-        let records = results.compactMap { result -> Advertisement? in
-            guard result.interfaces.contains(where: { $0.index == interface.index }),
-                  case .service(let name, _, _, _) = result.endpoint,
-                  case .bonjour(let txt) = result.metadata, let session = txt["run"] else { return nil }
-            return Advertisement(name: name, runID: session, version: txt["v"] ?? "")
-        }
-        log("Bonjour on \(link.title) · \(results.count) result(s), \(records.count) scoped record(s)")
-        directory.replace(on: id, title: link.title, with: records, now: now)
-    }
-
-    private func publish(_ link: LocalLink, _ interface: NWInterface) {
-        let id = link.id
-        let key = "offer-" + id
-        do {
-            let listener = try NWListener(using: LocalLink.parameters(on: interface))
-            listeners[id] = listener
-            let txt = NWTXTRecord(["run": runID, "v": "1"])
-            listener.service = .init(name: alias, type: Self.serviceType, domain: "local.", txtRecord: txt)
-            listener.stateUpdateHandler = { [weak self, weak listener] state in
-                DispatchQueue.main.async {
-                    guard let self, let listener, self.listeners[id] === listener else { return }
-                    switch state {
-                    case .ready:
-                        self.messages.removeValue(forKey: key)
-                        self.log("Listener ready on \(link.title)")
-                    case .waiting(let error), .failed(let error):
-                        self.registered.remove(id)
-                        self.messages[key] = self.message(for: error, on: link.title)
-                        self.log("Listener paused on \(link.title) \(error)")
-                    default: break
-                    }
-                    self.render()
-                }
-            }
-            listener.serviceRegistrationUpdateHandler = { [weak self, weak listener] change in
-                DispatchQueue.main.async {
-                    guard let self, let listener, self.listeners[id] === listener else { return }
-                    switch change {
-                    case .add:
-                        self.registered.insert(id)
-                        self.messages.removeValue(forKey: key)
-                        self.log("Bonjour published on \(link.title)")
-                    case .remove: self.registered.remove(id)
-                    @unknown default: break
-                    }
-                    self.render()
-                }
-            }
-            // One fixed-size greeting and EOF. No incoming commands, files,
-            // identity material, or memory operations are accepted.
-            let greeting = Data(("RAMO/1 " + runID).utf8)
-            listener.newConnectionHandler = { [weak self, weak listener] connection in
-                DispatchQueue.main.async {
-                    guard let self, let listener, self.listeners[id] === listener else {
-                        connection.cancel()
-                        return
-                    }
-                    connection.start(queue: .main)
-                    connection.send(content: greeting, contentContext: .finalMessage, isComplete: true,
-                                    completion: .contentProcessed { _ in connection.cancel() })
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { connection.cancel() }
-                }
-            }
-            listener.start(queue: .main)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak listener] in
-                guard let self, let listener, self.listeners[id] === listener,
-                      !self.registered.contains(id), self.messages[key] == nil else { return }
-                self.messages[key] = "Bonjour has not confirmed the offer. Check Local Network permission for Ramo, then refresh."
-                self.render()
-            }
-        } catch {
-            messages[key] = "Could not start the offer on \(link.title). Refresh to retry."
-        }
-    }
-
-    private func clearManual() {
-        pending?.cancel()
-        pending = nil
-        manualLink = nil
-        manualDeadline = nil
-        manualStatus = nil
-        directory.remove(on: "manual", now: now)
-    }
-
-    func checkAddress(_ address: String, port: UInt16, on id: String) {
-        clearManual()
-        guard selected.contains(id), let link = links.first(where: { $0.id == id }),
-              let interface = link.interface, port > 0, let destination = NWEndpoint.Port(rawValue: port),
-              let host = ManualTarget.address(address, on: interface) else {
-            manualStatus = "Use another device’s numeric address on the selected local network."
+    private func receive(_ next: Snapshot?) {
+        guard started else { return }
+        guard let next else {
+            stop()
+            message = "The local Ramo agent stopped. Reopen Ramo to try again."
             return
         }
-        manualLink = id
-        manualStatus = "Checking the selected link…"
-        let connection = NWConnection(host: host, port: destination, using: LocalLink.parameters(on: interface))
-        pending = connection
-        connection.start(queue: .main)
-        connection.receive(minimumIncompleteLength: 43, maximumLength: 44) { [weak self, weak connection] data, _, _, error in
-            DispatchQueue.main.async {
-                guard let self, let connection, self.pending === connection else { return }
-                self.pending = nil
-                connection.cancel()
-                guard error == nil, let data, data.count == 43,
-                      let line = String(data: data, encoding: .ascii), line.hasPrefix("RAMO/1 "),
-                      let uuid = UUID(uuidString: String(line.dropFirst(7)))?.uuidString,
-                      uuid != self.runID else {
-                    self.manualStatus = "No compatible Ramo greeting. Check the address and port."
-                    return
-                }
-                let name = "Ramo " + uuid.prefix(6)
-                let record = Advertisement(name: name, runID: uuid, version: "1")
-                self.directory.replace(on: "manual", title: link.title + " · Manual", with: [record], now: self.now)
-                self.manualDeadline = self.now + 20
-                self.manualStatus = "Reached \(name). This result is unverified."
-                self.showPeers()
+        if resetting {
+            guard next.idle, !next.links.contains(where: \.enabled) else { return }
+            resetting = false
+        }
+        if events != nil, networks.map(\.id) != next.links.map(\.id) { interfaceNames = MacSafety.linkNames() }
+        lastSnapshotTime = ProcessInfo.processInfo.systemUptime
+        let previous = snapshot
+        snapshot = next
+        if next.outgoing?.id != confirmed?.id || next.outgoing?.fingerprint != confirmed?.fingerprint {
+            confirmed = nil
+        }
+        idle = next.idle
+        if previous?.incoming?.id != next.incoming?.id || previous?.outgoing?.id != next.outgoing?.id {
+            message = ""
+        }
+        events?.updatePending(pending)
+        // The explicit diagnostic flag opts in once, never after a safety reset.
+        if wifiTest {
+            wifiTest = false
+            if let link = networks.first(where: { isWiFi($0.id) && !$0.address.isEmpty }) {
+                configure(browse: true, offer: true, links: [link.id])
+            } else {
+                message = "Wi-Fi test unavailable. Connect to Wi-Fi before starting the test."
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self, weak connection] in
-            guard let self, let connection, self.pending === connection else { return }
-            self.pending = nil
-            connection.cancel()
-            self.manualStatus = "No response. Check the selected network and port."
+    }
+
+    func setPressure(_ high: Bool) {
+        pressure = high
+        if high { reset("Memory pressure is high. Ramo has paused all sharing.") }
+        else { message = "Memory pressure eased. Select a network to start again." }
+    }
+
+    func reset(_ reason: String = "All sessions stopped. Select a network to start again.") {
+        guard started else { return }
+        wifiTest = false
+        resetting = true
+        confirmed = nil
+        snapshot = nil
+        events?.updatePending(nil)
+        message = reason
+        agent.send(AgentCommand(op: "reset"))
+    }
+
+    private func send(_ command: AgentCommand) {
+        guard ready else { return }
+        idle = false
+        message = ""
+        agent.send(command)
+    }
+
+    private func configure(browse: Bool? = nil, offer: Bool? = nil, links: [String]? = nil, limit: Int? = nil) {
+        guard ready, let snapshot else { return }
+        let selected = links ?? enabled.map(\.id)
+        let quota = limit ?? snapshot.limit
+        guard (1...1024).contains(quota) else { return }
+        send(AgentCommand(op: "configure", browse: !selected.isEmpty && (browse ?? browsing),
+                          offer: !selected.isEmpty && (offer ?? offering), links: selected, limit: quota))
+    }
+
+    func setBrowsing(_ on: Bool) { configure(browse: on) }
+
+    func setOffering(_ on: Bool) {
+        guard ready, !on || !enabled.isEmpty else { return }
+        if on { events?.requestPermission() }
+        configure(offer: on)
+    }
+
+    func setLimit(_ mib: Int) { configure(limit: mib) }
+
+    func setEnabled(_ id: String, _ on: Bool) {
+        guard networks.contains(where: { $0.id == id && (!$0.address.isEmpty || !on) }) else { return }
+        let links = enabled.map(\.id).filter { $0 != id } + (on ? [id] : [])
+        configure(links: links.sorted())
+    }
+
+    static func numeric(_ ip: String, on link: String) -> Bool {
+        guard !ip.utf8.contains(0), ip.utf8.count <= 128 else { return false }
+        let parts = ip.split(separator: "%", omittingEmptySubsequences: false)
+        var v4 = in_addr(), v6 = in6_addr()
+        if parts.count == 1, inet_pton(AF_INET, ip, &v4) == 1 {
+            let address = UInt32(bigEndian: v4.s_addr)
+            return address >> 24 == 10 || address >> 20 == 0xAC1 ||
+                   address >> 16 == 0xC0A8 || address >> 16 == 0xA9FE
         }
+        guard parts.count == 1 || (parts.count == 2 && !link.isEmpty && parts[1] == link),
+              inet_pton(AF_INET6, String(parts[0]), &v6) == 1 else { return false }
+        return withUnsafeBytes(of: v6) { bytes in
+            let local = bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80
+            return local || (parts.count == 1 && bytes[0] & 0xFE == 0xFC)
+        }
+    }
+
+    private func validRequest(_ mib: Int, _ seconds: Int) -> Bool {
+        canRequest && (1...1024).contains(mib) && (1...600).contains(seconds)
+    }
+
+    func manual(_ ip: String, port: UInt16, on link: String, mib: Int, seconds: Int) {
+        guard validRequest(mib, seconds), port > 0, enabled.contains(where: { $0.id == link }),
+              Self.numeric(ip, on: link) else { return }
+        send(AgentCommand(op: "manual", link: link, address: ip, port: port, mib: mib, seconds: seconds))
+    }
+
+    func request(_ id: String, link: String, mib: Int, seconds: Int) {
+        guard validRequest(mib, seconds), let peer = peers.first(where: { $0.id == id }),
+              peer.available, peer.compatible, enabled.contains(where: {
+                  (link.isEmpty || link == $0.id) && peer.links.contains($0.id)
+              }) else { return }
+        send(AgentCommand(op: "request", peer: id, link: link, mib: mib, seconds: seconds))
+    }
+
+    private func validTime(_ session: Session) -> Bool {
+        ProcessInfo.processInfo.systemUptime - lastSnapshotTime < Double(session.remaining)
+    }
+
+    private func consent(_ session: Session, compared: Bool) -> Bool {
+        guard ready, validTime(session), let snapshot, !session.id.isEmpty,
+              [session.fingerprint, snapshot.fingerprint].allSatisfy({
+                  $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit)
+              }), session.known || compared,
+              !snapshot.known.contains(where: { $0.blocked && $0.fingerprint == session.fingerprint }) else {
+            return false
+        }
+        guard canApprove() else {
+            message = "Unlock this Mac and bring the Ramo window to the front to continue."
+            return false
+        }
+        return true
+    }
+
+    func confirm(_ session: Session, compared: Bool) {
+        guard session.state == "verify", session.matches(snapshot?.outgoing),
+              consent(session, compared: compared) else { return }
+        confirmed = session
+        send(AgentCommand(op: "confirm", id: session.id))
+    }
+
+    func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool) {
+        guard offering, let snapshot, session.matches(pending), consent(session, compared: compared),
+              mib > 0, mib <= min(1024, snapshot.limit, session.mib),
+              seconds > 0, seconds <= min(600, session.seconds) else { return }
+        guard availableMiB() >= mib + 256 else {
+            message = "Insufficient available memory. Reduce the grant or free memory. Ramo keeps 256 MiB in reserve."
+            return
+        }
+        send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds))
+    }
+
+    func accept(_ session: Session) {
+        // The outgoing owner has already confirmed this certificate at review.
+        guard ready, session.state == "offer", session.matches(snapshot?.outgoing),
+              let confirmed, confirmed.id == session.id, confirmed.fingerprint == session.fingerprint,
+              session.mib > 0, session.mib <= confirmed.mib, session.seconds > 0, session.seconds <= confirmed.seconds,
+              consent(session, compared: true) else { return }
+        send(AgentCommand(op: "accept", id: session.id))
+    }
+
+    func test(_ session: Session) {
+        guard session.state == "active", session.matches(snapshot?.outgoing),
+              validTime(session), canApprove() else { return }
+        send(AgentCommand(op: "test", id: session.id))
+    }
+
+    func close(_ session: Session) {
+        guard session.matches(snapshot?.incoming) || session.matches(snapshot?.outgoing) else { return }
+        send(AgentCommand(op: "close", id: session.id))
+    }
+
+    func reviewPending() {
+        if pending != nil { review += 1 }
+    }
+
+    func decline(_ id: String) {
+        guard let request = pending, request.id == id else { return }
+        close(request)
+    }
+
+    func block(_ fingerprint: String) {
+        guard !fingerprint.isEmpty, snapshot?.incoming?.fingerprint == fingerprint ||
+                snapshot?.outgoing?.fingerprint == fingerprint ||
+                snapshot?.known.contains(where: { $0.fingerprint == fingerprint }) == true else { return }
+        send(AgentCommand(op: "block", fingerprint: fingerprint))
+    }
+
+    func forget(_ fingerprint: String) {
+        guard snapshot?.known.contains(where: { $0.fingerprint == fingerprint }) == true else { return }
+        send(AgentCommand(op: "forget", fingerprint: fingerprint))
     }
 }

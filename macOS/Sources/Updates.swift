@@ -3,7 +3,7 @@ import Sparkle
 import SwiftUI
 
 /// Sparkle owns the check and download preferences. Ramo stores only the
-/// separate choice to relaunch when both local discovery switches are off.
+/// separate choice to relaunch once discovery and both sessions are idle.
 @MainActor
 final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
     private var controller: SPUStandardUpdaterController!
@@ -27,7 +27,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
         updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
         updater.publisher(for: \.automaticallyChecksForUpdates).assign(to: &$automaticChecks)
         updater.publisher(for: \.automaticallyDownloadsUpdates).assign(to: &$automaticDownloads)
-        model.$browsing.combineLatest(model.$offering, model.$checkingAddress)
+        model.$idle.removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.restartIfIdle() }
             .store(in: &observations)
@@ -66,8 +66,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     private func restartIfIdle() {
         guard let discovery, let callback = install, automaticRestart,
-              automaticChecks, automaticDownloads, !discovery.browsing,
-              !discovery.offering, !discovery.checkingAddress else { return }
+              automaticChecks, automaticDownloads, discovery.idle else { return }
         install = nil
         pendingRestart = false
         callback()
@@ -84,10 +83,10 @@ struct UpdateSettings: View {
                 Toggle("Automatically download and install updates", isOn: Binding(
                     get: { updates.automaticDownloads }, set: updates.setDownloads))
                     .disabled(!updates.automaticChecks)
-                Toggle("Restart Ramo when discovery is idle", isOn: Binding(
+                Toggle("Restart Ramo when idle", isOn: Binding(
                     get: { updates.automaticRestart }, set: updates.setRestart))
                     .disabled(!updates.automaticDownloads || !updates.automaticChecks)
-                Text("Automatic restarts wait until browsing, offering and address checks have stopped. Otherwise, Sparkle can install a downloaded update when you quit.")
+                Text("Automatic restarts wait until discovery and all requests, checks and sessions have stopped. Otherwise, Sparkle can install a downloaded update when you quit.")
                     .font(.callout).foregroundStyle(.secondary)
                 if updates.pendingRestart {
                     Label("Update ready. Quit Ramo to install now.", systemImage: "arrow.down.circle")

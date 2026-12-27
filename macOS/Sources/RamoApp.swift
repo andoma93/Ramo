@@ -3,9 +3,7 @@ import SwiftUI
 
 @main
 struct RamoApp: App {
-    @StateObject private var model = DiscoveryModel(
-        diagnostics: CommandLine.arguments.contains("--wifi-test")
-    )
+    @StateObject private var model = DiscoveryModel()
     @StateObject private var updates = UpdateCenter()
     private let testing = CommandLine.arguments.contains("--wifi-test")
     @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
@@ -18,8 +16,7 @@ struct RamoApp: App {
                     model.start(wifiTest: testing)
                     if testing {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 900) {
-                            model.setOffering(false)
-                            model.setBrowsing(false)
+                            model.reset("Wi-Fi test finished.")
                         }
                     }
                 }

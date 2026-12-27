@@ -1,0 +1,318 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"time"
+)
+
+var errProtocol = errors.New("invalid peer message")
+
+const timeout = 9 * time.Second
+
+func receive(c net.Conn) (packet, error) {
+	var header [2]byte
+	var p packet
+	c.SetReadDeadline(time.Now().Add(timeout))
+	if _, e := io.ReadFull(c, header[:]); e != nil {
+		return p, e
+	}
+	n := binary.BigEndian.Uint16(header[:])
+	if n == 0 || n > 1024 {
+		return p, errProtocol
+	}
+	b := make([]byte, n)
+	if _, e := io.ReadFull(c, b); e != nil {
+		return p, e
+	}
+	err := json.Unmarshal(b, &p)
+	return p, err
+}
+func send(c net.Conn, p packet) error {
+	body, e := json.Marshal(p)
+	if e != nil || len(body) > 1024 {
+		return errProtocol
+	}
+	c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	_, e = c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(body))), body...))
+	return e
+}
+
+func (a *agent) connect(ctx context.Context, r route, pin string) (*tls.Conn, string, error) {
+	raw, e := r.dial(ctx)
+	if e != nil {
+		return nil, "", e
+	}
+	c := tls.Client(raw, a.me.config(false, pin))
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	if e = c.HandshakeContext(ctx); e != nil {
+		raw.Close()
+		return nil, "", e
+	}
+	return c, fingerprint(c.ConnectionState().PeerCertificates[0].Raw), nil
+}
+func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
+	defer raw.Close()
+	unregister := context.AfterFunc(ctx, func() { raw.Close() })
+	defer unregister()
+	c := tls.Server(raw, a.me.config(true, ""))
+	raw.SetDeadline(time.Now().Add(4 * time.Second))
+	if c.HandshakeContext(ctx) != nil {
+		return
+	}
+	pin := fingerprint(c.ConnectionState().PeerCertificates[0].Raw)
+	p, e := receive(c)
+	if e != nil || (p.Run != "" && p.Run != a.run) {
+		return
+	}
+	a.mu.Lock()
+	if ctx.Err() != nil || !a.offer || !a.enabled[link] || a.known[pin] {
+		a.mu.Unlock()
+		return
+	}
+	switch p.Op {
+	case "identify":
+		a.mu.Unlock()
+		send(c, packet{Op: "identity", Run: a.run})
+	case "request":
+		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
+			a.mu.Unlock()
+			send(c, packet{Op: "busy"})
+			return
+		}
+		a.lastPrompt = time.Now()
+		s := a.newSession(pin, link, p.Mib, p.Seconds)
+		s.wire = p.Id
+		s.State = "pending"
+		a.in = s
+		a.notice = ""
+		a.changed()
+		a.mu.Unlock()
+		a.control(c, s, true)
+	case "probe", "data":
+		s := a.in
+		if !a.live(s) || s.State != "active" || s.worker == nil || p.Id != s.wire || s.Fingerprint != pin || s.attached {
+			a.mu.Unlock()
+			return
+		}
+		if p.Op == "probe" {
+			if s.attempts >= 16 {
+				a.mu.Unlock()
+				return
+			}
+			s.attempts++
+			a.mu.Unlock()
+			stop := context.AfterFunc(s.ctx, func() { raw.Close() })
+			defer stop()
+			serveProbe(c)
+			return
+		}
+		s.attached = true
+		s.Route = link
+		s.Reason = "Verified data connection on this link."
+		a.changed()
+		a.mu.Unlock()
+		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
+		defer stop()
+		if send(c, packet{Op: "data"}) == nil {
+			a.forward(c, s)
+		}
+		a.end(s, "Data connection lost. Memory released.")
+	default:
+		a.mu.Unlock()
+	}
+}
+
+func (a *agent) startReviewLocked(routes []route, mib, seconds int) {
+	ctx, stop := context.WithCancel(context.Background())
+	a.connecting = stop
+	a.notice = "Checking peer identities on selected links…"
+	go func() {
+		defer stop()
+		var verified []route
+		var pin string
+		// At most one usable address per interface. A discovery hint is never
+		// enough to merge two devices with different certificates.
+		type answer struct {
+			r  route
+			fp string
+		}
+		ch := make(chan answer, len(routes))
+		for _, r := range routes {
+			go func() {
+				result := answer{r: r}
+				defer func() { ch <- result }()
+				c, fp, e := a.connect(ctx, r, "")
+				if e != nil {
+					return
+				}
+				defer c.Close()
+				if send(c, packet{Op: "identify", Run: r.run}) != nil {
+					return
+				}
+				p, e := receive(c)
+				if e == nil && p.Op == "identity" && validID(p.Run, 32) && (r.run == "" || p.Run == r.run) {
+					result.r.run = p.Run
+					result.fp = fp
+				}
+			}()
+		}
+		conflict := false
+		for range routes {
+			r := <-ch
+			if r.fp == "" {
+				continue
+			}
+			if pin != "" && pin != r.fp {
+				conflict = true
+			}
+			pin = r.fp
+			if !slices.ContainsFunc(verified, func(v route) bool { return v.link == r.r.link }) {
+				verified = append(verified, r.r)
+			}
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		a.connecting = nil
+		defer a.changed()
+		if conflict {
+			a.notice = "Different identities on these routes. Select one link and verify both screens."
+			return
+		}
+		if len(verified) == 0 || a.known[pin] {
+			a.notice = "No eligible Ramo peer responded. Check the link, port and version."
+			return
+		}
+		s := a.newSession(pin, verified[0].link, mib, seconds)
+		s.wire = randomID()
+		s.routes = verified
+		s.State = "verify"
+		a.out = s
+		a.notice = ""
+	}()
+}
+
+func (a *agent) request(s *session) {
+	r := s.routes[0]
+	c, _, e := a.connect(s.ctx, r, s.Fingerprint)
+	if e != nil {
+		a.end(s, "Could not verify this peer again.")
+		return
+	}
+	defer c.NetConn().Close()
+	if s.ctx.Err() != nil {
+		return
+	}
+	if send(c, packet{Op: "request", Run: r.run, Id: s.wire, Mib: s.Mib, Seconds: s.Seconds}) != nil {
+		a.end(s, "Could not send this request.")
+		return
+	}
+	a.control(c, s, false)
+}
+
+// A separate control socket keeps expiry, decline and revocation independent
+// of bulk transfer backpressure. Every transition belongs to one TLS session.
+func (a *agent) control(c *tls.Conn, s *session, provider bool) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c.NetConn().Close()
+		beat := time.NewTicker(2 * time.Second)
+		defer beat.Stop()
+		for {
+			var p packet
+			select {
+			case <-s.ctx.Done():
+				send(c, packet{Op: "closed"})
+				return
+			case <-beat.C:
+				p.Op = "ping"
+			case p = <-s.send:
+			}
+			if send(c, p) != nil {
+				return
+			}
+		}
+	}()
+	reason := "Control connection lost. Access ended."
+	for {
+		p, e := receive(c)
+		if e != nil {
+			break
+		}
+		if p.Op == "ping" {
+			continue
+		}
+		if p.Op == "busy" {
+			reason = "Peer busy. Try again later."
+			break
+		}
+		if p.Op == "closed" {
+			reason = "The other peer declined or stopped sharing."
+			break
+		}
+		if !a.transition(s, p, provider) {
+			reason = "Session expired or unexpected response."
+			break
+		}
+	}
+	a.end(s, reason)
+	<-done
+}
+func (a *agent) transition(s *session, p packet, provider bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	defer a.changed()
+	if !a.live(s) || s.State != "waiting" || !validTerms(p.Mib, p.Seconds) {
+		return false
+	}
+	if provider {
+		if p.Op != "accept" || p.Mib != s.Mib || p.Seconds != s.Seconds || p.Mib > a.limit {
+			return false
+		}
+		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		a.mu.Unlock()
+		w := a.launch(s)
+		a.mu.Lock()
+		if w == nil || !a.live(s) {
+			a.endLocked(s, "Worker unavailable. No memory granted.")
+			return false
+		}
+		s.State = "active"
+		a.rememberLocked(s)
+		s.send <- packet{Op: "ready", Mib: s.Mib, Seconds: s.Seconds}
+		return true
+	}
+	switch p.Op {
+	case "offer":
+		if s.accepted || p.Mib > s.Mib || p.Seconds > s.Seconds {
+			return false
+		}
+		if p.Mib != s.Mib || p.Seconds != s.Seconds {
+			s.Mib, s.Seconds = p.Mib, p.Seconds
+			s.State = "offer"
+			return true
+		}
+		s.accepted = true
+		s.send <- packet{Op: "accept", Mib: s.Mib, Seconds: s.Seconds}
+	case "ready":
+		if !s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds {
+			return false
+		}
+		s.State = "active"
+		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		a.rememberLocked(s)
+	default:
+		return false
+	}
+	return true
+}

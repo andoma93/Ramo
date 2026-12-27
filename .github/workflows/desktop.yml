@@ -1,0 +1,137 @@
+name: Desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64 tests and desktop
+            runner: ubuntu-24.04
+            exe: ''
+            archive: Ramo-linux-x64.tar.gz
+          - label: Windows x64 tests and desktop
+            runner: windows-2025
+            exe: '.exe'
+            archive: Ramo-windows-x64.zip
+          - label: macOS arm64 tests
+            runner: macos-15
+            exe: ''
+            archive: ''
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test Rust and build the release worker
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+          cargo test --locked --offline
+          cargo build --release --locked --offline --bin ramo-worker
+          mkdir -p dist
+          cp target/release/ramo-worker${{ matrix.exe }} dist/
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Test the agent with the release worker
+        working-directory: agent
+        env:
+          RAMO_WORKER: ${{ github.workspace }}/dist/ramo-worker${{ matrix.exe }}
+        run: |
+          go mod download
+          go mod verify
+          go test -timeout 120s ./...
+
+      - name: Run offline Swift tests
+        if: runner.os == 'macOS'
+        run: sh macOS/test.sh
+
+      - name: Build the desktop agent
+        if: matrix.archive != ''
+        working-directory: agent
+        run: go build -trimpath -buildvcs=false -ldflags='-s -w' -o ../dist/ramo-agent${{ matrix.exe }} .
+
+      - name: Install Linux display and Tk dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tk xauth xvfb
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.archive != ''
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - name: Test the desktop and collect notices
+        if: matrix.archive != ''
+        run: |
+          python -c "import tkinter; print(tkinter.TkVersion)"
+          python -m pip install 'pyinstaller>=6.15,<7'
+          python -B -m unittest discover -s desktop/tests -v
+          python agent/licenses.py
+          test -s dist/THIRD_PARTY.txt
+
+      - name: Build the Linux desktop
+        if: runner.os == 'Linux'
+        run: sh desktop/build-linux.sh
+
+      - name: Build the Windows desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./desktop/build-windows.ps1
+
+      - name: Smoke test the packaged Linux UI
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: xvfb-run -a dist/Ramo/Ramo --ui-smoke
+
+      - name: Smoke test the packaged Windows UI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $app = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "UI smoke test failed with exit code $($app.ExitCode)" }
+
+      - name: Include documentation and licenses
+        if: matrix.archive != ''
+        run: cp LICENSE desktop/README.md dist/THIRD_PARTY.txt dist/Ramo/
+
+      - name: Preserve Linux executable permissions and symlinks
+        if: runner.os == 'Linux'
+        run: tar -czf dist/${{ matrix.archive }} -C dist Ramo
+
+      - name: Archive the Windows desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/Ramo -DestinationPath dist/${{ matrix.archive }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.archive != ''
+        with:
+          path: dist/${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

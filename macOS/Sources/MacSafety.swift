@@ -1,0 +1,166 @@
+import AppKit
+import SystemConfiguration
+import UserNotifications
+
+enum MacSafety {
+    @MainActor static var canApprove: Bool {
+        guard NSApp.isActive, let window = NSApp.keyWindow, window.isMainWindow,
+              window.isVisible, !window.isMiniaturized,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey] as? Bool == true,
+              session[kCGSessionLoginDoneKey] as? Bool == true else { return false }
+        // macOS may omit this additional flag while the screen is unlocked.
+        return session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    /// Approximate reclaimable headroom just before approval. Pressure events
+    /// remain authoritative since the system budget can change immediately.
+    static var availableMiB: Int {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        var stats = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: stats) / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        var pageSize: vm_size_t = 0
+        guard result == KERN_SUCCESS, host_page_size(host, &pageSize) == KERN_SUCCESS else { return 0 }
+        let reclaimable = min(stats.inactive_count, stats.external_page_count)
+        return (Int(stats.free_count) + Int(reclaimable)) * Int(pageSize) / 1_048_576
+    }
+
+    // Display labels only. The agent determines which links and addresses are eligible.
+    static func linkNames() -> [String: String] {
+        var names: [String: String] = [:]
+        for adapter in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+            guard let id = SCNetworkInterfaceGetBSDName(adapter) as String?,
+                  let kind = SCNetworkInterfaceGetInterfaceType(adapter) as String? else { continue }
+            switch kind {
+            case "IEEE80211": names[id] = "Wi-Fi"
+            case "Ethernet": names[id] = "Ethernet"
+            case "Bridge": names[id] = "Wired bridge"
+            default: break
+            }
+        }
+        return names
+    }
+}
+
+@MainActor
+final class DesktopEvents: NSObject, UNUserNotificationCenterDelegate {
+    private weak var model: DiscoveryModel?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var pressure: DispatchSourceMemoryPressure?
+    private let center = UNUserNotificationCenter.current()
+    private var pendingID: String?
+    private var canNotify = false
+    private var requestingPermission = false
+
+    func start(_ model: DiscoveryModel) {
+        self.model = model
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willPowerOffNotification] {
+            observe(workspace, name) { $0.reset("Sharing stopped. Select a network to start again.") }
+        }
+        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked")) {
+            $0.reset("Sharing stopped when the screen locked.")
+        }
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { $0.stop() }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self, let pressure = self.pressure else { return }
+            self.model?.setPressure(!pressure.data.intersection([.warning, .critical]).isEmpty)
+        }
+        pressure = source
+        source.resume()
+        center.delegate = self
+        let review = UNNotificationAction(identifier: "Review", title: "Review", options: [.foreground])
+        let decline = UNNotificationAction(identifier: "Decline", title: "Decline",
+                                           options: [.destructive, .authenticationRequired])
+        center.setNotificationCategories([UNNotificationCategory(identifier: "MemoryRequest",
+            actions: [review, decline], intentIdentifiers: [], options: [])])
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name,
+                         _ action: @escaping @MainActor (DiscoveryModel) -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let model = self?.model { action(model) }
+            }
+        }
+        observers.append((center, token))
+    }
+
+    func requestPermission() {
+        guard !requestingPermission else { return }
+        requestingPermission = true
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
+            DispatchQueue.main.async {
+                guard let self, let model = self.model else { return }
+                self.requestingPermission = false
+                self.canNotify = allowed
+                model.notificationWarning = !allowed
+                self.updatePending(model.pending)
+            }
+        }
+    }
+
+    func updatePending(_ request: Session?) {
+        guard request?.id != pendingID else { return }
+        if let old = pendingID {
+            center.removePendingNotificationRequests(withIdentifiers: [old])
+            center.removeDeliveredNotifications(withIdentifiers: [old])
+            pendingID = nil
+        }
+        guard let request, canNotify else { return }
+        pendingID = request.id
+        let content = UNMutableNotificationContent()
+        content.categoryIdentifier = "MemoryRequest"
+        content.title = "Memory request"
+        content.body = "A nearby computer requested \(request.mib) MiB for \(request.seconds) seconds."
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: request.id, content: content, trigger: nil)) { [weak self] error in
+            guard error != nil else { return }
+            DispatchQueue.main.async { self?.model?.notificationWarning = true }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = response.notification.request.identifier
+        let action = response.actionIdentifier
+        DispatchQueue.main.async { [weak self] in
+            defer { completionHandler() }
+            guard let model = self?.model, model.pending?.id == id else { return }
+            switch action {
+            case "Decline": model.decline(id)
+            case "Review", UNNotificationDefaultActionIdentifier:
+                model.reviewPending()
+                NSApp.activate()
+                NSApp.mainWindow?.makeKeyAndOrderFront(nil)
+            default: break
+            }
+        }
+    }
+
+    func stop() {
+        updatePending(nil)
+        center.delegate = nil
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
+        pressure?.cancel()
+        pressure = nil
+        model = nil
+    }
+}

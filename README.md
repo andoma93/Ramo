@@ -4,24 +4,24 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview for Apple silicon.** The macOS app discovers nearby peers using Bonjour. The Rust memory demo runs separately in one process. Discovery does not grant access to RAM. Pairing, notifications, and cross-machine memory transfers are still on the roadmap.
+> **Developer preview 0.3.** Test a direct memory lease with generated data on a trusted LAN. The app cannot increase the system RAM seen by other programs. Both peers need protocol v2. The 0.2 discovery preview cannot participate. The desktop protocol still needs an independent review and physical two-computer testing. Keep private data and AI models out of this preview.
 
-[Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#planned-desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
+[Linux and Windows](desktop/README.md) · [Test coverage and compatibility](VALIDATION.md) · [Protocol](agent/README.md)
+
+[Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
 
 ## Mac app
 
 1. On each Apple silicon Mac running macOS 14 or later, download the **DMG** from [GitHub Releases](https://github.com/andoma93/Ramo/releases).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it. You can also build from source below.
-3. Join the same trusted Wi-Fi network. In Ramo, select **Wi-Fi**, then turn on **Browse nearby** and **Offer memory** on each Mac. Allow local network access if prompted. Both switches start off.
-4. Compare the temporary name under **This Mac** with the entry in **Nearby** on the other Mac. Turn off **Offer memory** on one Mac to test withdrawal. After Bonjour reports removal, the last route stays marked unavailable for 20 seconds.
+3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
+4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
 
-Browsing works independently of offering. In this preview, offering publishes a temporary alias, a random session identifier, the protocol version and a port. A connection receives one short greeting and closes. There are no remote memory commands. The OS may expose its network host name. Use only a trusted LAN. Turning off an offer stops the listener.
-
-If the list is empty, check both switches, the chosen interfaces and **System Settings → Privacy & Security → Local Network**. Refresh the list. Guest Wi-Fi and multicast filtering may prevent discovery. **Enter address** checks a single on-link numeric address and port on the selected interface. Unverified names are display hints, even when they match.
+If discovery is empty, check both switches, selected interfaces and **System Settings → Privacy & Security → Local Network**. A firewall, guest isolation or filtered multicast can interfere. **Enter address** accepts a private or link-local IP and port on the selected interface. Use the details shown by the lender. A link-local IPv6 zone, if supplied, must name the requester's selected interface. A manual connection follows the same identity and approval flow.
 
 ### Build on a Mac
 
-Install Xcode or its Command Line Tools. Run these commands from the project folder on an Apple silicon Mac.
+Install Xcode or its Command Line Tools, Rust, Go 1.26 or later and Python 3. Run these commands from the project folder on an Apple silicon Mac.
 
 ```sh
 sh macOS/test.sh
@@ -29,9 +29,7 @@ sh macOS/build.sh
 open dist/Ramo.app
 ```
 
-The first build downloads a pinned [Sparkle](https://sparkle-project.org/) archive and verifies its SHA-256 digest. The framework and its license are bundled with the app. Use `sh macOS/dmg.sh` to package the existing app. All generated files go in `dist`.
-
-The optional `sh macOS/test.sh --wifi` test briefly publishes two temporary peers on your Wi-Fi interface. It checks discovery in both directions, withdrawal, reappearance and independent controls on a single Mac. A separate two-computer test is needed to verify delivery across the network.
+The first build downloads the pinned [Sparkle](https://sparkle-project.org/) archive and Go dependencies. The build verifies the archives and includes license notices. Use `sh macOS/dmg.sh` to package the existing app. Release artifacts go in `dist`. See [validation](VALIDATION.md) for loopback and opt-in multicast tests.
 
 ## Updates
 
@@ -39,7 +37,7 @@ Use **Ramo → Check for Updates…** to check on demand. **Ramo → Settings…
 
 1. Check for new versions daily while the app runs.
 2. Automatically download and install available updates. Sparkle normally completes installation when the app quits.
-3. Let Ramo restart once browsing, offering and manual address checks have stopped. If a restart is pending, quitting also lets installation proceed.
+3. Let Ramo restart once discovery, connection attempts and all sessions have stopped. If a restart is pending, quitting also lets installation proceed.
 
 All three choices start off. Check and download settings are stored by Sparkle. The restart preference stays on this Mac. Checks contact GitHub over HTTPS. Discovery is independent of GitHub. Sparkle verifies the signed appcast and the signed update archive. The first download still requires a trusted source.
 
@@ -66,22 +64,20 @@ The [example](examples/peers.rs) asks for 8 KiB, accepts a smaller 4 KiB offer, 
 | [Permission tests](tests/permissions.rs) | Verify denial, expiry, replay handling, byte limits, endpoint checks, and offline revocation. |
 | [Peer tests](tests/peer_to_peer.rs) | Verify reciprocal grants, independent revocation, transfers, and reconnection. |
 
-Use positive request IDs that increase in each direction and positive block IDs that increase within each lease. Retrying the latest identical request returns its current decision. A live block allocation can be retried with the same size without overwriting its data. Each write commits one slice. Atomic multi-frame transfers belong to Step 4.
+Use positive request IDs that increase in each direction and positive block IDs that increase within each lease. Retrying the latest identical request returns its current decision. A live block allocation can be retried with the same size without overwriting its data. Each write commits one slice. The separate desktop worker publishes a block after its entire contents have arrived.
 
 The simulator trusts its in-process endpoints. Identifiers are local to one simulation. They carry no proof of device identity. A disconnect cancels pending requests and pauses active transfers. The original lease deadline and the 15-second grace period both apply. The earlier deadline wins.
 
-The following sections describe the target experience and remaining work.
+## Desktop demo
 
-## Planned desktop demo
+1. Open Ramo on both computers. Set the lender's **Sharing limit** to at least 256 MiB. Choose the same trusted network on both computers and enable the roles above. No internet connection is needed after installation.
+2. On the requester, select the lender in **Nearby**, choose **Request…**, and review a request for 256 MiB and 600 seconds. The only job is the built-in synthetic memory test.
+3. On first contact, open **Fingerprint & devices** on the lender. Compare the entire lender fingerprint with the one displayed by the requester. Cancel if they differ. Choose **Confirm & request**.
+4. On the lender, open **Pending** or use **Review** in the notification. Compare the requester's entire fingerprint with the one on the requesting screen. Choose **Allow once**. If the lender reduces the amount or duration, the requester must accept the new terms.
+5. On the requester, choose **Test memory**. Ramo probes verified routes, writes generated bytes, reads them back, compares them and releases the block. The permission stays active until stopped or expired. No public SDK or AI inference is included.
+6. On the lender, choose **Stop sharing** during another test. The opposite grant, if any, stays active. A new request always needs a new decision. Changing network settings or the quota ends both directions.
 
-The first memory demo will show one Mac storing data in memory on a second Mac and reading it back. It should work without an account, internet access, a model download, or a terminal.
-
-1. Open Ramo on both computers. On the second computer, turn on **Offer memory** for a trusted network and set a limit of 1 GiB.
-2. On the first computer, open **Nearby**, select the second computer, and choose **Request memory**.
-3. Ask for 256 MiB for 10 minutes. Leave compute access off.
-4. On the second computer, open the notification or **Pending**. Verify the devices on both screens on first use, then choose **Allow once**.
-5. On the first computer, run **Test memory**. Ramo writes generated data, reads it back, and checks every byte. Both screens show usage and time remaining.
-6. On the second computer, choose **Stop sharing**. The first computer reports that access ended. A new read fails, and the second computer releases the allocation.
+The [Linux and Windows preview](desktop/README.md) uses the same protocol and a separate desktop layout. See [validation](VALIDATION.md) for the limits of current testing.
 
 All computers are equal peers. The requester is the **coordinator** for one job. Each peer that lends resources is a **provider** for that job. Both computers can request and offer memory at the same time. Revoking a grant in one direction leaves the other grant intact.
 
@@ -118,14 +114,14 @@ Coordinator  <------ local discovery ------>  Provider agent
 
 | Component | Responsibility | First implementation |
 | --- | --- | --- |
-| Desktop app | Discovery list, requests, notifications, and stop controls | SwiftUI menu bar app with a full window |
-| Shared core | Device records, permissions, quotas, protocol, and connection policy | Rust library with a small C interface for native apps |
+| Desktop app | Discovery list, requests, notifications, and stop controls | SwiftUI on macOS and Tk on Linux and Windows |
+| Shared core | Device records, permissions, quotas, protocol, and connection policy | Go agent and Rust memory store |
 | Platform adapters | Network interfaces, discovery, credentials, notifications, and memory pressure | Native OS APIs behind narrow interfaces |
-| Local bridge | Let a local app request an approved operation | Per-user IPC with OS access controls and caller checks |
+| Local bridge | Let a local app request an approved operation | Inherited private pipes for the built-in client |
 | Memory store | Hold temporary blocks owned by one session | Bounded in-memory allocations in a separate worker |
 | Compute adapter | Run a named operation on data already held by a provider | Optional worker added after the memory service passes its tests |
 
-Start with one app process per signed-in user and a supervised worker. Keep the consent UI in the user's desktop session. Require explicit opt-in for launch at login. Only peers offering resources open a listener for incoming requests, and only on networks their owner allows. Pausing offers withdraws the announcement and closes that listener. Existing grants remain visible and individually revocable.
+Start with one app process per signed-in user and a supervised worker. Keep the consent UI in the user's desktop session. Require explicit opt-in for launch at login. Only peers offering resources open a listener for incoming requests, and only on networks their owner allows. Pausing offers withdraws the announcement and closes that listener. Changing these settings stops both directions in this preview. Each grant can also be revoked individually.
 
 The SDK talks to the local bridge. It never receives device private keys. Show which local app initiated a request when its identity can be verified. Treat any app-supplied purpose as a description. Bind each session to its local caller and do not expose a general-purpose network API to local apps.
 
@@ -133,11 +129,11 @@ The SDK talks to the local bridge. It never receives device private keys. Show w
 
 | Platform | Discovery and publishing | Consent | Initial target |
 | --- | --- | --- | --- |
-| macOS | [Bonjour with Network.framework](https://developer.apple.com/documentation/network/nwbrowser) and [NWListener.Service](https://developer.apple.com/documentation/network/nwlistener/service-swift.struct) | [UserNotifications](https://developer.apple.com/documentation/usernotifications/declaring-your-actionable-notification-types) and a SwiftUI window | Two Macs over Wi-Fi, Ethernet, and IP over Thunderbolt |
-| Linux | [Avahi browsing](https://avahi.org/doxygen/html/lookup_8h.html) and [publishing](https://avahi.org/doxygen/html/publish_8h.html) | [Desktop notifications](https://specifications.freedesktop.org/notification/latest-single/) and a local window | One desktop distribution over Ethernet, then Wi-Fi |
-| Windows | [DnsServiceBrowse](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsservicebrowse), resolution, and [DnsServiceRegister](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsserviceregister) | [Windows App SDK notifications](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/notifications/app-notifications/app-notifications-quickstart) in a regular user app | Windows 11 over Ethernet and Wi-Fi |
+| macOS | Multicast DNS on selected links | [UserNotifications](https://developer.apple.com/documentation/usernotifications/declaring-your-actionable-notification-types) and a SwiftUI window | Two Macs over Wi-Fi, Ethernet and IP over Thunderbolt |
+| Linux | Multicast DNS on selected links | [Desktop notifications](https://specifications.freedesktop.org/notification/latest-single/) when available and a Tk window | Local graphical session with logind |
+| Windows | Multicast DNS on selected links | Local notification area alert and a Tk window | Windows 11 as an ordinary user |
 
-These are proposed implementation choices. Validate the interfaces with a small prototype on each OS before committing to the full UI.
+The following sections include design goals beyond the current build. The [implemented protocol](agent/README.md) and [validation matrix](VALIDATION.md) describe the behavior of this preview.
 
 ## Discovery
 
@@ -178,7 +174,7 @@ Ask for [notification permission on macOS](https://developer.apple.com/documenta
 | Incoming request | Expires after 60 seconds | Prevent stale approvals |
 | Session | 10 minutes, no automatic extension | Keep the owner's decision time-limited |
 | Concurrent leases | One incoming grant per device, independent of outgoing requests | Keep local accounting simple while allowing both roles |
-| Lost connection | Pause immediately on detection, release after a 15-second grace period | Allow a short network interruption |
+| Lost connection | Release immediately on detection in the desktop preview | A new request is required after a lost connection |
 | Provider sleep, logout, agent restart, or explicit stop | End the lease | Avoid restoring an old grant |
 | Compute, persistent storage, public network access | Off | Keep memory sharing narrowly scoped |
 
@@ -258,32 +254,36 @@ Each step ends with a test that can be demonstrated. Run every peer workflow wit
 
 ### Step 3 — Connect the two approval screens
 
-- [ ] Add protected device identities, first-use verification, and an authenticated session after approval.
-- [ ] Wire **Review** and **Decline** to the local pending request. Recheck that the request is current when the owner clicks.
-- [ ] Add **Stop sharing**, **Block**, and **Forget device**. Merge verified routes and keep same-name devices separate.
+- [x] Add protected device identities, first-use verification, and an authenticated session after approval.
+- [x] Wire **Review** and **Decline** to the local pending request. Recheck that the request is current when the owner clicks.
+- [x] Add **Stop sharing**, **Block**, and **Forget device**. Merge verified routes and keep same-name devices separate.
 
-**Pass when** a paired Mac still needs approval for each new request. An expired notification, a changed identity, or a locked screen cannot open a session.
+**Local tests cover fresh approval, expiry, changed certificates and simulated lock state.** Test on physical Macs. Pass when a paired Mac still needs approval for each new request. An expired notification, a changed identity, or a locked screen cannot open a session.
 
 ### Step 4 — Transfer real bytes
 
-- [ ] Launch the supervised worker and enforce one incoming grant at a time on each peer. Implement the SDK operations and bounded transfer frames.
-- [ ] Show the quota and current usage on both computers. Compare the returned data locally with the generated source.
-- [ ] Cancel during a write, exceed the quota by one byte, close twice, and force the worker to exit.
+- [x] Launch the supervised worker and enforce one incoming grant at a time on each peer. Implement the SDK operations and bounded transfer frames.
+- [x] Show the quota and current usage on both computers. Compare the returned data locally with the generated source.
+- [x] Cancel during a write, exceed the quota by one byte, close twice, and force the worker to exit.
 
-**Pass when** the full 256 MiB test succeeds, excess bytes are refused, incomplete data stays invisible, and closing the session returns the worker's allocation counter to zero. Check process memory separately.
+**Verified on loopback.** The 256 MiB test compares every byte, rejects excess allocation and keeps incomplete uploads hidden. Tests check zero live bytes and the exit of the process that held the large allocation.
 
 ### Step 5 — Finish the two-Mac demo
 
-- [ ] Compare allowed links using the same sample sizes. Show the selected connection and a reason for the choice.
+**Local tests passed.** Reciprocal grants, one-way revocation, worker death, socket loss and safety resets run on a single computer. Physical links and two-computer tests remain open.
+
+- [x] Compare allowed links using the same sample sizes. Show the selected connection and a reason for the choice.
 - [ ] Exercise unplugging, sleep, reconnect, network changes, pressure, and revocation during transfer.
 - [ ] Have both Macs lend and borrow simultaneously. Revoke one grant locally and verify that transfers in the other direction still work.
-- [ ] Package a desktop build and run the [desktop demo](#planned-desktop-demo) on clean machines with internet access disabled.
+- [ ] Package a desktop build and run the [desktop demo](#desktop-demo) on clean machines with internet access disabled.
 
 **Pass when** the owner can stop sharing during a large transfer, a lost session releases its memory within the configured grace period after detection, and neither app silently changes networks or restores permission.
 
 ### Step 6 — Add Linux and Windows
 
-- [ ] Port discovery, protected identity storage, consent UI, worker supervision, and pressure monitoring to Linux and Windows.
+**Experimental.** The [desktop workflow](.github/workflows/desktop.yml) builds test packages and exercises synthetic UI states. Physical compatibility remains unverified.
+
+- [x] Port discovery, protected identity storage, consent UI, worker supervision, and pressure monitoring to Linux and Windows.
 - [ ] Ship a normal desktop app on each platform. Keep **Pending** accessible without a tray icon or actionable notifications.
 - [ ] Test each OS pair in both directions, including simultaneous requests. Check IPv4, scoped IPv6, manual entry with blocked multicast, and firewall prompts. Record unsupported link combinations explicitly.
 
@@ -360,7 +360,7 @@ The public repository should start from a clean history. Keep development machin
 
 ## License
 
-Ramo is available under the [MIT License](LICENSE). Sparkle and its bundled components retain their [upstream licenses](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE). No model weights are distributed.
+Ramo is available under the [MIT License](LICENSE). Sparkle and its bundled components retain their [upstream licenses](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE). The desktop builds also include third-party dependency notices. No model weights are distributed.
 
 ## First contribution
 

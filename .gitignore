@@ -41,3 +41,11 @@ diagnostics/
 *.onnx
 *.pcap
 *.pcapng
+
+# Local desktop development
+__pycache__/
+*.py[cod]
+.venv/
+/agent/agent
+/agent/agent.exe
+/agent/*.test
