@@ -17,6 +17,8 @@ Run these commands from the repository root.
 cargo test --locked --offline
 sh macOS/test.sh
 sh macOS/build.sh
+export RAMO_WORKER="$PWD/dist/Ramo.app/Contents/MacOS/ramo-worker"
+(cd agent && go test -count=1 -timeout 120s ./...)
 sh macOS/dmg.sh
 sh macOS/appcast.sh
 ```
@@ -25,7 +27,7 @@ The last step uses Sparkle's [release tools](https://sparkle-project.org/documen
 
 ## Publish in order
 
-1. Commit and push the source after reviewing the diff. Leave the existing feed unchanged.
+1. Commit and push the source after reviewing the diff. Leave the existing feed unchanged. Check all three desktop CI jobs at the exact source commit. For cross-platform releases, download both archives as raw artifacts and compare their SHA-256 digests with GitHub before attaching them. Include all desktop packages in the checksum list.
 2. Create a GitHub release tagged with a lowercase `v` followed by the short version. Attach the versioned ARM64 DMG, versioned ARM64 ZIP, the signed XML and checksums from the same build. The DMG is for first installs. Sparkle uses the ZIP.
 3. Confirm unauthenticated downloads match the local SHA-256 checksums. Then publish the matching [appcast](../updates/appcast.xml) on the main branch. This order keeps a feed from pointing at a missing update.
 4. Verify the feed at the URL embedded in the installed app. Check for updates in the released build. Exercise the upgrade on a separate older copy before claiming end-to-end update support.

@@ -11,6 +11,17 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.3.0 results
+
+The [release build checks](https://github.com/andoma93/Ramo/actions/runs/52090039584) passed for Apple silicon macOS, Ubuntu x64 and Windows x64. All three ran the Rust tests and Go peer suite using a real local worker. The Linux and Windows archives passed the synthetic desktop smoke tests. The native Mac client also ran on a development Mac with its protected identity and a separate temporary local provider.
+
+| Same-host run | Written | Read and compared | Elapsed | Live allocation afterward |
+| --- | ---: | ---: | ---: | ---: |
+| Desktop test 1 | 256 MiB | 256 MiB | 0.65 s | 0 bytes |
+| Desktop test 2, same permission | 256 MiB | 256 MiB | 0.66 s | 0 bytes |
+
+Both endpoints used the Wi-Fi interface on **one computer**. These measurements include generation, transfer, comparison, release and worker replacement. They cannot predict over-the-air throughput. Forgetting the temporary provider ended the session. A separate race-detector run covered bidirectional discovery and withdrawal.
+
 ## Run the checks
 
 From the repository root, use stable Rust and Go 1.26 or later. Download Go modules once before going offline. The desktop integration tests require the release worker. Omitting `RAMO_WORKER` skips those tests. See [the workflow](.github/workflows/desktop.yml) for Windows paths.

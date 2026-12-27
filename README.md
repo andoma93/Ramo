@@ -250,7 +250,7 @@ Each step ends with a test that can be demonstrated. Run every peer workflow wit
 - [x] Browse independently of offering. Start the listener and publish the service only after opt-in. Implement add, change, removal, and manual address entry.
 - [x] Collect the available routes for each candidate and show why a route is unavailable.
 
-**Hardware validation pending.** Pass when two opted-in Macs find each other on each supported test link. Disconnecting one of two active links removes only that route. With both links down, the app reports the peer as unavailable and local work continues.
+**Hardware validation pending.** This preview resets both directions when a selected link changes. Keeping the remaining routes online is still an open item. Pass when two opted-in Macs find each other on each supported test link. Disconnecting one of two active links removes only that route. With both links down, the app reports the peer as unavailable and local work continues.
 
 ### Step 3 — Connect the two approval screens
 
@@ -270,7 +270,7 @@ Each step ends with a test that can be demonstrated. Run every peer workflow wit
 
 ### Step 5 — Finish the two-Mac demo
 
-**Local tests passed.** Reciprocal grants, one-way revocation, worker death, socket loss and safety resets run on a single computer. Physical links and two-computer tests remain open.
+**Local tests passed.** The packaged macOS UI completed two full 256 MiB tests with a separate process on the same host. Reciprocal grants, one-way revocation, worker death, socket loss and safety resets run on a single computer. Physical links and two-computer tests remain open.
 
 - [x] Compare allowed links using the same sample sizes. Show the selected connection and a reason for the choice.
 - [ ] Exercise unplugging, sleep, reconnect, network changes, pressure, and revocation during transfer.
@@ -281,10 +281,10 @@ Each step ends with a test that can be demonstrated. Run every peer workflow wit
 
 ### Step 6 — Add Linux and Windows
 
-**Experimental.** The [desktop workflow](.github/workflows/desktop.yml) builds test packages and exercises synthetic UI states. Physical compatibility remains unverified.
+**Experimental.** The [0.3.0 desktop workflow](https://github.com/andoma93/Ramo/actions/runs/52090039584) passed on all three runners. Linux and Windows archives are available in [Releases](https://github.com/andoma93/Ramo/releases/tag/v0.3.0). Physical compatibility remains unverified.
 
 - [x] Port discovery, protected identity storage, consent UI, worker supervision, and pressure monitoring to Linux and Windows.
-- [ ] Ship a normal desktop app on each platform. Keep **Pending** accessible without a tray icon or actionable notifications.
+- [x] Ship a normal desktop app on each platform. Keep **Pending** accessible without a tray icon or actionable notifications.
 - [ ] Test each OS pair in both directions, including simultaneous requests. Check IPv4, scoped IPv6, manual entry with blocked multicast, and firewall prompts. Record unsupported link combinations explicitly.
 
 **Pass when** the same demo works for Mac–Linux, Mac–Windows, and Linux–Windows with either side requesting memory. Run same-platform tests before publishing a support claim.
