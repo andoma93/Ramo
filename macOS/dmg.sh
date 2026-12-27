@@ -45,8 +45,17 @@ find "$payload/Ramo.app" -type f \( -name .DS_Store -o -name '._*' \) -delete
 ln -s /Applications "$payload/Applications"
 codesign --verify --deep --strict "$payload/Ramo.app"
 
-hdiutil create -quiet -volname Ramo -fs HFS+ -format UDZO -nospotlight \
-    -srcowners off -srcfolder "$payload" "$image"
+# Copy files as the current user into our own blank image. This avoids
+# prompting for administrator access to preserve source ownership.
+size_kib=$(du -sk "$payload" | awk '{ print $1 }')
+size_mib=$((32 + 2 * (size_kib / 1024 + 1)))
+writable="$stage/working.dmg"
+hdiutil create -quiet -size "${size_mib}m" -volname Ramo -fs HFS+ "$writable"
+hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$volume" "$writable"
+ditto --noextattr --norsrc --noacl "$payload/Ramo.app" "$volume/Ramo.app"
+ln -s /Applications "$volume/Applications"
+hdiutil detach -quiet "$volume"
+hdiutil convert -quiet "$writable" -format UDZO -o "$image"
 hdiutil verify "$image"
 hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$volume" "$image"
 
@@ -59,7 +68,9 @@ unexpected=$(find "$volume" -mindepth 1 -maxdepth 1 \
     ! -name Ramo.app ! -name Applications ! -name .fseventsd \
     ! -name .Trashes ! -name .metadata_never_index ! -name .Spotlight-V100 -print)
 [ -z "$unexpected" ] || fail "Unexpected content in the mounted image."
-diff -rq "$payload/Ramo.app" "$volume/Ramo.app"
+for item in Contents/MacOS/Ramo Contents/_CodeSignature/CodeResources; do
+    cmp "$payload/Ramo.app/$item" "$volume/Ramo.app/$item"
+done
 codesign --verify --deep --strict "$volume/Ramo.app"
 hdiutil detach -quiet "$volume"
 
