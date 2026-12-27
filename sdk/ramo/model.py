@@ -219,7 +219,7 @@ class LocalModel:
                 if "error" in reply:
                     raise RamoError(reply["error"])
                 if "done" in reply:
-                    if op in ("load", "attach", "remote") and reply["done"] is not True:
+                    if op in ("load", "attach", "remote", "placement") and reply["done"] is not True:
                         raise ProtocolError("Missing local model acknowledgement.")
                     if op == "load" and self._layers:
                         count = reply.get("offloaded")
@@ -301,10 +301,11 @@ class LocalModel:
             storage._release()
 
     @contextmanager
-    def remote_experts(self, lease: Lease, *, layer: int, share_weights=False, share_activations=False):
+    def remote_experts(self, lease: Lease, *, layer: int, share_weights=False, share_activations=False,
+                       compare=False):
         """Delegate one Qwen3 feed-forward layer. The peer sees sensitive model inputs."""
         self._check()
-        if (self._backend != "mlx" or self._storage is not None
+        if (self._backend != "mlx" or self._storage is not None or type(compare) is not bool
                 or share_weights is not True or share_activations is not True):
             raise RamoError("Explicitly allow sharing both MLX weights and activations.")
         if not isinstance(lease, Lease) or lease.terms.workload != "qwen":
@@ -313,7 +314,7 @@ class LocalModel:
         storage = self._storage = RemoteExperts(lease)
         try:
             start = time.perf_counter()
-            self._run("remote", layer=layer)
+            self._run("remote", layer=layer, compare=compare)
             storage.upload_ms = (time.perf_counter() - start) * 1000
             yield storage
         except BaseException:

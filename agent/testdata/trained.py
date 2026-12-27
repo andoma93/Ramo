@@ -35,7 +35,7 @@ def request_lease(client, link, channel, plan):
         return True
 
     terms = (Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)
-             if plan == "remote" else Terms(384, 600, workload="blocks"))
+             if plan in ("remote", "paired") else Terms(384, 600, workload="blocks"))
     lease = client.request(target, terms, verify=verify, link=link)
     assert verified and lease.fingerprint == expected_pin and lease.terms == terms
     assert client.refresh() == (lease,) and lease.status()["used"] == 0
@@ -64,15 +64,16 @@ def timing(result):
 
 
 def attach(model, lease, plan):
-    if plan == "remote":
-        return model.remote_experts(lease, layer=0, share_weights=True, share_activations=True)
+    if plan in ("remote", "paired"):
+        return model.remote_experts(lease, layer=0, share_weights=True, share_activations=True,
+                                    compare=plan == "paired")
     return model.experts(lease, layer=0, share_weights=True,
                          cache_mib=64 if plan in ("cache", "prefetch") else 0,
                          prefetch=2 if plan == "prefetch" else 0)
 
 
 def counters(storage, plan):
-    if plan == "remote":
+    if plan in ("remote", "paired"):
         return dict(sent_bytes=storage.sent_bytes, received_bytes=storage.received_bytes,
                     calls=storage.calls, compute_ms=storage.compute_ms)
     return dict(bytes_read=storage.bytes_read, read_ms=storage.read_ms, stats=storage.stats())
@@ -87,8 +88,8 @@ def main(channel):
     link = os.environ["RAMO_TEST_LINK"]
     model_path = os.environ["RAMO_TEST_QWEN"]
     plan = os.environ.get("RAMO_TEST_PLAN") or "storage"
-    if plan not in ("storage", "cache", "prefetch", "remote"):
-        raise ValueError("Select storage, cache, prefetch or remote.")
+    if plan not in ("storage", "cache", "prefetch", "remote", "paired"):
+        raise ValueError("Select storage, cache, prefetch, remote or paired.")
     if not link or not Path(model_path).is_absolute() or not Path(model_path).is_dir():
         raise ValueError("Select a trusted interface and an existing local model directory.")
     prompt = "The capital of Italy is"
@@ -96,23 +97,36 @@ def main(channel):
     resident = os.environ.get("RAMO_TEST_RESIDENT_LAYERS")
     with LocalModel("mlx", model_path, cpu=True, gpu=True, stream=True, timeout=360,
                     resident_layers=int(resident) if resident else None) as model:
-        ids, local = measure(model, prompt)
-        expected = model.generate(unseen, max_tokens=8).token_ids
-        assert 1 <= len(expected) <= 8
+        if plan == "paired":
+            from ramo.expert_trial import compare, _measure
+            ids, cold = _measure(model, prompt, 8)
+        else:
+            ids, local = measure(model, prompt)
+            expected = model.generate(unseen, max_tokens=8).token_ids
+            assert 1 <= len(expected) <= 8
         with Client(agent=os.environ["RAMO_SDK_AGENT"]) as client:
             lease = request_lease(client, link, channel, plan)
             try:
                 with attach(model, lease, plan) as storage:
-                    _, remote = measure(model, prompt, ids)
-                    # Freeze totals for the repeated prompt before the separate
-                    # correctness check can change cache or transfer statistics.
-                    totals = counters(storage, plan)
-                    assert model.generate(unseen, max_tokens=8).token_ids == expected
+                    if plan == "paired":
+                        paired = compare(model, storage, ids)
+                        rows = paired.pop("samples")
+                        keys = ("ttft_ms", "decode_tps", "elapsed_ms", "peak_bytes")
+                        local, remote = ([{k: row[k] for k in keys} for row in rows[mode]]
+                                         for mode in ("local", "remote"))
+                        totals = dict(counters(storage, plan), paired=dict(paired, cold_local=cold))
+                        unseen_count = paired["unseen_tokens"]
+                    else:
+                        _, remote = measure(model, prompt, ids)
+                        # Freeze counters before the held-out input.
+                        totals = counters(storage, plan)
+                        assert model.generate(unseen, max_tokens=8).token_ids == expected
+                        unseen_count = len(expected)
                     status = lease.status()
                     assert status["route"] == link and 0 < status["used"] <= 384 * 1024**2
                     assert storage.bytes_written == status["used"]
                     report = dict(local=local, remote=remote, load_ms=model.load_ms,
-                                  upload_ms=storage.upload_ms, ids=len(ids), unseen_ids=len(expected),
+                                  upload_ms=storage.upload_ms, ids=len(ids), unseen_ids=unseen_count,
                                   bytes_written=storage.bytes_written, used=status["used"], **totals)
                     print(json.dumps(report, allow_nan=False), file=channel, flush=True)
                     assert input() == "release"

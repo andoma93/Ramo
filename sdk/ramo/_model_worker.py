@@ -96,7 +96,10 @@ def run(channel, source):
             if request["op"] == "generate":
                 send(done=complete(model, context, request["prompt"], request["limit"]))
             elif request["op"] == "remote":
-                model.remote(request["layer"], install, evaluate)
+                model.remote(request["layer"], install, evaluate, compare=request.get("compare") is True)
+                send(done=True)
+            elif request["op"] == "placement":
+                model.placement(request["mode"])
                 send(done=True)
             elif request["op"] == "attach":
                 model.attach(request["layer"], upload, fetch, lambda ids: send(observe=ids))

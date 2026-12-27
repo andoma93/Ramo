@@ -278,10 +278,14 @@ class SessionPane:
                                           16 if session.get("workload") == "moe" else 1)
             if not self.incoming and session["state"] in ("active", "testing"):
                 self.provider.configure(text=hardware_summary(session.get("hardware")))
+            rss = session.get("workerRSSBytes")
+            resident = (f"   •   Worker resident {rss / MIB:.1f} MiB"
+                        if self.incoming and session["state"] in ("active", "testing")
+                        and type(rss) is int and 0 < rss < 2**63 else "")
             self.status.configure(text=(
                 f"{session['mib']} MiB  •  {session['seconds']} s duration"
                 f"  •  {session['remaining']} s left\n"
-                f"Allocated {session['used'] / MIB:.2f} MiB   •   Route {session['route']}"
+                f"Allocated {session['used'] / MIB:.2f} MiB   •   Route {session['route']}{resident}"
             ))
             self.progress.configure(value=session["progress"])
             self.note.configure(text="\n".join(filter(None, (session["reason"], session["result"]))))

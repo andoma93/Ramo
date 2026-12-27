@@ -432,6 +432,13 @@ struct ModelTests {
     }
 
     @MainActor static func budgetTests() {
+        var sample = session("storage", "active")
+        precondition(sample.workerMemory == nil)
+        sample.workerRSSBytes = 2 * 1_048_576
+        precondition(sample.workerMemory?.contains("MiB") == true)
+        precondition(sample.reviewKey == session("storage", "active").reviewKey)
+        sample.workerRSSBytes = -1
+        precondition(sample.workerMemory == nil)
         precondition(sampleBudget.risk(1024) == .low && sampleBudget.risk(1025) == .moderate)
         precondition(sampleBudget.risk(1792) == .moderate && sampleBudget.risk(1793) == .high)
         precondition(sampleBudget.risk(2560) == .high && sampleBudget.risk(2561) == .exceedsLimit)

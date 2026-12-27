@@ -139,11 +139,12 @@ func childMain(args []string) int {
 }
 
 type engine struct {
-	mu     sync.Mutex
-	in     io.WriteCloser
-	out    io.ReadCloser
-	cancel context.CancelFunc
-	done   chan struct{}
+	process *os.Process
+	mu      sync.Mutex
+	in      io.WriteCloser
+	out     io.ReadCloser
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 func spawnEngine(parent context.Context, deadline time.Time, adaptive bool) (*engine, error) {
@@ -182,7 +183,7 @@ func superviseEngine(cmd *exec.Cmd, stop context.CancelFunc, startup time.Durati
 		input.Close()
 		return nil, err
 	}
-	e := &engine{in: input, out: r, cancel: stop, done: make(chan struct{})}
+	e := &engine{process: cmd.Process, in: input, out: r, cancel: stop, done: make(chan struct{})}
 	go func() { cmd.Wait(); r.Close(); stop(); close(e.done) }()
 	timer := time.AfterFunc(startup, stop)
 	var ready [1]byte

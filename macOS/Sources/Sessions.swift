@@ -225,7 +225,7 @@ private struct QwenChecks: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("Select a trusted local Python environment with Ramo SDK 0.8.0 and MLX. The folder path stays on this Mac.")
+            Text("Select a trusted local Python environment with Ramo SDK 0.9.0 and MLX. The folder path stays on this Mac.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("Choose environment…", action: choose)
@@ -385,6 +385,10 @@ struct SessionCard: View {
                 } else {
                     Text("\(session.used) bytes in use · \(session.mib) MiB reserved")
                         .monospacedDigit().font(.callout)
+                }
+                if incoming, let memory = session.workerMemory {
+                    Text(memory).monospacedDigit().font(.callout)
+                        .help("Current resident memory of the local worker, including runtime overhead. Sampled locally and never sent to the requester.")
                 }
                 if session.state == "testing" {
                     let task = session.workload == .qwen ? "MLX computation" :

@@ -171,6 +171,12 @@ struct Session: Decodable, Identifiable {
     var hardware: Hardware?
     var metrics: [LinkMetric]?
     var automatic: Bool?
+    var workerRSSBytes: Int?
+
+    var workerMemory: String? {
+        guard granted, let bytes = workerRSSBytes, bytes > 0 else { return nil }
+        return "Worker resident memory · \((Double(bytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))) MiB"
+    }
 
     var granted: Bool { state == "active" || state == "testing" }
 

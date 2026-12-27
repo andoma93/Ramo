@@ -1,8 +1,14 @@
 # Ramo Python SDK
 
-A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. SDK 0.8.0 supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
+A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. SDK 0.9.0 supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-Run Python 3.10 or later. The core client uses only the standard library. For peer operations, use matching Ramo 0.8.0 builds on both devices. The requester needs an SDK-capable `ramo-agent` and the provider needs the desktop app. The Python package contains no executables or model files.
+Run Python 3.10 or later. The core client uses only the standard library. For peer operations, use matching Ramo 0.9.0 builds on both devices. The requester needs an SDK-capable `ramo-agent` and the provider needs the desktop app. The Python package contains no executables or model files.
+
+## Run a trial
+
+- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.9.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
+- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.9.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
+- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.9.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
 
 ## Generate locally
 
@@ -36,7 +42,7 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_laye
 
 Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
 
-To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.8.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.9.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -108,7 +114,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.8.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.9.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 

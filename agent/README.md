@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.8.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.9.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` workload and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -55,6 +55,8 @@ If saving fails, `accessError` stays visible and automatic approval pauses. The 
 ### Provider memory budget
 
 The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The current maximum is the remaining available memory after this reserve, capped at 65,536 MiB (64 GiB) per grant. The low and recommended values are 40% and 70% of that maximum, rounded down to whole MiB. The initial agent limit is the recommendation clamped to 1–1,024 MiB. Owners must explicitly raise it to share more. An initial limit of 1 MiB cannot override a zero budget.
+
+Only the provider sees `workerRSSBytes` in the local desktop snapshot. It samples the current resident set of the supervised worker at most once per second. It omits missing readings and clears them on worker replacement. The number can include shared pages and runtime overhead. It is independent of the grant size. No PID or RSS value enters discovery or the peer protocol.
 
 The desktop receives refreshed estimates about once per second. The provider checks current availability on each manual or automatic approval, at acceptance and after worker startup. Low memory or a pressure signal stops new grants. Three consecutive low readings, or a single reading below half the reserve, end an active incoming grant. The memory worker also checks headroom before allocations and periodically during uploads. These checks reduce risk. A quota measures payload bytes and cannot cap total process or accelerator memory.
 

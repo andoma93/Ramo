@@ -4,11 +4,13 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.8.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.9.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
 ## What you can try
+
+Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 experiment](MODELS.md#alternate-local-and-delegated-runs) or [CPU and GPU comparison](sdk/HARDWARE.md).
 
 - **Set a live sharing limit.** Drag the slider, enter an exact number or use the recommendation. The provider keeps a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
 - **Approve a known peer until revoked.** Save a narrow permission after checking fingerprints. New sessions still require the owner to offer on the approved link. [Review or revoke a decision](RESOURCES.md#grant-and-revoke-access).
@@ -25,7 +27,7 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.8.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.8.0/Ramo-0.8.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.9.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.9.0/Ramo-0.9.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -280,7 +282,7 @@ The context manager releases the block. The agent publishes a block only after t
 
 ## Build plan
 
-Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Version 0.8.0 covers hardware budgets, scoped access and measured CPU/GPU scheduling in steps 17–21. Run physical tests with internet access disabled and all required software already installed.
+Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Version 0.8.0 covers hardware budgets, scoped access and measured CPU/GPU scheduling in steps 17–21. Version 0.9.0 adds three reproducible hardware trials in steps 22–24. Run physical tests with internet access disabled and all required software already installed.
 
 ### Step 1 — Prove the permission model locally
 
@@ -430,12 +432,27 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Compare eight different prompts across CPU, full Metal and partial Metal execution. Record disagreement and withhold the mixed-batch ranking when any token differs.
 - [ ] Repeat with independent physical GPUs, power and thermal measurements and the full Qwen3 MoE layer on a second Mac.
 
-### Next hardware trials
+### Step 22 — Test repeated access and revocation
 
-1. **Two Macs.** On each trusted interface test one-time approval, a saved rule after restarting the provider and revocation during a transfer. Record the advertised limit, host reserve and resident memory on both sides. Check that the other providers keep working when one leaves.
-2. **One prompt.** Alternate M5-only decode with M5 plus an M2 Pro executing resident experts. Start with one bank and match token IDs for repeated and new prompts. Measure time to first token, steady decode, memory saved and bytes per token separately for Wi-Fi and Thunderbolt. Include upload time in cold runs.
-3. **Mixed hardware.** On a machine with a discrete GPU, verify VRAM availability and actual offload before allocating work. Compare CPU alone, GPU alone, partial offload and independent jobs. Measure temperature, sustained throughput and power. Add a third computer only after measuring the additional transfer and setup time.
-4. **Placement decisions.** Keep one backend for requests that need repeatable tokens. Prefer running the expert near its weights when that reduces measured delay. Keep a worker idle if scheduling it would increase completion time or compromise the host reserve. Compare with Infer Ring on the same checkpoint, quantization, prompts and hardware before claiming a speed advantage.
+- [x] Add a [guided two-computer trial](sdk/PEER_TRIAL.md) with one-time approval, a saved rule, a provider restart, revocation during reads and a new manual request. Keep operator observations separate from measured transfers. A second provider is optional.
+- [x] Sample resident memory of the local provider worker and show it separately from logical bytes. Verify two simultaneous providers over loopback, including revocation in the middle of a write.
+- [ ] Repeat the complete sequence over physical Wi-Fi and Thunderbolt. Check both owners' local readings and verify the third computer stays available.
+
+### Step 23 — Compare one prompt with resident peer experts
+
+- [x] Upload one MLX expert bank once, alternate the order of local and delegated runs, check a new prompt and release the local control bank. Report startup, time to first token, decode, bytes, paired wins and the change in peak MLX allocation.
+- [x] Run all 48 Qwen3-30B-A3B layers on one Mac using two processes. [Read the measurements](MODELS.md#paired-placements-on-one-mac).
+- [ ] Repeat with a separate MLX provider on each physical link. Record upload, latency and memory savings before considering additional layers.
+
+### Step 24 — Compare CPU, partial GPU and full GPU execution
+
+- [x] Add a [local hardware trial](sdk/HARDWARE.md) that verifies the number of GPU layers, checks RAM and discrete AMD VRAM where supported, reads available sensors, and tests independent jobs. Reject comparisons with differing output IDs.
+- [x] Measure CPU, partial and full Metal placement and independent jobs on an M5. [Read the results](RESOURCES.md#cpu-and-metal-trial).
+- [ ] Run on an actual RX 580 with a compatible Linux runtime. Confirm the card, free VRAM and sustained performance before considering a third computer.
+
+### Next placement decisions
+
+Keep one backend for requests that need repeatable tokens. Prefer running the expert near its weights when that reduces measured delay. Keep a worker idle if scheduling it would increase completion time or compromise the host reserve. Compare with Infer Ring on the same checkpoint, quantization, prompts and hardware before claiming a speed advantage.
 
 ## Benchmarks
 

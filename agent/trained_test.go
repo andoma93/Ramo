@@ -64,7 +64,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 	approval := command{Op: "allow", Workload: "blocks", Mib: 384, Seconds: 600}
 	switch plan {
 	case "storage", "cache", "prefetch":
-	case "remote":
+	case "remote", "paired":
 		python := os.Getenv("RAMO_SDK_PYTHON")
 		approval.Workload = "qwen"
 		approval.Cpu, approval.Gpu, approval.Model = true, true, true
@@ -73,7 +73,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 			t.Fatal("remote requires an installed SDK virtual environment")
 		}
 	default:
-		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch or remote")
+		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch, remote or paired")
 	}
 	link := os.Getenv("RAMO_TEST_LINK")
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
@@ -152,6 +152,7 @@ func TestTrainedExpertStorage(t *testing.T) {
 		Calls     int              `json:"calls"`
 		ComputeMS float64          `json:"compute_ms"`
 		Stats     map[string]int64 `json:"stats"`
+		Paired    json.RawMessage  `json:"paired"`
 	}
 	if !out.Scan() || strictJSON(out.Bytes(), &report) != nil || len(report.Local) != 10 || len(report.Remote) != 10 ||
 		report.LoadMS <= 0 || report.UploadMS <= 0 || report.Written != int64(report.Used) ||
@@ -165,7 +166,17 @@ func TestTrainedExpertStorage(t *testing.T) {
 		}
 	}
 	cacheKeys := []string{"hits", "misses", "evictions", "prefetched", "useful", "unused", "resident_bytes", "peak_bytes", "steps"}
-	if plan == "remote" {
+	if plan == "paired" {
+		var details struct {
+			IDs   bool `json:"same_ids"`
+			Pairs int  `json:"pairs"`
+			Bank  int  `json:"bank_bytes"`
+		}
+		if json.Unmarshal(report.Paired, &details) != nil || !details.IDs || details.Pairs != 10 || details.Bank != report.Used {
+			t.Fatal("unexpected paired trial")
+		}
+	}
+	if plan == "remote" || plan == "paired" {
 		if report.Calls < 11 || report.Sent <= 0 || report.Received <= 0 || report.ComputeMS <= 0 ||
 			report.Read != 0 || report.ReadMS != 0 || report.Stats != nil {
 			t.Fatal("missing or inconsistent remote expert metrics")
@@ -207,10 +218,14 @@ func TestTrainedExpertStorage(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Logf("Same host, local first, then %s. Each mode has one warm-up and ten timed trials. Totals include warm-up and exclude the unseen prompt.", plan)
+	if plan == "paired" {
+		t.Logf("Same host, ten alternating pairs. Totals include warm-up, held-out input and final remote-only run. Paired report %s", report.Paired)
+	} else {
+		t.Logf("Same host, local first, then %s. Each mode has one warm-up and ten timed trials. Totals include warm-up and exclude the unseen prompt.", plan)
+	}
 	t.Logf("load_ms=%.3f upload_ms=%.3f ids=%d unseen_ids=%d bytes_written=%d used_bytes=%d released_used_bytes=0",
 		report.LoadMS, report.UploadMS, report.IDs, report.UnseenIDs, report.Written, report.Used)
-	if plan == "remote" {
+	if plan == "remote" || plan == "paired" {
 		t.Logf("sent_bytes=%d received_bytes=%d calls=%d compute_ms=%.3f",
 			report.Sent, report.Received, report.Calls, report.ComputeMS)
 	} else {

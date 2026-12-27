@@ -105,6 +105,7 @@ func (a *agent) replaceEmpty(s *session, old *worker) *worker {
 		return nil
 	}
 	s.worker = nil
+	s.WorkerRSSBytes = 0
 	a.mu.Unlock()
 	old.input.Close()
 	select {

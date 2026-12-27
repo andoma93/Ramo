@@ -32,6 +32,7 @@ class MLXBackend:
             mx.set_cache_limit(128 * 1024**2)
         self.model, config = load_model(path, lazy=stream, trust_remote_code=False)
         self.files = []
+        self._control = None
         if stream:
             # Drop the lazy tensors before evaluating the resident half.
             index = {}
@@ -90,12 +91,27 @@ class MLXBackend:
         mlp.switch_mlp = _PagedExperts(mlp.switch_mlp, mlp.num_experts, upload, fetch, observe)
         mx.clear_cache()
 
-    def remote(self, layer, upload, evaluate):
+    def remote(self, layer, upload, evaluate, *, compare=False):
         if self.model.model_type != "qwen3_moe":
             raise ValueError("Expected Qwen3 MoE.")
         block = self.model.model.layers[layer]
-        block.mlp = _RemoteMLP(block.mlp, upload, evaluate)
+        delegate = _RemoteMLP(block.mlp, upload, evaluate)
+        if compare:
+            # Only paired trials retain the original weights after upload.
+            self._control = (block, block.mlp, delegate)
+        block.mlp = delegate
         mx.clear_cache()
+
+    def placement(self, mode):
+        if self._control is None or mode not in ("local", "remote", "release_control"):
+            raise ValueError("No paired expert trial is active.")
+        mx.synchronize(generation_stream)
+        block, original, delegate = self._control
+        block.mlp = original if mode == "local" else delegate
+        if mode == "release_control":
+            self._control = None
+            del original
+            mx.clear_cache()
 
     def close(self):
         mx.synchronize()

@@ -51,6 +51,7 @@ type agent struct {
 	connecting      context.CancelFunc
 	updates         chan struct{}
 	lastPrompt      time.Time
+	lastRSSSample   time.Time
 }
 type session struct {
 	profileSent bool
@@ -374,6 +375,7 @@ func (a *agent) runDesktop(input io.Reader, output io.Writer) {
 		case <-closed:
 			return
 		case <-clock.C:
+			a.sampleWorkerRSS()
 			a.tick()
 		case <-a.updates:
 			if updates.Encode(a.snapshot()) != nil {

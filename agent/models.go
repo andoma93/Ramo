@@ -70,6 +70,9 @@ type person struct {
 	Access      *accessView `json:"access,omitempty"`
 }
 type sessionView struct {
+	// Provider desktop only. Zero means no current measurement.
+	WorkerRSSBytes int64 `json:"workerRSSBytes,omitempty"`
+
 	Automatic   bool          `json:"automatic"`
 	Hardware    *peerHardware `json:"hardware,omitempty"`
 	Metrics     []linkMetric  `json:"metrics,omitempty"`

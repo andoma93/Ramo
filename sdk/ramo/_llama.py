@@ -83,24 +83,24 @@ def _load_native(api, path, context, layers, threads):
     # This process owns one model. Keep the callback local to its load.
     previous, user = api.llama_log_callback(), ctypes.c_void_p()
     api.llama_log_get(ctypes.byref(previous), ctypes.byref(user))
-    actual = 0
+    actual = total = 0
 
     @api.llama_log_callback
     def capture(level, message, data):
-        nonlocal actual
+        nonlocal actual, total
         if message:
-            match = re.search(rb"offloaded ([0-9]{1,5})/[0-9]{1,5} layers to GPU", message)
+            match = re.search(rb"offloaded ([0-9]{1,5})/([0-9]{1,5}) layers to GPU", message)
             if match:
-                actual = int(match[1])
+                actual, total = int(match[1]), int(match[2])
 
     api.llama_log_set(capture, None)
     try:
         model = api.Llama(**options)
     finally:
         api.llama_log_set(previous, user)
-    if actual < 1:
+    if not 1 <= actual <= total or (layers == -1 and actual != total):
         model.close()
-        raise ValueError("The runtime did not confirm any GPU layers.")
+        raise ValueError("The runtime did not confirm the requested GPU offload.")
     return model, actual
 
 

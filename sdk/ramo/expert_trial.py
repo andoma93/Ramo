@@ -1,0 +1,159 @@
+"""Alternate local and peer Qwen3 inference on one checkpoint and one bank upload."""
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from statistics import median
+
+from .client import Client, RamoError, Terms, _integer
+from .model import LocalModel
+
+PROMPT = "The capital of Italy is"
+UNSEEN = "The largest planet in the Solar System is"
+
+
+def _measure(model, prompt, limit, reference=None, storage=None):
+    if storage is not None:
+        before = (storage.calls, storage.sent_bytes, storage.received_bytes, storage.compute_ms)
+    start = time.perf_counter()
+    result = model.generate(prompt, max_tokens=limit)
+    wall = (time.perf_counter() - start) * 1000
+    ids = result.token_ids
+    if (not isinstance(ids, tuple) or not 2 <= len(ids) <= limit or
+            any(type(i) is not int or not 0 <= i < 2**31 for i in ids) or
+            (reference is not None and ids != reference)):
+        raise RamoError("Missing or different token IDs. No speed comparison is valid.")
+    row = dict(ttft_ms=result.ttft_ms, elapsed_ms=result.elapsed_ms, decode_tps=result.decode_tps,
+               peak_bytes=result.peak_bytes, wall_ms=wall)
+    if (any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in row.values())
+            or result.elapsed_ms < result.ttft_ms):
+        raise RamoError("Missing or invalid MLX measurements.")
+    if storage is not None:
+        row.update(calls=storage.calls - before[0], sent=storage.sent_bytes - before[1],
+                   received=storage.received_bytes - before[2], wait_ms=storage.compute_ms - before[3])
+    return ids, row
+
+
+def _stats(rows):
+    return {key: median(r[key] for r in rows) for key in rows[0]}
+
+
+def _sample(model, storage, mode, prompt, limit, reference):
+    model._run("placement", mode=mode)
+    ids, row = _measure(model, prompt, limit, reference, storage)
+    if mode == "local":
+        if any(row[key] != 0 for key in ("calls", "sent", "received", "wait_ms")):
+            raise RamoError("The local control used a peer.")
+    elif min(row[key] for key in ("calls", "sent", "received", "wait_ms")) <= 0:
+        raise RamoError("The peer did not execute the selected layer.")
+    return ids, row
+
+
+def compare(model, storage, reference, *, limit=8, repetitions=10):
+    """Use a retained local control, then drop it to measure actual MLX savings."""
+    _integer(repetitions, 2, 20)
+    _integer(limit, 2, 128)
+    if repetitions % 2:
+        raise ValueError("Provide an even number of pairs.")
+    _, first = _sample(model, storage, "remote", PROMPT, limit, reference)
+    samples = {"local": [], "remote": []}
+    for i in range(repetitions):
+        for mode in (("local", "remote") if i % 2 == 0 else ("remote", "local")):
+            _, row = _sample(model, storage, mode, PROMPT, limit, reference)
+            samples[mode].append(row)
+    other, here = _sample(model, storage, "local", UNSEEN, limit, None)
+    _, there = _sample(model, storage, "remote", UNSEEN, limit, other)
+    _, dropped = _sample(model, storage, "release_control", PROMPT, limit, reference)
+    local, remote = map(_stats, (samples["local"], samples["remote"]))
+    wins = sum(r["wall_ms"] < l["wall_ms"] for l, r in zip(samples["local"], samples["remote"]))
+    return dict(pairs=repetitions, paired_wins=wins, same_ids=True, tokens=len(reference),
+                unseen_tokens=len(other), load_ms=model.load_ms, upload_ms=storage.upload_ms,
+                bank_bytes=storage.bytes_written, first_remote=first,
+                remote_start_ms=model.load_ms + storage.upload_ms + first["wall_ms"],
+                local=local, remote=remote, held_out=dict(local=here, remote=there),
+                payload_per_output_token=(remote["sent"] + remote["received"]) / len(reference),
+                wall_change_percent=100 * (remote["wall_ms"] / local["wall_ms"] - 1),
+                after_drop=dropped, mlx_peak_reduction_bytes=local["peak_bytes"] - dropped["peak_bytes"],
+                samples=samples)
+
+
+def _request(client, link):
+    from .__main__ import verify, _safe
+    client.select([link], browse=True)
+    nearby = client.discover(4)
+    if not nearby:
+        raise RamoError("No compatible provider on this link.")
+    for i, peer in enumerate(nearby, 1):
+        print(f"{i}. {_safe(peer.name)} (unverified)")
+    n = _integer(int(input("Provider number: ")), 1, len(nearby))
+    terms = Terms(384, 600, "qwen", model=True, cpu=True, gpu=True)
+    return client.request(nearby[n - 1], terms, link=link, verify=verify)
+
+
+def trial(args):
+    with Client(args.agent) as client:
+        if not client.budget["maximumMiB"]:
+            raise RamoError("No available memory headroom.")
+        with LocalModel("mlx", args.model, cpu=True, gpu=True, stream=True,
+                        resident_layers=args.resident_layers, timeout=360) as model:
+            reference, cold = _measure(model, PROMPT, args.max_tokens)
+            print("Local baseline complete. Select a trusted provider.", flush=True)
+            lease = _request(client, args.link)
+            try:
+                with model.remote_experts(lease, layer=args.layer, share_weights=True,
+                                          share_activations=True, compare=True) as storage:
+                    print("Bank uploaded. Comparing placements.", flush=True)
+                    report = compare(model, storage, reference, limit=args.max_tokens,
+                                     repetitions=args.repetitions)
+                    report.update(cold_local=cold, local_start_ms=model.load_ms + cold["wall_ms"],
+                                  layer=args.layer, resident_layers=args.resident_layers)
+                    if lease.status()["route"] != args.link or lease.status()["used"] != storage.bytes_written:
+                        raise RamoError("Unexpected route or provider allocation.")
+                    report["route_metrics"] = [{k: v for k, v in rec.items() if k != "link"}
+                                               for rec in lease.metrics if rec["selected"]]
+                if lease.status()["used"] != 0:
+                    raise RamoError("Provider release could not be verified.")
+            finally:
+                lease.close()
+            if client.total_mib:
+                raise RamoError("Grant still active.")
+            report["released_bytes_in_use"] = 0
+            return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agent")
+    parser.add_argument("--model", required=True, help="Local MLX Qwen3 MoE directory")
+    parser.add_argument("--link", required=True, help="One trusted interface ID")
+    parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--resident-layers", type=int, default=10)
+    parser.add_argument("--max-tokens", type=int, default=8)
+    parser.add_argument("--repetitions", type=int, choices=range(2, 21, 2), default=10)
+    for flag in ("cpu", "gpu", "share-weights", "share-activations"):
+        parser.add_argument("--" + flag, action="store_true", required=True)
+    parser.add_argument("--report", type=Path, help="New local JSON file without prompts or identities")
+    args = parser.parse_args(argv)
+    if not 0 <= args.layer < args.resident_layers <= 255 or not 2 <= args.max_tokens <= 128:
+        parser.error("Choose a resident expert layer and 2 to 128 tokens.")
+    try:
+        if args.report and args.report.exists():
+            raise ValueError("Choose a new report file.")
+        print("One bank and input activations will be shared. Use only a trusted provider and model.")
+        data = json.dumps(trial(args), allow_nan=False)
+        if args.report:
+            with args.report.open("x", encoding="utf-8") as out:
+                out.write(data + "\n")
+        print(data)
+        return 0
+    except (RamoError, ValueError, OSError, EOFError, KeyboardInterrupt) as exc:
+        print(str(exc) if isinstance(exc, RamoError) else "Trial interrupted or invalid input.",
+              file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

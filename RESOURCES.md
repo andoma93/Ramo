@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.8.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.9.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Choose a limit
 
@@ -74,3 +74,17 @@ The local generation benchmark used llama-cpp-python 0.3.38 with a temporary Q4_
 All token IDs matched. The concurrent configuration won 10 of 10 pairs with a 20.6% increase in median aggregate throughput. This result is specific to independent jobs on one Mac. It establishes no corresponding improvement for a single stream, a second physical GPU, Qwen3-30B-A3B or Infer Ring.
 
 A second test used eight different prompts at the same 12-token limit. The comparison stopped on a token mismatch and produced no speed ranking. Running each input twice in opposite orders on each worker showed stable output within each backend. Seven of the eight outputs matched across backends. On `Two plus two equals`, CPU produced ` four.` and Metal produced ` four,` at the first two tokens. The second token also differed with 18 of 37 layers offloaded. This test measures exact token agreement. It does not measure accuracy. A successful calibration does not guarantee identical outputs for new inputs. Keep one backend when reproducibility matters.
+
+## CPU and Metal trial
+
+The [hardware trial](sdk/HARDWARE.md) used the same M5, GGUF, prompt, context and four threads per worker as the previous test. The requested partial placement was 18 layers. Each single-worker configuration ran one warm-up and six measured 12-token completions. All token IDs matched for this input. Medians follow.
+
+| Worker | Confirmed GPU layers | First token | Decode tokens/s | Completion tokens/s including startup of the prompt |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 0 | 123.0 ms | 29.22 | 24.02 |
+| Partial Metal | 18 | 78.0 ms | 34.18 | 30.04 |
+| Full Metal | 37 | 26.4 ms | 41.81 | 41.46 |
+
+The individual trials exclude model loading. Full Metal was fastest on this input. The first attempt to start the two-worker trial stopped at the headroom check after the individual runs. The released command waits up to 15 seconds for memory to become available. On a new run the wait was 0.51 s. The system reserve remained 3,072 MiB.
+
+Across six alternating pairs of eight independent requests, median aggregate throughput rose from 40.09 to 47.21 tokens/s with CPU and Metal working together. The concurrent pool won all six pairs, a 17.8% increase in median throughput on this batch. The result does not predict single-chat speed. No temperature, power or discrete VRAM readings were available on this Mac. The Linux AMD checks have automated fixture coverage only.

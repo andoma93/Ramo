@@ -11,6 +11,16 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.9.0 results
+
+Local Apple silicon checks passed the Swift suite, 71 Go tests with the race detector, 35 Rust tests, 148 SDK tests with MLX and 23 Tk desktop tests. A second SDK run without MLX ran 142 tests with the optional Metal class skipped.
+
+The [two-provider integration test](agent/trial_test.go) uses temporary identities, a temporary decision file, TLS over loopback and separate Rust processes. It verifies one-time access, saves a rule, starts a new provider from the same identity and reloads that rule. A 64 MiB block was fully verified with an independent 8 MiB block on a second provider. In one run the first worker reported 66.38 MiB resident. After release the empty worker was replaced. The test then revoked a transfer with 1 MiB acknowledged and a further 128 KiB of a frame written. It observed shutdown in 4.54 ms in that run. The next request needed manual approval, the other provider's 8 MiB still matched, and all grants ended. This timing is a single software observation on one computer.
+
+To repeat, build the release worker, export `RAMO_WORKER` pointing to it and run `go test -count=1 -run '^TestTrialSavedAccessAndRevocation$' -v .` from `agent`. For an actual link use the [guided trial](sdk/PEER_TRIAL.md). A Wi-Fi provider was discovered and a temporary request ended before approval. No data was transferred on that link in this trial. The physical restart and revocation sequence remains open.
+
+The [paired MLX test](MODELS.md#paired-placements-on-one-mac) passed with both the generated fixture and all 48 layers of Qwen3-30B-A3B on one Mac. The [GGUF hardware trial](RESOURCES.md#cpu-and-metal-trial) passed with 0, 18 and 37 GPU layers. Separate MLX devices, Thunderbolt, a physical RX 580 and its sensors remain unverified.
+
 ## Version 0.8.0 results
 
 The [source workflow](https://github.com/andoma93/Ramo/actions/runs/52105285479) passed on Apple silicon, Linux x64 and Windows x64. Both portable archives matched their workflow digests. All seven [release files](https://github.com/andoma93/Ramo/releases/tag/v0.8.0) were downloaded again and compared byte for byte. All five package checksums and both Sparkle signatures passed. The 14 Python modules in the public wheel matched the source files.
