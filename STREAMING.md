@@ -1,5 +1,7 @@
 # Streaming policy and contiguous experts
 
+This page records version 0.20.0. See the [0.21.0 decode experiments](DECODE.md) for dynamic reservation, packed groups and per-token measurements. In the current app choose **Fixed** under **Decode reserve** to reproduce the original reservation.
+
 These local options target stalls when a new prompt selects different experts. They preserve the original [Qwen3-30B-A3B 4-bit weights](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit/tree/d388dead1515f5e085ef7a0431dd8fadf0886c57). The target is **at least 35 decode tokens/s on every changed prompt** with the same greedy tokens as Standard MLX. At that rate the average time between two consecutive output tokens must stay within 28.57 ms for each reply.
 
 ## M5 measurements

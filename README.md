@@ -593,14 +593,23 @@ On an [M5 with 24 GiB](STREAMING.md#m5-measurements), reserving one decode step 
 
 The [decode guide](DECODE.md) covers the optional dynamic reserve and direct groups in **Streamlined Metal**. The [profiling guide](examples/STREAM_PROFILE.md) explains how to time ordinary generation, file access, copies and sampled Metal command buffers separately.
 
-- [ ] Measure per-token file waits, slot copies and GPU execution on the same inputs. Include a warm replay to estimate how much time is recoverable by improving storage alone.
+- [x] Measure per-token source page access, slot copies and sampled GPU execution on the same inputs. Include immediate warm replays.
 - [x] Trigger the reserve only when recent selections repeatedly miss at the current budget. Check both recovery and the cost of switching back on new topics.
-- [ ] Compare direct views of small, aligned groups of packed rows against copying into the cache. Limit mapped bytes, verify every output and measure first-token and worst-response latency.
+- [x] Compare direct views of small, aligned groups of packed rows against copying into the cache. Limit mapped bytes, verify every output and measure first-token and worst-response latency.
+- [ ] Sustain 35 decode tokens/s on **every** changed prompt with the reference output.
+
+On the [M5 test host](DECODE.md#m5-measurements), dynamic reservation raised the minimum from 15.54 to 16.17 tokens/s on 24 short answers at 6,000 MiB. Aggregate decode moved from 23.40 to 23.45. No configuration reached 35 on any of the 228 changing-prompt replies. Six of 12 immediate repeats did so in a separate profiling run.
+
+### Step 35.7 — Reduce time spent waiting for cold rows
+
+- [ ] Compare one, two and four simultaneous page reads under the same memory limit. Track read amplification, CPU time and tail latency across both prompt sets.
+- [ ] Measure when splitting a layer between hits and misses is worth the extra Metal submissions. Compare a single dispatch with asynchronous overlap by number of misses.
+- [ ] Compare keeping costly rows against keeping frequently selected rows. Train any thresholds on the first schedule only, then freeze them and alternate run order on the held-out set.
 
 ### Step 36 — Evaluate placement on physical computers
 
 - [x] Measure a [USB network between two Macs](MODELS.md#qwen3-computation-over-usb-networking) with a one-bank control. Check which interface carried the traffic.
-- [ ] Resolve the two-layer token discrepancy on the physical M2 Pro before using its timings.
+- [ ] Resolve the [complete-layer discrepancy](MODELS.md#checking-complete-layers) with one and two layers on the physical M2 Pro before using timings.
 - [ ] Compare the best local policy against approved distributed runs over Wi-Fi and Thunderbolt. Include upload, prompt processing, decoding and revocation.
 
 ### Next placement decisions

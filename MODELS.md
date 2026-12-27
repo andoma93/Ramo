@@ -87,6 +87,8 @@ The local expert cache menu also offers **Mapped Metal**, **Native Metal** and *
 
 ### Protect the cache and try packed expert rows
 
+See the [dynamic reserve and direct group measurements](DECODE.md) before choosing a configuration. These options are experimental. The default local model mode is unchanged.
+
 Select **Streamlined Metal** in the Mac global expert cache controls. **Decode reserve** starts at **Fixed** and **Protect cache during prefill** starts enabled. The equivalent CLI flags are `--reserve-round` and `--prefill-guard`. Choose **Dynamic** to reserve space only after repeated misses. Use `--dynamic-reserve` in place of `--reserve-round`, or pass `dynamic_reserve=True` to `LocalModel`. The two reserve modes are mutually exclusive.
 
 To map the first eight experts per streamed layer, select a trusted [packed file](STREAMING.md#pack-the-original-rows) and set **Direct groups** to **1**. For `generate` or `serve`, use `--packed-experts experts.ramopack --direct-groups 1`. In Python pass `packed_experts="experts.ramopack", direct_groups=1`. You can map up to eight consecutive groups starting at the first expert. Each group costs 20.25 MiB per streamed layer. With no fully mapped layers, one group uses 972 MiB across 48 layers. Leave at least 32 MiB for the cache pool. Native Metal is optional. See the [streaming guide](STREAMING.md) for requirements, controls and benchmarks.
@@ -300,7 +302,21 @@ The [USB measurements](examples/results/usb-bank-m5-m2pro.json) show a **10.7% d
 
 The upload was 4.84 times as fast and the measured delegated decode rate was 28.8% higher than in the earlier session. Software versions, OS file caches, system activity and trial times differed. These ratios describe two observations. They cannot isolate the effect of replacing Wi-Fi with the cable. This trial also uses a different generation and caching path from the [local M5 streaming experiments](DECODE.md).
 
-A separate 768 MiB grant uploaded two complete layers. The first remote reply failed the token comparison. We discarded those timings. Two requests for a single complete layer expired without a grant. A diagnostic using the same native helper on the **M5 alone** matched the local token IDs on both inputs for one and two complete layers. The cross-device discrepancy is unresolved. The updated trial distinguishes invalid generations from divergent sequences and reports the matching prefix length without logging tokens.
+#### Checking complete layers
+
+A separate 768 MiB grant uploaded two complete layers. The first remote reply failed the token comparison. We discarded those timings. After two expired requests, the provider approved one complete layer in a new 448 MiB grant. Both eight-token public prompts failed the comparison in that test. The first reply matched for two tokens. Its third, fourth, fifth, sixth and eighth tokens differed. A diagnostic using the native helper on the **M5 alone** matched the local token IDs on both inputs for one and two complete layers.
+
+For the approved single-layer diagnostic the requester used SDK 0.21.0 with the 0.20.0 agent. We mirrored the first prompt's framed layer requests and original weights to a second helper on the M5 while the M2 Pro served the real model. Both helpers received the same hidden states in the same order. Only the M2 output was returned to the model. The extra local work invalidates timings even independently of the token mismatch. No hidden states were saved.
+
+| Starting position | BF16 elements compared | Unequal values | Maximum absolute difference |
+| --- | ---: | ---: | ---: |
+| 0, four prompt positions | 8,192 | 0 | 0 |
+| 4, final prompt position | 2,048 | 130 | 0.000244140625 |
+| 5 through 8 | 8,192 | 0 | 0 |
+| 9 | 2,048 | 697 | 0.001953125 |
+| 10 through 12 | 6,144 | 0 | 0 |
+
+This identifies a difference in returned layer values before sampling. The comparison does not pinpoint the first divergent kernel, prove the cause or isolate attention from routing and reduction. The next diagnostic should compare those operations with the same input tensors on each chip. The updated trial distinguishes invalid generations from divergent sequences and reports the matching prefix length without logging tokens.
 
 ### Qwen3 computation over Wi-Fi
 

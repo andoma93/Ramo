@@ -11,6 +11,20 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.21.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.21.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
+
+All three [release jobs](https://github.com/andoma93/Ramo/actions/runs/52166733843) passed. The Linux x64 and Windows x64 downloads matched the CI artifact digests. Local Apple silicon checks passed for Swift, 86 Go race tests, 36 Rust tests, 31 portable desktop tests, a Tk smoke test and 31 benchmark tests with NumPy. The base SDK run completed 321 tests with 11 skips. The MLX environment completed 356 SDK tests with one skip. All six installed-wheel native tests passed on each of the macOS 15 and 27 MLX builds on the same Mac. All 31 SDK Python modules and the C++ source in the wheel matched the checkout.
+
+### Streaming and placement
+
+The [M5 benchmark](DECODE.md#m5-measurements) checked 216 replies totaling 9,216 generated tokens plus a separate 12-reply pack repeat. All matched the 4-bit reference by length and token ID digest. Three profiler runs added 72 verified replies with 2,304 generated tokens. Memory pressure was normal at the logged request boundaries. The native and page probes used SDK 0.20.0. The optional command-buffer probe used SDK 0.21.0.
+
+A SwiftUI preview checked the initial and dynamic reserve controls with and without a file. A headless test used the real `LocalModelRunner` under simulated idle discovery with the installed SDK, three mapped layers, Native Metal, one direct group per streamed layer and dynamic reservation. One worker answered four requests, changed topic, repeated the first reply twice and unloaded. A separate local SDK test with dynamic reservation and prefill protection produced identical text through a desktop worker, four CLI completions and four authenticated loopback HTTP calls.
+
+The [physical USB network test](MODELS.md#qwen3-computation-over-usb-networking) passed with one bank using the previous requester version. One and two complete layers failed output validation. The [single-layer diagnostic](MODELS.md#checking-complete-layers) used SDK 0.21.0 with the 0.20.0 agent and recorded differing BF16 elements on two of ten calls. The standalone M5 control with the same native helper matched on each of the two eight-token inputs for both layer counts. No Thunderbolt bridge, installed-app interaction or physical cross-platform test was verified.
+
 ## Version 0.20.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.20.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. This check did not install the update over a running app.
