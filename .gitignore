@@ -1,0 +1,43 @@
+# Rust and local toolchains
+/target/
+/dist/
+/.cargo/
+/.rustup/
+*.profraw
+
+# Local settings and desktop files
+.env
+.env.*
+!.env.example
+.ramo/
+.local/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+*.dmp
+*.crash
+
+# Device identities, signing material, and credentials
+secrets/
+credentials/
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+*.mobileprovision
+*.keychain*
+*.keystore
+
+# Local models, captures, and diagnostic bundles
+models/
+weights/
+captures/
+diagnostics/
+*.safetensors
+*.gguf
+*.onnx
+*.pcap
+*.pcapng

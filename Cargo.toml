@@ -1,0 +1,9 @@
+[package]
+name = "ramo-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Peer-owned memory leases and an offline two-peer simulator"
+
+[lib]
+path = "src/lib.rs"

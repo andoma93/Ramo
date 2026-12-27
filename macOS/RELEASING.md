@@ -1,0 +1,33 @@
+# Release guide
+
+Only the maintainer signs and publishes official builds. A normal build needs no private key.
+
+## Before publishing
+
+- Build on Apple silicon. Keep the bundle identifier stable. Increase both the short version and the integer build number in [Info.plist](Info.plist). Sparkle compares build numbers.
+- Use the dedicated Sparkle signing identity in the macOS login Keychain. Keep a secure backup outside this repository. Only the public verification key belongs in the app. A lost signing key can strand existing installations.
+- Forks must replace the bundle identifier, keychain account, public verification key, feed URL and GitHub download prefix before distribution. A separate fork should never subscribe to the official update channel.
+- An ad hoc build is a developer preview. Public production distribution requires a separate Developer ID signing and notarization process. Sparkle verification covers subsequent updates.
+
+## Prepare a release
+
+Run these commands from the repository root.
+
+```sh
+cargo test --locked --offline
+sh macOS/test.sh
+sh macOS/build.sh
+sh macOS/dmg.sh
+sh macOS/appcast.sh
+```
+
+The last step uses Sparkle's [release tools](https://sparkle-project.org/documentation/publishing/). Approve Keychain access locally if needed. The script checks the public key, signs the ZIP and feed, and verifies both. Keep the generated XML byte-for-byte intact. Do not edit the ZIP after signing.
+
+## Publish in order
+
+1. Commit and push the source after reviewing the diff. Leave the existing feed unchanged.
+2. Create a GitHub release tagged with a lowercase `v` followed by the short version. Attach the versioned ARM64 DMG, versioned ARM64 ZIP, the signed XML and checksums from the same build. The DMG is for first installs. Sparkle uses the ZIP.
+3. Confirm unauthenticated downloads match the local SHA-256 checksums. Then publish the matching [appcast](../updates/appcast.xml) on the main branch. This order keeps a feed from pointing at a missing update.
+4. Verify the feed at the URL embedded in the installed app. Check for updates in the released build. Exercise the upgrade on a separate older copy before claiming end-to-end update support.
+
+The feed is a single preview channel. A GitHub prerelease included in the feed is available to every Ramo user who opted into checks. Publish a higher build number for a corrective release. Keep older download URLs intact.
