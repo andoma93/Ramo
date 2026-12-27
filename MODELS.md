@@ -118,6 +118,23 @@ To compare links, run the trial again with the Thunderbolt Bridge selected on bo
 
 ## Measurements
 
+### One to four complete layers on one M5
+
+Both workers ran on **one 24 GB M5** using the 0.11.0 SDK and native helper. The test used the macOS 15 arm64 builds of MLX and MLX Metal 0.33.0 with MLX-LM 0.32.2. No traffic crossed a physical network. The full 48-layer Qwen3-30B-A3B 4-bit checkpoint started with 10 resident expert banks. Each stage began at layer zero. The [test](#reproduce-the-storage-test) ran the layer counts in the order 2, 4, 1, 3.
+
+Each row compares ten alternating pairs of eight-token completions within one model session. Decode rates are medians in tokens/s. Wall time includes the first token and excludes upload. Wins count pairs in which the helper completed sooner. The last column compares the requester's median local MLX peak with **one** run after dropping its copies of the delegated weights.
+
+| Layers | Grant MiB | Upload MiB | Local | With helper | Wall ms, local / helper | Helper wins | Lower requester peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 448 | 334.27 | 14.13 | 13.63 | 940 / 963 | 2/10 | 334.77 |
+| 2 | 768 | 668.55 | 13.67 | 13.35 | 966 / 981 | 4/10 | 669.55 |
+| 3 | 1,120 | 1,002.82 | 14.14 | 13.71 | 928 / 960 | 3/10 | 1,004.32 |
+| 4 | 1,440 | 1,337.10 | 13.68 | 13.50 | 969 / 977 | 4/10 | 1,339.10 |
+
+All 40 pairs and the separate held-out checks matched token IDs. Each timed helper generation made ten calls with 52 KiB sent and 52 KiB returned, independent of the number of layers. Each provider session ended with zero payload bytes. Sampled host memory pressure stayed normal.
+
+More layers moved more memory out of the requester with the same per-generation traffic. This does not measure a reduction in total physical RAM. Both processes used the same GPU. Compare each row with its own local control because cache, load and clock speed can vary between sessions. A two-Mac trial is needed to measure physical link costs and independent GPUs.
+
 ### Qwen3 computation over Wi-Fi
 
 Ramo 0.10.0 ran all 48 layers of `mlx-community/Qwen3-30B-A3B-4bit`. A 24 GB M5 ran the SDK with MLX 0.33.0 and MLX-LM 0.32.2. It started with 10 resident expert banks and 38 backed by local files. A 16 GB M2 Pro ran the bundled Metal helper under a one-time 384 MiB grant. Only the experts in layer zero ran on the M2 Pro. The M5 kept attention, routing, sampling and the rest of the model.
@@ -221,5 +238,19 @@ RAMO_TEST_METAL=1 go test -count=1 -run '^TestTrainedExpertStorage$' -v -timeout
 For `remote` and `paired`, set `RAMO_TEST_EXPERT` to the absolute path of `Contents/Helpers/RamoExpert.app/Contents/MacOS/ramo-expert` inside the installed app. Set `RAMO_TEST_PLAN` to `storage` (default), `cache` (64 MiB), `prefetch` (64 MiB, up to two predictions), `remote` (MLX computation), or `paired` (alternating local and peer computation). Use `RAMO_TEST_RESIDENT_LAYERS=10` to repeat the smaller memory configuration with the full checkpoint. Leave that variable unset for the tiny fixture. The test compares ten timed runs after a warm-up, checks a second prompt separately and verifies release on both ends.
 
 For a two-layer check on a single Mac, use the same helper path, the full checkpoint, `RAMO_TEST_PLAN=stage` and `RAMO_TEST_RESIDENT_LAYERS=10`. This checks the client, agent and native provider together. It cannot measure a physical network link.
+
+The test on `main` also accepts `RAMO_TEST_STAGE_START` (zero-based, default 0) and `RAMO_TEST_STAGE_LAYERS` (1–4, default 2). Start in the `agent` directory with the variables above exported. Run only one full checkpoint at a time. This loop alternates smaller and larger transfers and stops if a test fails.
+
+```sh
+export RAMO_TEST_METAL=1 RAMO_TEST_PLAN=stage RAMO_TEST_RESIDENT_LAYERS=10
+export RAMO_TEST_STAGE_START=0
+for layers in 2 4 1 3
+do
+  RAMO_TEST_STAGE_LAYERS="$layers" go test -count=1 \
+    -run '^TestTrainedExpertStorage$' -v -timeout 11m . || break
+done
+```
+
+Check for four passes. A skipped test provides no measurement. For each stage the `Paired report` line contains individual samples, medians and a final run after releasing the local copies. The word `remote` in this test's JSON refers to a helper on the same host.
 
 For an offline functional check with small generated weights, create a new model with [fixture.py](backends/fixture.py) and select it instead. Its timing and output have no relevance to language model quality.

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -38,7 +39,8 @@ func logTrainedTimings(t *testing.T, mode string, rows []trainedTiming) {
 }
 
 // TestTrainedExpertStorage loads a local Qwen3 model on Apple silicon.
-// One temporary provider on the same host holds or executes layer-zero experts.
+// One temporary provider on the same host holds or executes layer-zero experts
+// or runs a contiguous range of decoder layers.
 // The private pipes carry the expected identities, never the model weights.
 func TestTrainedExpertStorage(t *testing.T) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || os.Getenv("RAMO_TEST_METAL") != "1" {
@@ -62,13 +64,21 @@ func TestTrainedExpertStorage(t *testing.T) {
 		plan = "storage"
 	}
 	approval := command{Op: "allow", Workload: "blocks", Mib: 384, Seconds: 600}
+	stageCount := 2
 	var expert string
 	switch plan {
 	case "storage", "cache", "prefetch":
 	case "remote", "paired", "stage":
 		approval.Workload = "qwen"
 		if plan == "stage" {
-			approval.Workload, approval.Mib = "stage", 768
+			if raw := os.Getenv("RAMO_TEST_STAGE_LAYERS"); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 4 {
+					t.Fatal("RAMO_TEST_STAGE_LAYERS must be between 1 and 4")
+				}
+				stageCount = n
+			}
+			approval.Workload, approval.Mib = "stage", (expertBank{layers: stageCount}).minimumMiB()
 		}
 		approval.Cpu, approval.Gpu, approval.Model = true, true, true
 		expert = os.Getenv("RAMO_TEST_EXPERT")
@@ -183,8 +193,8 @@ func TestTrainedExpertStorage(t *testing.T) {
 			t.Fatal("unexpected paired trial")
 		}
 	}
-	if plan == "stage" && (report.Used != 2*350511616 || report.Sent != report.Received) {
-		t.Fatal("expected a complete two-layer stage with symmetric hidden states")
+	if plan == "stage" && (report.Used != stageCount*stageLayerBytes || report.Sent != report.Received) {
+		t.Fatal("expected all requested decoder layers and symmetric hidden states")
 	}
 	if plan == "remote" || plan == "paired" || plan == "stage" {
 		if report.Calls < 11 || report.Sent <= 0 || report.Received <= 0 || report.ComputeMS <= 0 ||

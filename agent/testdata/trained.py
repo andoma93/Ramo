@@ -11,6 +11,15 @@ import ramo
 from ramo import Client, LocalModel, Terms
 
 
+def stage_range():
+    start = int(os.environ.get("RAMO_TEST_STAGE_START") or 0)
+    count = int(os.environ.get("RAMO_TEST_STAGE_LAYERS") or 2)
+    resident = int(os.environ.get("RAMO_TEST_RESIDENT_LAYERS") or 24)
+    if not 1 <= count <= 4 or start < 0 or start + count > min(resident, 48):
+        raise ValueError("Select one to four resident decoder layers.")
+    return start, count
+
+
 def request_lease(client, link, channel, plan):
     # Both expected pins are exchanged only with the parent test. Discovery
     # supplies an address, never authority to send any part of the model.
@@ -37,7 +46,8 @@ def request_lease(client, link, channel, plan):
     terms = (Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)
              if plan in ("remote", "paired") else Terms(384, 600, workload="blocks"))
     if plan == "stage":
-        terms = Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)
+        from ramo.expert_trial import _terms
+        terms = _terms(stage_range()[1])
     lease = client.request(target, terms, verify=verify, link=link)
     assert verified and lease.fingerprint == expected_pin and lease.terms == terms
     assert client.refresh() == (lease,) and lease.status()["used"] == 0
@@ -67,7 +77,8 @@ def timing(result):
 
 def attach(model, lease, plan):
     if plan == "stage":
-        return model.remote_stage(lease, layer=0, layers=2, share_weights=True,
+        start, count = stage_range()
+        return model.remote_stage(lease, layer=start, layers=count, share_weights=True,
                                   share_activations=True, compare=True)
     if plan in ("remote", "paired"):
         return model.remote_experts(lease, layer=0, share_weights=True, share_activations=True,
@@ -100,6 +111,8 @@ def main(channel):
     prompt = "The capital of Italy is"
     unseen = "The largest planet in the Solar System is"
     resident = os.environ.get("RAMO_TEST_RESIDENT_LAYERS")
+    if plan == "stage":
+        stage_range()
     with LocalModel("mlx", model_path, cpu=True, gpu=True, stream=True, timeout=360,
                     resident_layers=int(resident) if resident else None) as model:
         if plan in ("paired", "stage"):
@@ -115,7 +128,12 @@ def main(channel):
                 with attach(model, lease, plan) as storage:
                     if plan in ("paired", "stage"):
                         paired = compare(model, storage, ids)
-                        rows = paired.pop("samples")
+                        if plan == "stage":
+                            start, count = stage_range()
+                            paired.update(layer=start, stage_layers=count, grant_mib=lease.terms.mib)
+                            rows = paired["samples"]
+                        else:
+                            rows = paired.pop("samples")
                         keys = ("ttft_ms", "decode_tps", "elapsed_ms", "peak_bytes")
                         local, remote = ([{k: row[k] for k in keys} for row in rows[mode]]
                                          for mode in ("local", "remote"))

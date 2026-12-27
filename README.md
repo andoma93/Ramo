@@ -465,6 +465,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Add a distinct permission for complete Qwen3 decoder layers on an Apple silicon provider. Reject incompatible checkpoints, quotas and sequence positions.
 - [x] Upload each layer once and exchange one activation batch per stage. Keep the attention cache on the provider and reset it between generations.
 - [x] Add an alternating full-model trial with a held-out prompt, token checks and a final run after releasing the local copies.
+- [x] [Compare stage sizes on one Mac](MODELS.md#one-to-four-complete-layers-on-one-m5) with matching MLX builds, per-run local controls and transfer counters.
 - [ ] Compare the same two-layer placement on two Macs over Wi-Fi and an active Thunderbolt Bridge. Report upload cost, first token, decode speed, overall time and memory separately.
 
 ### Next placement decisions
