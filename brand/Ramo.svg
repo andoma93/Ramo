@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Ramo</title>
+  <defs>
+    <linearGradient id="pine" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#136553"/>
+      <stop offset="0.58" stop-color="#103B33"/>
+      <stop offset="1" stop-color="#082923"/>
+    </linearGradient>
+    <linearGradient id="stem" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#CDFFE8"/>
+      <stop offset="1" stop-color="#81F6C4"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="1016" height="1016" rx="232" fill="url(#pine)" stroke="#24705D" stroke-width="8"/>
+  <g fill="none" stroke-width="104" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M288 782V334Q288 229 393 229H562C802 229 802 540 562 540H452" stroke="url(#stem)"/>
+    <path d="M454 540C528 540 560 590 596 636L710 781" stroke="#81F6C4"/>
+  </g>
+  <circle cx="288" cy="782" r="81" fill="#81F6C4"/>
+  <circle cx="710" cy="781" r="81" fill="#81F6C4"/>
+  <circle cx="459" cy="540" r="100" fill="#103B33"/>
+  <circle cx="459" cy="540" r="64" fill="#F0FFF4"/>
+</svg>

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -48,8 +49,11 @@ def request_lease(client, link, channel, plan):
     if plan == "stage":
         from ramo.expert_trial import _terms
         terms = _terms(stage_range()[1])
+    if os.environ.get("RAMO_TEST_TRUSTED") == "1":
+        terms = replace(terms, seconds=2, unlimited=True)
     lease = client.request(target, terms, verify=verify, link=link)
     assert verified and lease.fingerprint == expected_pin and lease.terms == terms
+    assert lease.trusted == terms.unlimited and lease.status()["unlimited"] == terms.unlimited
     assert client.refresh() == (lease,) and lease.status()["used"] == 0
     return lease
 

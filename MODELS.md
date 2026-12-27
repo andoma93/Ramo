@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.11.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.12.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.11.0/ramo_sdk-0.11.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.12.0/ramo_sdk-0.12.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.11.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.12.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.11.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.11.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.12.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -60,7 +60,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.11.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+1. Install Ramo 0.12.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 
@@ -252,5 +252,7 @@ done
 ```
 
 Check for four passes. A skipped test provides no measurement. For each stage the `Paired report` line contains individual samples, medians and a final run after releasing the local copies. The word `remote` in this test's JSON refers to a helper on the same host.
+
+For a separate trusted-session check, set `RAMO_TEST_TRUSTED=1`. The provider pairs with the test SDK through a private pipe, saves trust in a temporary directory, reloads the provider and accepts the matching request automatically. Both sides must report an open-ended grant with a two-second timed fallback. The test verifies release and revokes the temporary permission. This leaves real desktop pairings untouched.
 
 For an offline functional check with small generated weights, create a new model with [fixture.py](backends/fixture.py) and select it instead. Its timing and output have no relevance to language model quality.

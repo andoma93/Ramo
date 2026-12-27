@@ -130,13 +130,17 @@ def fingerprint(value):
 
 
 def decision(op, session, checked, limit, mib=None, seconds=None, *, model=False, cpu=False, adaptive=False,
-             remember=False, persistent=False):
+             remember=False, persistent=False, trust=False):
     if not session or session["state"] != {"confirm": "verify", "allow": "pending", "accept": "offer"}[op]:
         raise ValueError("The request is no longer available.")
     fingerprint(session["fingerprint"])
     if op in ("allow", "confirm") and not session["known"] and not checked:
         raise ValueError("Compare the full fingerprints on both computers before continuing.")
     command = {"op": op, "id": session["id"]}
+    if trust:
+        if remember is not True or trust is not True:
+            raise ValueError("Trust requires explicit ongoing approval.")
+        command["trust"] = True
     if remember:
         if op != "allow" or persistent is not True or not session.get("route"):
             raise ValueError("Ongoing access needs a saved local identity and a verified link.")

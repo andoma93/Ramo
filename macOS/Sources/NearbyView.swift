@@ -1,5 +1,65 @@
 import SwiftUI
 
+// Keep the app's visual identity independent of the system's accent setting.
+private enum RamoStyle {
+    static let pine = Color(red: 16 / 255, green: 59 / 255, blue: 51 / 255)
+    static let mint = Color(red: 129 / 255, green: 246 / 255, blue: 196 / 255)
+    static let teal = Color(red: 8 / 255, green: 123 / 255, blue: 100 / 255)
+    static let heading = Font.system(size: 27, weight: .bold, design: .rounded)
+    static let title = Font.system(.title2, design: .rounded, weight: .bold)
+}
+
+private struct RamoMark: View {
+    let size: CGFloat
+    private static let artwork = Bundle.main.url(forResource: "Mark", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+    var body: some View {
+        if let artwork = Self.artwork {
+            Image(nsImage: artwork).resizable().interpolation(.high).scaledToFit()
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "point.3.connected.trianglepath.dotted").font(.title2)
+                .frame(width: size, height: size).foregroundStyle(RamoStyle.mint)
+                .background(RamoStyle.pine, in: RoundedRectangle(cornerRadius: size * 0.22))
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct NetworkIllustration: View {
+    let accent: Color
+    var body: some View {
+        ZStack {
+            ForEach([116.0, 174.0], id: \.self) { side in
+                Circle().stroke(accent.opacity(0.14), lineWidth: 1)
+                    .frame(width: side, height: side)
+            }
+            Circle().fill(accent.opacity(0.06)).frame(width: 116, height: 116)
+            Path { path in
+                path.move(to: CGPoint(x: 28, y: 58))
+                path.addLine(to: CGPoint(x: 136, y: 90))
+                path.addLine(to: CGPoint(x: 244, y: 51))
+                path.move(to: CGPoint(x: 136, y: 90))
+                path.addLine(to: CGPoint(x: 210, y: 153))
+            }
+            .stroke(accent.opacity(0.55), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [2, 6]))
+            node("desktopcomputer").offset(x: -108, y: -32)
+            node("laptopcomputer").offset(x: 108, y: -39)
+            node("memorychip").offset(x: 74, y: 63)
+            RamoMark(size: 68).shadow(color: RamoStyle.pine.opacity(0.16), radius: 8, y: 5)
+        }
+        .frame(width: 272, height: 180).accessibilityHidden(true)
+    }
+
+    private func node(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 19, weight: .medium))
+            .foregroundStyle(accent).frame(width: 44, height: 44)
+            .background(Color(nsColor: .textBackgroundColor), in: Circle())
+            .overlay(Circle().stroke(accent.opacity(0.26)))
+    }
+}
+
 private enum Panel: Identifiable {
     case devices, quota, local, request(PeerInfo?)
 
@@ -15,23 +75,32 @@ private enum Panel: Identifiable {
 
 @MainActor
 struct NearbyView: View {
+    @Environment(\.colorScheme) private var scheme
+    private var accent: Color { scheme == .dark ? RamoStyle.mint : RamoStyle.teal }
+    private var ink: Color { scheme == .dark ? .primary : RamoStyle.pine }
     @ObservedObject var model: DiscoveryModel
     @State private var panel: Panel?
     @State private var showingHardware = false
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 254).background(.regularMaterial)
-            Divider()
+            ScrollView {
+                sidebar.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 268)
+            .background(accent.opacity(scheme == .dark ? 0.045 : 0.055))
+            .background(Color(nsColor: .textBackgroundColor))
+            Rectangle().fill(accent.opacity(0.13)).frame(width: 1)
+                .background(Color(nsColor: .textBackgroundColor))
             ScrollViewReader { proxy in
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Nearby").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                            Text("Nearby").font(RamoStyle.heading).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
                             HStack(spacing: 6) {
-                                Circle().fill(model.browsing ? Color.green : Color.secondary)
+                                Circle().fill(model.browsing ? accent : Color.secondary)
                                     .frame(width: 7, height: 7).accessibilityHidden(true)
-                                Text(model.browsing ? "Browsing selected networks" : "Browsing off")
+                                Text(model.browsing ? "Browsing selected networks" : "Browsing off").font(.callout)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -45,12 +114,13 @@ struct NearbyView: View {
                             Label("Enter address…", systemImage: "plus")
                         }
                         .disabled(!model.canRequest)
+                        .controlSize(.large)
                         .help("Use an address and port on a selected network")
                     }
                     .padding(22)
                     if !model.providers.isEmpty {
                         HStack(spacing: 10) {
-                            Image(systemName: "memorychip").foregroundStyle(.teal)
+                            Image(systemName: "memorychip").foregroundStyle(accent)
                             Text("\(model.borrowedMiB == 0 ? "0 MiB" : Hardware.memory(model.borrowedMiB)) granted").fontWeight(.semibold)
                             Spacer()
                             Text("\(model.providers.count) of \(DiscoveryModel.providerLimit) provider slots")
@@ -63,7 +133,7 @@ struct NearbyView: View {
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                            .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                             .padding(.horizontal, 22)
                             .padding(.bottom, 10)
                     }
@@ -101,7 +171,10 @@ struct NearbyView: View {
                             }
                             .buttonStyle(.link)
                         } else if model.savedPermissions.isEmpty && model.accessError == nil && model.snapshot?.retryAccess != true {
-                            Label("Review saved access in Fingerprint & devices. Keep sensitive data off shared devices.", systemImage: "lock")
+                            Label("Compare fingerprints before you share.", systemImage: "lock")
+                            Spacer()
+                            Button("Devices…") { panel = .devices }.buttonStyle(.link)
+                                .disabled(model.snapshot == nil)
                         } else {
                             Label(model.accessError == nil ? "Saved permissions · \(model.savedPermissions.count)" :
                                   "Automatic access paused", systemImage: "checkmark.shield")
@@ -127,9 +200,11 @@ struct NearbyView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(LinearGradient(colors: [accent.opacity(0.025), .clear], startPoint: .top, endPoint: .center))
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .frame(minWidth: 760, idealWidth: 880, minHeight: 560, idealHeight: 640)
+        .frame(minWidth: 790, idealWidth: 940, minHeight: 570, idealHeight: 670)
+        .tint(accent)
         .navigationTitle("Ramo")
         .sheet(item: $panel) { item in
             switch item {
@@ -143,49 +218,48 @@ struct NearbyView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 21, weight: .medium)).foregroundStyle(.white)
-                    .frame(width: 42, height: 42)
-                    .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 12))
-                    .accessibilityHidden(true)
+                RamoMark(size: 44)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("This Mac").font(.callout).foregroundStyle(.secondary)
-                    Text(verbatim: model.alias).font(.headline).textSelection(.enabled)
-                    if let hardware = model.snapshot?.hardware {
-                        Button("CPU & memory…") { showingHardware = true }
-                            .buttonStyle(.link).font(.callout)
-                            .popover(isPresented: $showingHardware, arrowEdge: .trailing) {
-                                VStack(alignment: .leading, spacing: 14) {
-                                    Label("This Mac", systemImage: "desktopcomputer").font(.headline)
-                                    HardwareRows(hardware: hardware, local: true)
-                                    Divider()
-                                    VStack(alignment: .leading, spacing: 7) {
-                                        Label("CPU · Built-in benchmark and scheduler", systemImage: "cpu")
-                                        if let name = model.metalName {
-                                            Label("Metal device · \(name)", systemImage: "checkmark.circle")
-                                                .foregroundStyle(.teal)
-                                        }
-                                        if let issue = model.expertIssue {
-                                            Label(issue, systemImage: "minus.circle")
-                                        } else {
-                                            Label("Qwen3 sharing uses the built-in Metal helper. No extra setup is needed.", systemImage: "checkmark.circle")
-                                                .foregroundStyle(.teal)
-                                        }
-                                        Text("Local text generation requires a trusted Python environment. GGUF uses the CPU by default. GPU offload requires Metal support in llama.cpp and separate approval. CPU and GPU names stay on this Mac.")
-                                        Text("Current sharing capacity · \(model.budget.ceiling > 0 ? Hardware.memory(model.budget.ceiling) : model.budget.pauseLabel)")
-                                            .monospacedDigit()
-                                    }
-                                    .font(.callout).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(18).frame(width: 350)
-                            }
-                    }
+                    Text("Ramo").font(RamoStyle.heading).tracking(-0.7).foregroundStyle(ink)
+                    Text(verbatim: model.alias).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        .textSelection(.enabled).accessibilityLabel("This Mac, \(model.alias)")
                 }
             }
-            VStack(alignment: .leading, spacing: 9) {
+            Divider()
+            VStack(alignment: .leading, spacing: 12) {
+                if let hardware = model.snapshot?.hardware {
+                    Button { showingHardware = true } label: {
+                        Label("CPU & memory…", systemImage: "cpu")
+                    }
+                        .popover(isPresented: $showingHardware, arrowEdge: .trailing) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Label("This Mac", systemImage: "desktopcomputer").font(.headline)
+                                HardwareRows(hardware: hardware, local: true)
+                                Divider()
+                                VStack(alignment: .leading, spacing: 7) {
+                                    Label("CPU · Built-in benchmark and scheduler", systemImage: "cpu")
+                                    if let name = model.metalName {
+                                        Label("Metal device · \(name)", systemImage: "checkmark.circle")
+                                            .foregroundStyle(accent)
+                                    }
+                                    if let issue = model.expertIssue {
+                                        Label(issue, systemImage: "minus.circle")
+                                    } else {
+                                        Label("Qwen3 sharing uses the built-in Metal helper. No extra setup is needed.", systemImage: "checkmark.circle")
+                                            .foregroundStyle(accent)
+                                    }
+                                    Text("Local text generation requires a trusted Python environment. GGUF uses the CPU by default. GPU offload requires Metal support in llama.cpp and separate approval. CPU and GPU names stay on this Mac.")
+                                    Text("Current sharing capacity · \(model.budget.ceiling > 0 ? Hardware.memory(model.budget.ceiling) : model.budget.pauseLabel)")
+                                        .monospacedDigit()
+                                }
+                                .font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(18).frame(width: 350)
+                        }
+                }
                 Button { panel = .local } label: {
                     Label("Local model…", systemImage: "text.bubble")
                 }
@@ -193,30 +267,64 @@ struct NearbyView: View {
                 .help(model.hasSessions ? "End all sessions to run a local model" :
                           "Generate text on this Mac using a trusted Python environment")
                 Button { panel = .devices } label: {
-                    Label("Fingerprint & devices…", systemImage: "checkmark.shield")
+                    HStack {
+                        Label("Fingerprint & devices…", systemImage: "checkmark.shield")
+                        if !model.trustedComputers.isEmpty {
+                            Spacer()
+                            Text("\(model.trustedComputers.count)").font(.caption.bold()).monospacedDigit()
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(accent.opacity(0.12), in: Capsule())
+                                .accessibilityLabel("\(model.trustedComputers.count) trusted computers")
+                        }
+                    }
                 }
                 .disabled(model.snapshot == nil)
             }
-            .buttonStyle(.link)
+            .buttonStyle(.plain)
+            .foregroundStyle(accent)
+            .font(.system(size: 13, weight: .medium))
             if model.snapshot?.persistent == false {
                 Text("Temporary identity. Pairings won’t be saved.").font(.callout).foregroundStyle(.secondary)
             }
             Divider()
             VStack(alignment: .leading, spacing: 11) {
-                Toggle("Browse nearby", isOn: Binding(get: { model.browsing }, set: { model.setBrowsing($0) }))
-                Toggle("Offer memory", isOn: Binding(get: { model.offering }, set: { model.setOffering($0) }))
+                Toggle(isOn: Binding(get: { model.browsing }, set: { model.setBrowsing($0) })) {
+                    Text("Browse nearby").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Toggle(isOn: Binding(get: { model.offering }, set: { model.setOffering($0) })) {
+                    Text("Offer memory").frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .toggleStyle(.switch).controlSize(.small)
             .disabled(!model.ready || model.enabled.isEmpty)
             Button { panel = .quota } label: {
-                HStack {
-                    Text("Sharing limit")
-                    Spacer()
-                    Text(Hardware.memory(model.sharingLimit)).monospacedDigit()
-                    Image(systemName: "chevron.right").font(.caption)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Sharing limit").fontWeight(.medium)
+                        Spacer()
+                        Text(Hardware.memory(model.sharingLimit)).font(.headline.monospacedDigit())
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
+                    if model.ready && model.budget.ceiling > 0 {
+                        let fraction = Double(model.sharingLimit ?? 0) / Double(model.budget.ceiling)
+                        GeometryReader { area in
+                            Capsule().fill(accent.opacity(0.14))
+                                .overlay(alignment: .leading) {
+                                    Capsule().fill(fraction > 1 ? Color.orange : accent)
+                                        .frame(width: area.size.width * min(1, max(0, fraction)))
+                                }
+                        }
+                        .frame(height: 5)
+                        .accessibilityHidden(true)
+                    }
                 }
+                .padding(12)
+                .background(accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 11))
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless).disabled(!model.ready)
+            .buttonStyle(.plain).foregroundStyle(ink).disabled(!model.ready)
+            .accessibilityLabel("Sharing limit")
+            .accessibilityValue(Hardware.memory(model.sharingLimit))
             VStack(alignment: .leading, spacing: 5) {
                 if model.ready {
                     Text(model.budget.ceiling > 0 ?
@@ -234,34 +342,32 @@ struct NearbyView: View {
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             Divider()
-            Text("Networks").font(.headline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 15) {
-                    ForEach(model.networks) { link in
-                        Toggle(isOn: Binding(get: { link.enabled }, set: { model.setEnabled(link.id, $0) })) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Image(systemName: model.isWiFi(link.id) ? "wifi" : "cable.connector")
-                                    .frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: model.label(link.id)).fontWeight(.medium)
-                                    if link.enabled {
-                                        Text(verbatim: link.address).textSelection(.enabled)
-                                        if link.port > 0 { Text("Port \(String(link.port))").textSelection(.enabled) }
-                                    }
+            Text("Networks").font(.system(.headline, design: .rounded)).foregroundStyle(ink)
+            VStack(alignment: .leading, spacing: 15) {
+                ForEach(model.networks) { link in
+                    Toggle(isOn: Binding(get: { link.enabled }, set: { model.setEnabled(link.id, $0) })) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: model.isWiFi(link.id) ? "wifi" : "cable.connector")
+                                .frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: model.label(link.id)).fontWeight(.medium)
+                                if link.enabled {
+                                    Text(verbatim: link.address).textSelection(.enabled)
+                                    if link.port > 0 { Text("Port \(String(link.port))").textSelection(.enabled) }
                                 }
-                                .font(.callout).fixedSize(horizontal: false, vertical: true)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
                         }
-                        .toggleStyle(.checkbox).disabled(!model.ready || link.address.isEmpty)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if model.networks.isEmpty {
-                        Text(model.snapshot == nil ? "Waiting for agent" : "No local connections found")
-                            .foregroundStyle(.secondary)
-                    }
+                    .toggleStyle(.checkbox).disabled(!model.ready || link.address.isEmpty)
                 }
-                .padding(3).frame(maxWidth: .infinity, alignment: .leading)
+                if model.networks.isEmpty {
+                    Text(model.snapshot == nil ? "Waiting for agent" : "No local connections found")
+                        .foregroundStyle(.secondary)
+                }
             }
+            .padding(3).frame(maxWidth: .infinity, alignment: .leading)
             if model.hasSessions || model.browsing || model.offering {
                 Button("Stop all & disconnect", role: .destructive) { model.reset() }
                     .frame(maxWidth: .infinity)
@@ -274,46 +380,56 @@ struct NearbyView: View {
     }
 
     private var emptyState: some View {
+        ViewThatFits(in: .vertical) {
+            emptyContent(illustrated: true)
+            ScrollView { emptyContent(illustrated: false) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func emptyContent(illustrated: Bool) -> some View {
         VStack(spacing: 12) {
-            Image(systemName: model.enabled.isEmpty ? "network" : "dot.radiowaves.left.and.right")
-                .font(.system(size: 38)).foregroundStyle(.teal).frame(width: 80, height: 80)
-                .background(.teal.opacity(0.10), in: Circle()).accessibilityHidden(true)
+            if illustrated { NetworkIllustration(accent: accent).padding(.bottom, 6) }
             if !model.ready {
-                Text(model.pressure ? "Paused for memory pressure" : "Waiting for Ramo").font(.title2.bold())
+                Text(model.pressure ? "Paused for memory pressure" : "Waiting for Ramo").font(RamoStyle.title).foregroundStyle(ink)
             } else if model.networks.isEmpty {
-                Text("Connect to a network").font(.title2.bold())
+                Text("Connect to a network").font(RamoStyle.title).foregroundStyle(ink)
                 Text("Join Wi-Fi, plug in Ethernet, or set up a Thunderbolt bridge. This list updates automatically.")
             } else if model.enabled.isEmpty {
-                Text("Choose a network").font(.title2.bold())
+                Text("Choose a network").font(RamoStyle.title).foregroundStyle(ink)
                 Text("Select a trusted connection in the sidebar. Allow local network access if macOS asks. You can browse without offering memory.")
             } else if !model.browsing {
-                Text("Find nearby computers").font(.title2.bold())
+                Text("Find nearby computers").font(RamoStyle.title).foregroundStyle(ink)
                 Text("Ramo uses local discovery on your selected networks. Allow local network access if macOS asks.")
                 Button("Start browsing") { model.setBrowsing(true) }
                     .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 6)
             } else {
-                Text("Looking for computers").font(.title2.bold())
+                Text("Looking for computers").font(RamoStyle.title).foregroundStyle(ink)
                 Text("Turn on Offer memory on another computer on the same network. Check local network access on both Macs or enter an address directly.")
             }
         }
-        .multilineTextAlignment(.center).frame(maxWidth: 340).padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .multilineTextAlignment(.center).frame(maxWidth: 360).padding(20)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func peerCard(_ peer: PeerInfo) -> some View {
         let routes = peer.links.map { model.label($0) }.joined(separator: "  ·  ")
         return HStack(spacing: 12) {
-            Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(accent)
+                .frame(width: 46, height: 46).background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: peer.name).font(.headline).textSelection(.enabled)
+                Text(verbatim: peer.name).font(.system(.headline, design: .rounded))
+                    .foregroundStyle(ink).textSelection(.enabled)
                 Text(!peer.available ? "Unavailable" : (peer.compatible ? routes : "Incompatible version"))
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             Button("Request…") { panel = .request(peer) }
+                .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!model.canRequest(peer))
         }
-        .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
+        .padding(16).background(accent.opacity(0.035), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(accent.opacity(0.18)))
     }
 }

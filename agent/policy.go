@@ -8,6 +8,7 @@ import (
 
 // Only these fields are visible to the desktop.
 type accessView struct {
+	Trusted  bool   `json:"trusted,omitempty"`
 	Workload string `json:"workload"`
 	Adaptive bool   `json:"adaptive"`
 	Mib      int    `json:"mib"`
@@ -53,6 +54,9 @@ func (r accessRule) legacyExpert() bool {
 }
 
 func (r accessRule) valid() bool {
+	if r.Trusted {
+		return r == trustedRule()
+	}
 	if !validTerms(r.Mib, r.Seconds) || !r.approval().permits(r.Workload, r.Adaptive, r.Mib) ||
 		len(r.Link) == 0 || len(r.Link) > 1024 || strings.ContainsAny(r.Link, "\x00\r\n") {
 		return false
@@ -70,8 +74,14 @@ func (a *agent) savedApprovalLocked(s *session) (command, bool) {
 	r, found := a.me.access[s.Fingerprint]
 	blocked, paired := a.known[s.Fingerprint]
 	if !found || !paired || blocked || a.accessError != "" || !a.offer || !a.enabled[s.controlLink] || a.me.path == "" ||
-		!r.valid() || s.Workload != r.Workload || s.Adaptive != r.Adaptive || s.controlLink != r.Link ||
-		r.Revision != policyRevision(s.Workload) || s.Mib > r.Mib || s.Seconds > r.Seconds || !a.me.current() {
+		!r.valid() || !a.me.current() {
+		return command{}, false
+	}
+	if r.Trusted {
+		return trustedApproval(s)
+	}
+	if s.Workload != r.Workload || s.Adaptive != r.Adaptive || s.controlLink != r.Link ||
+		r.Revision != policyRevision(s.Workload) || s.Mib > r.Mib || s.Seconds > r.Seconds {
 		return command{}, false
 	}
 	c := r.approval()
@@ -91,6 +101,13 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 		return
 	}
 	rule := ruleFor(c, s.controlLink)
+	if c.Trust {
+		if _, ok := trustedApproval(s); !ok || (!automatic && !c.Remember) {
+			a.notice = "Trust requires explicit saved access for a supported workload."
+			return
+		}
+		rule = trustedRule()
+	}
 	if c.Remember && (a.accessError != "" || a.me.path == "" || !rule.valid() || !a.me.current()) {
 		a.notice = "Saving access requires a persistent identity and current local decisions."
 		return
@@ -102,7 +119,9 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 	if c.Remember {
 		s.remember = &rule
 	}
-	s.Automatic, s.scoped = automatic, automatic || c.Remember
+	s.Trusted = c.Trust
+	s.Unlimited = s.Trusted && s.RequestedUnlimited && s.wireTrust
+	s.Automatic, s.scoped = automatic, !s.Trusted && (automatic || c.Remember)
 	s.Mib, s.Seconds = c.Mib, c.Seconds
 	s.State = "waiting"
 	s.send <- s.terms("offer")
@@ -119,10 +138,15 @@ func (a *agent) authorizedLocked(s *session) bool {
 		a.deniedLocked(s.Fingerprint) || s.Mib > a.limit {
 		return false
 	}
-	if s.Automatic {
-		if _, ok := a.savedApprovalLocked(s); !ok {
+	if s.Unlimited && (!s.Trusted || !s.RequestedUnlimited || !s.wireTrust) {
+		return false
+	}
+	if s.Automatic || s.Trusted && s.remember == nil {
+		if c, ok := a.savedApprovalLocked(s); !ok || (s.Trusted && !c.Trust) {
 			return false
 		}
+	} else if s.Trusted && (a.accessError != "" || *s.remember != trustedRule() || !a.me.current()) {
+		return false
 	}
 	return true
 }
@@ -131,7 +155,7 @@ func (a *agent) disableAccessLocked(reason string) {
 	// Preserve the previously committed rows, so the owner can still see
 	// which permissions may return after restart and retry removing them.
 	a.accessError = reason
-	if a.in != nil && a.in.Automatic {
+	if a.in != nil && (a.in.Automatic || a.in.Trusted) {
 		a.endLocked(a.in, reason)
 	}
 	a.notice = reason

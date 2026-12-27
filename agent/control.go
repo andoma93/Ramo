@@ -16,6 +16,10 @@ var errProtocol = errors.New("invalid peer message")
 
 const timeout = 9 * time.Second
 
+// Echo a capability in the existing identify ID slot. A legacy provider
+// ignores it, so its strict decoder receives an ordinary timed request.
+const trustCapability = "trust-v1"
+
 func receive(c net.Conn) (packet, error) {
 	var header [2]byte
 	var p packet
@@ -86,9 +90,14 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 	switch p.Op {
 	case "identify":
 		a.mu.Unlock()
-		send(c, packet{Op: "identity", Run: a.run})
+		answer := packet{Op: "identity", Run: a.run}
+		if p.Id == trustCapability {
+			answer.Id = trustCapability
+		}
+		send(c, answer)
 	case "request":
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
+			p.Trusted || (p.Unlimited && !p.TrustV1) ||
 			a.in != nil || time.Since(a.lastPrompt) < 3*time.Second || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
@@ -96,6 +105,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		}
 		a.lastPrompt = time.Now()
 		s := a.newSession(pin, link, p.Mib, p.Seconds)
+		s.wireTrust, s.RequestedUnlimited = p.TrustV1, p.Unlimited
 		s.Workload, s.Adaptive = p.Workload, p.Adaptive
 		s.wire = p.Id
 		s.State = "pending"
@@ -173,12 +183,14 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 	go func() {
 		defer stop()
 		var verified []route
+		var wireTrust bool
 		var pin string
 		// At most one usable address per interface. A discovery hint is never
 		// enough to merge two devices with different certificates.
 		type answer struct {
-			r  route
-			fp string
+			r         route
+			fp        string
+			wireTrust bool
 		}
 		ch := make(chan answer, len(routes))
 		for _, r := range routes {
@@ -192,13 +204,14 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 				defer c.Close()
 				stop := context.AfterFunc(ctx, func() { c.NetConn().Close() })
 				defer stop()
-				if send(c, packet{Op: "identify", Run: r.run}) != nil {
+				if send(c, packet{Op: "identify", Run: r.run, Id: trustCapability}) != nil {
 					return
 				}
 				p, e := receive(c)
 				if e == nil && p.Op == "identity" && validID(p.Run, 32) && (r.run == "" || p.Run == r.run) {
 					result.r.run = p.Run
 					result.fp = fp
+					result.wireTrust = p.Id == trustCapability
 				}
 			}()
 		}
@@ -212,6 +225,9 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 				conflict = true
 			}
 			pin = r.fp
+			if len(verified) == 0 {
+				wireTrust = r.wireTrust
+			}
 			if !slices.ContainsFunc(verified, func(v route) bool { return v.link == r.r.link }) {
 				verified = append(verified, r.r)
 			}
@@ -238,6 +254,7 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 			}
 		}
 		s := a.newSession(pin, verified[0].link, request.Mib, request.Seconds)
+		s.wireTrust, s.RequestedUnlimited = wireTrust, request.Unlimited
 		s.Workload, s.Adaptive, s.Peer = request.Workload, request.Adaptive, verified[0].run
 		s.wire = randomID()
 		s.routes = verified
@@ -324,7 +341,9 @@ func (s *session) acceptOfferLocked() {
 	now := time.Now()
 	s.accepted = true
 	s.State = "waiting"
-	s.leaseEnd = now.Add(time.Duration(s.Seconds) * time.Second)
+	if !s.Unlimited {
+		s.leaseEnd = now.Add(time.Duration(s.Seconds) * time.Second)
+	}
 	s.deadline = minTime(s.leaseEnd, now.Add(reviewTime))
 	s.send <- s.terms("accept")
 }
@@ -336,12 +355,23 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 	if !a.live(s) || s.State != "waiting" || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() || p.Workload != s.Workload || p.Adaptive != s.Adaptive {
 		return false
 	}
+	if p.TrustV1 || (!s.wireTrust && (p.Trusted || p.Unlimited)) ||
+		(p.Unlimited && (!s.RequestedUnlimited || !p.Trusted)) {
+		return false
+	}
+	if (provider || p.Op == "ready") && (p.Unlimited != s.Unlimited || p.Trusted != (s.wireTrust && s.Trusted)) {
+		return false
+	}
 	if provider {
 		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || !a.admitLocked(s) {
 			return false
 		}
 		s.accepted = true
-		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		if s.Unlimited {
+			s.deadline = time.Time{}
+		} else {
+			s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		}
 		if mlxWorkload(s.Workload) {
 			// Keep reading the control channel during MLX and Metal startup.
 			// A lost connection or a local revocation cancels the child immediately.
@@ -368,6 +398,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		if s.accepted || p.Mib > s.Mib || p.Seconds > s.Seconds {
 			return false
 		}
+		s.Unlimited, s.Trusted = p.Unlimited, p.Trusted
 		if p.Mib != s.Mib || p.Seconds != s.Seconds {
 			s.Mib, s.Seconds = p.Mib, p.Seconds
 			s.State = "offer"
@@ -375,7 +406,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		}
 		s.acceptOfferLocked()
 	case "ready":
-		if !s.accepted || s.leaseEnd.IsZero() || p.Mib != s.Mib || p.Seconds != s.Seconds {
+		if !s.accepted || s.leaseEnd.IsZero() != s.Unlimited || p.Mib != s.Mib || p.Seconds != s.Seconds {
 			return false
 		}
 		s.State = "active"
@@ -395,5 +426,8 @@ func (a *agent) providerReadyLocked(s *session) {
 	}
 	s.State = "active"
 	a.rememberLocked(s)
+	if !a.live(s) {
+		return
+	}
 	s.send <- s.terms("ready")
 }

@@ -678,6 +678,113 @@ struct ModelTests {
         precondition(model.savedPermissions.isEmpty && agent.commands.isEmpty)
     }
 
+    @MainActor static func trustTests() throws {
+        let agent = FakeAgent()
+        var foregroundSheet = false
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, canApproveFromSheet: { foregroundSheet },
+                                   availableMiB: { 3072 }, metalName: "Test", macOSMajor: 15,
+                                   expertHelperAvailable: { true })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let device = DeviceInfo(fingerprint: peerKey, blocked: false)
+        let blocked = DeviceInfo(fingerprint: peerKey, blocked: true)
+        let scoped = DeviceInfo(fingerprint: peerKey, blocked: false,
+                                access: DeviceAccess(workload: .blocks, adaptive: false, mib: 128, seconds: 600, link: "wifi"))
+        let raw = """
+        {"fingerprint":"\(peerKey)","blocked":false,
+         "access":{"trusted":true,"workload":"blocks","adaptive":false,"link":"","seconds":0,"mib":0}}
+        """
+        let trusted = try JSONDecoder().decode(DeviceInfo.self, from: Data(raw.utf8))
+        precondition(trusted.trusted && !device.trusted && !scoped.trusted)
+        update(screen(known: [device]))
+        precondition(!model.canTrust(device))
+        update(screen(known: [device], persistent: true))
+        precondition(model.canTrust(device) && !model.trust(device))
+        foregroundSheet = true
+        update(screen(known: [blocked], persistent: true))
+        precondition(!model.trust(blocked) && !model.trust(device))
+        var unavailable = screen(known: [device], persistent: true)
+        unavailable.accessError = "Automatic access paused"
+        update(unavailable)
+        precondition(!model.trust(device))
+        for saved in [device, scoped] {
+            update(screen(known: [saved], persistent: true))
+            precondition(!model.trust(saved == device ? scoped : device))
+            precondition(model.trust(saved))
+            let data = try JSONEncoder().encode(agent.take("trust"))
+            let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(json.count == 2 && json["fingerprint"] as? String == peerKey)
+        }
+        update(screen(known: [trusted], persistent: true))
+        precondition(model.trustedComputers == [trusted] && !model.trust(trusted))
+        model.revokeAccess(peerKey)
+        precondition(agent.take("revokeAccess").fingerprint == peerKey)
+
+        var stage = session("first", "pending", mib: 768, workload: .stage)
+        let timed = stage
+        stage.requestedUnlimited = true
+        precondition(!stage.matches(timed) && stage.notificationBody.contains("no time limit"))
+        update(screen(stage, limit: 768, persistent: true))
+        let metal = ComputeConsent(cpu: true, model: true, gpu: true)
+        model.allow(stage, mib: 768, seconds: 600, compared: true, remember: true, trust: true)
+        model.allow(stage, mib: 768, seconds: 600, compared: false, permissions: metal, remember: true, trust: true)
+        model.allow(stage, mib: 768, seconds: 600, compared: true, permissions: metal, trust: true)
+        model.allow(timed, mib: 768, seconds: 600, compared: true, permissions: metal, remember: true, trust: true)
+        model.allow(stage, mib: 768, seconds: 30, compared: true, permissions: metal, remember: true, trust: true)
+        model.allow(stage, mib: 448, seconds: 600, compared: true, permissions: metal, remember: true, trust: true)
+        let grant = agent.take("allow")
+        precondition(grant.trust == true && grant.remember == true && grant.gpu == true && grant.model == true &&
+                     grant.cpu == true && grant.unlimited == nil && grant.seconds == 600 && grant.mib == 448)
+        model.allow(stage, mib: 768, seconds: 30, compared: true, permissions: metal, remember: true)
+        let limited = agent.take("allow")
+        precondition(limited.trust == nil && limited.remember == true && limited.seconds == 30)
+        var expired = session("timeout", "pending", remaining: 0)
+        expired.requestedUnlimited = true
+        expired.unlimited = true
+        update(screen(expired, persistent: true))
+        precondition(model.pending == nil && !expired.noTimeLimit)
+
+        let cpu = ComputeConsent(cpu: true, model: true)
+        for wants in [true, false] {
+            update(screen())
+            if wants {
+                model.request("a", link: "", mib: 64, seconds: 600, workload: .moe, permissions: cpu, unlimited: true)
+            } else {
+                model.manual("10.2.3.4", port: 12, on: "wifi", mib: 64, seconds: 600, workload: .moe,
+                             permissions: cpu, unlimited: false)
+            }
+            let sent = agent.take(wants ? "request" : "manual")
+            precondition((sent.unlimited == true) == wants && sent.seconds == 600)
+            var verify = session("job", "verify", mib: 64, workload: .moe)
+            verify.requestedUnlimited = wants
+            update(screen(nil, verify))
+            model.confirm(verify, compared: true)
+            precondition(agent.take("confirm").unlimited == nil)
+            var job = session("job", "active", mib: 64, workload: .moe)
+            job.requestedUnlimited = wants
+            job.trusted = true
+            update(screen(nil, job))
+            model.test(job)
+            precondition(agent.take("test").id == job.id && !job.noTimeLimit)
+            var live = session("job", "active", mib: 64, remaining: 0, workload: .moe)
+            live.requestedUnlimited = wants
+            live.trusted = true
+            live.unlimited = true
+            precondition(!job.matches(live) && live.noTimeLimit)
+            precondition(trusted.access?.covers(live) == true && scoped.access?.covers(live) == false)
+            update(screen(nil, live))
+            model.test(live)
+            model.schedule(live, goal: .speed)
+            if wants {
+                precondition(agent.commands.map(\.op) == ["test", "schedule"])
+                agent.commands.removeAll()
+            }
+            model.close(live)
+            precondition(agent.take("close").id == live.id)
+        }
+    }
+
     @MainActor static func providersTest() {
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent, canApprove: { true })
@@ -824,6 +931,7 @@ struct ModelTests {
         try stageTests()
         budgetTests()
         try accessTests()
+        try trustTests()
         try hardwareTests()
         try localModelTests()
         providersTest()
@@ -842,6 +950,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, memory budget, access rules, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, memory budget, access rules, trusted computers, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

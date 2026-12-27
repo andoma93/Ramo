@@ -1,10 +1,10 @@
 # Ramo protocol v3
 
-**Developer preview 0.11.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. The optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.12.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
-The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. No links are selected at startup. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request or save a narrowly scoped permission.
+The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. No links are selected at startup. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request, save a limited permission or trust a computer for all current workloads.
 
 The desktop tags each local `configure` or `reset` command with an increasing positive `configID`. Snapshots echo the last processed ID so the UI can ignore earlier network settings. An acknowledgement indicates that the agent processed the command. The new snapshot supplies the actual enabled links, sharing state and limit.
 
@@ -22,7 +22,7 @@ Opting into `Client(persistent=True)` launches `ramo-agent --sdk-device`. This [
 | `qwen` | Evaluate one uploaded 4-bit MLX expert bank at a time | Model, CPU, Metal GPU, at least 384 MiB and duration. Adaptive placement disabled |
 | `stage` | Run one to four consecutive Qwen3 decoder layers with attention, routing and a KV cache | Separate model, CPU and Metal GPU approval, at least 448 MiB and duration. Adaptive placement disabled |
 
-Each grant has one workload. Only `qwen` and `stage` allow GPU use. A manual or saved approval for either workload cannot authorize the other. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
+Each grant has one workload. Only `qwen` and `stage` allow GPU use. A one-time or limited approval for either workload cannot authorize the other. Trusting a computer allows separate requests for both. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
 
 The [trained model client](../MODELS.md) supports three ways to share Qwen3 weights.
 
@@ -37,18 +37,36 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 1. Opt in to browse or offer on selected interfaces. DNS-SD advertises `_ramo._tcp` with a temporary alias, run ID and `v=3`. Candidate IDs group untrusted hints. Announcements expire locally after 13 seconds with another 20 seconds of offline visibility. Only v3 announcements are eligible. Numeric manual entry stays on a selected private or link-local subnet.
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
-4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
+4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A timed lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Only trusted computers can negotiate an open-ended session. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
 5. After the final grant the requester may use one fresh, pinned `profile` connection for a [limited profile](profile.go). The provider verifies the live grant, its wire ID and the requester's identity. An older peer can close this optional channel. The requester treats a missing profile as unknown. The local [hardware inventory](hardware/) never enters DNS-SD.
 6. Before attaching the data channel the [route selector](probes.go) tries `probe4` on each verified interface. A readiness byte precedes a 1 KiB warm-up, 21 small echoes and three 256 KiB echoes. Only an early close or reset before readiness allows a fresh legacy `probe` with its original warm-up, three one-byte echoes and one 256 KiB echo. The provider caps recognized probes at 16 per grant. See [scheduling](../SCHEDULING.md) for selection and timing details.
 
-### Allow until revoked
+### Limited access until revoked
 
 Pairing alone never grants access. On a desktop with a persistent identity the owner can set `remember=true` on a local `allow` decision. The [rule](policy.go) takes effect after both owners accept the final terms and the worker starts successfully. There is one rule per requester certificate for the local identity. Saving another replaces it. A one-time approval leaves an existing rule unchanged.
 
 - A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review.
 - The provider must still be offering on that interface. Startup always leaves sharing off. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
 - The provider sees `automatic=true` on a session approved by a saved rule. The local `known[].access` view exposes only workload, adaptive flag, MiB, seconds and link. Closing the current session retains the rule. A peer can request another bounded session while sharing remains enabled. There is no cumulative time or byte allowance.
-- `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice are local. They add no fields to v3 peer packets.
+- `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice stay local.
+
+### Trusted computers
+
+Trust allows the verified certificate to request **all current workloads on any enabled link**, including adaptive Mini MoE, uploaded models, CPU and Metal GPU work where supported. The [fixed catalog](trust.go) binds this decision to the current revisions. The agent still checks workload permissions, platform support, the sharing limit and live memory on each request. The provider must enable offering again after a restart. No session or memory contents resume automatically.
+
+The owner can choose `remember=true` and `trust=true` on a local `allow` decision. The first grant still needs every permission for that workload. The agent saves trust after accepting the final terms and starting the worker. The desktop can also send `op=trust` with a paired, unblocked certificate fingerprint. Promotion applies to future requests and leaves the current session unchanged. Both actions require a persistent provider identity. The SDK cannot grant trust. A new trust decision replaces a limited rule for that certificate.
+
+For broad trust, `known[].access.trusted=true`. The remaining access fields are compatibility placeholders with workload `blocks`, empty link, adaptive false and both numeric limits zero. The active session shows its actual workload and MiB. A trusted approval shows `trusted=true` even for a timed grant. Use `revokeAccess`, forget or block to withdraw trust. Closing the active lease alone leaves the permission in place.
+
+### Open-ended sessions
+
+Set `unlimited=true` on a local `request` or `manual` command to prefer an open-ended lease. Always supply `seconds` from 1 to 600 as the timed fallback. The review shows `requestedUnlimited`. A one-time or limited approval always uses a time limit. A trusted approval can omit clock expiry only when the requester opted in.
+
+The requester probes support by sending `trust-v1` in the existing `identify.id` field. A supporting provider echoes it in `identity.id`. Without the echo the requester sends the ordinary timed v3 request. With the echo it sets `trustV1=true` on the request and includes `unlimited=true` only when requested. The provider chooses the `trusted` and `unlimited` flags in the offer. The requester echoes them on acceptance and the provider confirms them on readiness. A change to either flag after the offer ends negotiation. Older callers receive timed packets without extension fields.
+
+On an active open-ended grant both sides report `unlimited=true`, `remaining=0` and the original or reduced fallback seconds. The provider starts the Rust storage worker with duration `session`. Its lifetime and that of the CPU and MLX workers remain tied to the grant. Reviews, startup, operations and control heartbeats retain finite timeouts. Revocation, stop, desktop safety resets, loss of a required link, memory pressure and worker failures still end access.
+
+### Persistence and recovery
 
 The [private peer file](policy_store.go) in the user's configuration directory stores fingerprints, block decisions and saved permissions. The 0.10.0 provider ignores existing Qwen approvals for the Python worker and drops their old paths on the next save. The bundled helper requires fresh consent under a separate local revision. Pairings, blocked devices and unrelated permissions remain in effect.
 

@@ -5,6 +5,8 @@ import "github.com/andoma93/Ramo/agent/hardware"
 type command struct {
 	ConfigID    int      `json:"configID,omitempty"`
 	Remember    bool     `json:"remember,omitempty"` // Local approval only.
+	Trust       bool     `json:"trust,omitempty"`    // Local approval only.
+	Unlimited   bool     `json:"unlimited,omitempty"`
 	Goal        string   `json:"goal,omitempty"`
 	Workload    string   `json:"workload"`
 	Adaptive    bool     `json:"adaptive"`
@@ -72,36 +74,42 @@ type sessionView struct {
 	// Provider desktop only. Zero means no current measurement.
 	WorkerRSSBytes int64 `json:"workerRSSBytes,omitempty"`
 
-	Automatic   bool          `json:"automatic"`
-	Hardware    *peerHardware `json:"hardware,omitempty"`
-	Metrics     []linkMetric  `json:"metrics,omitempty"`
-	Workload    string        `json:"workload"`
-	Adaptive    bool          `json:"adaptive"`
-	Peer        string        `json:"peer"`
-	Id          string        `json:"id"`
-	State       string        `json:"state"`
-	Fingerprint string        `json:"fingerprint"`
-	Known       bool          `json:"known"`
-	Mib         int           `json:"mib"`
-	Seconds     int           `json:"seconds"`
-	Remaining   int           `json:"remaining"`
-	Used        int           `json:"used"`
-	Progress    int           `json:"progress"`
-	Route       string        `json:"route"`
-	Reason      string        `json:"reason"`
-	Result      string        `json:"result"`
+	Automatic          bool          `json:"automatic"`
+	Trusted            bool          `json:"trusted,omitempty"`
+	RequestedUnlimited bool          `json:"requestedUnlimited,omitempty"`
+	Unlimited          bool          `json:"unlimited,omitempty"`
+	Hardware           *peerHardware `json:"hardware,omitempty"`
+	Metrics            []linkMetric  `json:"metrics,omitempty"`
+	Workload           string        `json:"workload"`
+	Adaptive           bool          `json:"adaptive"`
+	Peer               string        `json:"peer"`
+	Id                 string        `json:"id"`
+	State              string        `json:"state"`
+	Fingerprint        string        `json:"fingerprint"`
+	Known              bool          `json:"known"`
+	Mib                int           `json:"mib"`
+	Seconds            int           `json:"seconds"`
+	Remaining          int           `json:"remaining"`
+	Used               int           `json:"used"`
+	Progress           int           `json:"progress"`
+	Route              string        `json:"route"`
+	Reason             string        `json:"reason"`
+	Result             string        `json:"result"`
 }
 type packet struct {
-	Model    bool          `json:"model,omitempty"`
-	Cpu      bool          `json:"cpu,omitempty"`
-	Gpu      bool          `json:"gpu,omitempty"`
-	Hardware *peerHardware `json:"hardware,omitempty"`
-	Workload string        `json:"workload"`
-	Adaptive bool          `json:"adaptive"`
-	Revision string        `json:"revision"`
-	Op       string        `json:"op"`
-	Id       string        `json:"id"`
-	Mib      int           `json:"mib"`
-	Seconds  int           `json:"seconds"`
-	Run      string        `json:"run"`
+	TrustV1   bool          `json:"trustV1,omitempty"`
+	Trusted   bool          `json:"trusted,omitempty"`
+	Unlimited bool          `json:"unlimited,omitempty"`
+	Model     bool          `json:"model,omitempty"`
+	Cpu       bool          `json:"cpu,omitempty"`
+	Gpu       bool          `json:"gpu,omitempty"`
+	Hardware  *peerHardware `json:"hardware,omitempty"`
+	Workload  string        `json:"workload"`
+	Adaptive  bool          `json:"adaptive"`
+	Revision  string        `json:"revision"`
+	Op        string        `json:"op"`
+	Id        string        `json:"id"`
+	Mib       int           `json:"mib"`
+	Seconds   int           `json:"seconds"`
+	Run       string        `json:"run"`
 }

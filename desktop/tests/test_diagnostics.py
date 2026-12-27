@@ -3,6 +3,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
@@ -86,9 +87,46 @@ class PermissionTests(unittest.TestCase):
         self.app.approve(self.pending, self.command)
         self.assertEqual(self.sent, [(self.command, 128)])
 
+    def test_full_trust_explains_future_scope_and_current_duration(self):
+        cmd = dict(self.command, trust=True)
+        prompt = permission_prompt(dict(self.pending, requestedUnlimited=True), cmd)
+        for text in ("BC01" * 16, "128 MiB", "No time limit", "RAM", "CPU", "adaptive",
+                     "every link", "survives restarts", "Revoke access"):
+            self.assertIn("".join(text.split()), "".join(prompt.split()))
+        self.assertNotIn("60 s", prompt)
+        self.assertIn("60 s", permission_prompt(self.pending, cmd))
+
+    def test_promotion_rechecks_selection_and_saved_permission_after_prompt(self):
+        key = self.pending["fingerprint"]
+        app = self.app
+        app.awaiting, app.ended = "", False
+        app.root, app.known, app.send = Mock(), Mock(), Mock()
+        app.known.selection.return_value = (key,)
+        app.known_rows = [dict(fingerprint=key, blocked=False)]
+        for condition, value in (("blocked", "Locked"), ("ended", True), ("access_error", "Failed"),
+                                 ("awaiting", "reset")):
+            with patch.object(app, condition, value):
+                self.assertFalse(app.can_trust(key))
+        with patch.dict(app.state, persistent=False):
+            self.assertFalse(app.can_trust(key))
+        for change in (dict(blocked=True), dict(access=dict(trusted=False))):
+            app.known_rows = [dict(fingerprint=key, blocked=False)]
+
+            def change_during_dialog(*args, **kwargs):
+                app.known_rows[0].update(change)
+                return True
+
+            with patch("ramo.messagebox.askyesno", change_during_dialog), self.assertRaises(ValueError):
+                app.change_device("trust")
+        app.known.selection.side_effect = [(key,), ("cd01" * 16,)]
+        with patch("ramo.messagebox.askyesno", return_value=True), self.assertRaises(ValueError):
+            app.change_device("trust")
+        app.send.assert_not_called()
+
     def test_stale_dialog_never_authorizes_a_changed_request(self):
         for change in (dict(id="new"), dict(route="radio"), dict(fingerprint="ab01" * 16),
-                       dict(state="active"), dict(seconds=50), dict(workload="blocks"), dict(adaptive=False)):
+                       dict(state="active"), dict(seconds=50), dict(workload="blocks"), dict(adaptive=False),
+                       dict(requestedUnlimited=True), dict(unlimited=True), dict(trusted=True)):
             self.app.state["incoming"] = dict(self.pending, **change)
             with self.assertRaises(ValueError):
                 self.app.approve(self.pending, self.command)

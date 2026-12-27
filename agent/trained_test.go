@@ -121,11 +121,30 @@ func TestTrainedExpertStorage(t *testing.T) {
 		t.Fatal("installed SDK, packaged agent or local MLX baseline unavailable")
 	}
 	pin := out.Text()
-	p := testAgent(t)
+	trusted := os.Getenv("RAMO_TEST_TRUSTED") == "1"
+	var p *agent
+	if trusted {
+		// Pair only the SDK identity from our private pipe. Save in a temporary
+		// directory, then reconstruct the provider before opening the link.
+		owner := policyOwner(t)
+		if !owner.save(map[string]bool{pin: false}) {
+			t.Fatal("cannot create isolated pairing")
+		}
+		first := newAgent(owner, "")
+		first.action(command{Op: "trust", Fingerprint: pin})
+		p = newAgent(owner, os.Getenv("RAMO_WORKER"))
+		t.Cleanup(func() { p.action(command{Op: "reset"}) })
+		if saved := p.snapshot().Known; len(saved) != 1 || saved[0].Access == nil || !saved[0].Access.Trusted {
+			t.Fatal("isolated trust did not survive restart")
+		}
+		approval.Seconds = 2
+	} else {
+		p = testAgent(t)
+	}
 	p.expert = expert
 	p.action(command{Op: "configure", Offer: true, Links: []string{link}, Limit: approval.Mib})
 	s := p.snapshot()
-	if !s.Offer || s.Persistent || s.Browse || s.Fingerprint == pin ||
+	if !s.Offer || s.Persistent != trusted || s.Browse || s.Fingerprint == pin ||
 		!slices.ContainsFunc(s.Links, func(l linkView) bool { return l.Enabled && l.Id == link && l.Port > 0 }) ||
 		slices.ContainsFunc(s.Links, func(l linkView) bool { return l.Enabled && l.Id != link }) {
 		t.Fatal("isolated provider unavailable on the selected link")
@@ -142,14 +161,17 @@ func TestTrainedExpertStorage(t *testing.T) {
 	}
 	matches := func(v *sessionView) bool {
 		return v != nil && v.Fingerprint == pin && v.Route == link && v.Workload == approval.Workload &&
-			v.Mib == approval.Mib && v.Seconds == 600 && !v.Adaptive && validID(v.Id, 32)
+			v.Mib == approval.Mib && v.Seconds == approval.Seconds && !v.Adaptive && validID(v.Id, 32)
 	}
 	in := p.snapshot().Incoming
-	if !matches(in) || in.State != "pending" || in.Used != 0 || in.Known {
+	if !matches(in) || in.Known != trusted || in.Automatic != trusted || in.Trusted != trusted ||
+		in.RequestedUnlimited != trusted || (!trusted && (in.State != "pending" || in.Used != 0)) {
 		t.Fatal("unexpected expert request")
 	}
-	approval.Id = in.Id
-	p.action(approval)
+	if !trusted {
+		approval.Id = in.Id
+		p.action(approval)
+	}
 
 	// Pause inside the expert context and after release. Both ends must see
 	// the same live lease and allocation at each barrier.
@@ -219,7 +241,8 @@ func TestTrainedExpertStorage(t *testing.T) {
 	checkUsage := func(used int) {
 		t.Helper()
 		v := p.snapshot().Incoming
-		if !matches(v) || v.State != "active" || v.Id != in.Id || v.Used != used {
+		if !matches(v) || v.State != "active" || v.Id != in.Id || v.Used != used ||
+			v.Unlimited != trusted || v.Trusted != trusted || (trusted && v.Remaining != 0) {
 			t.Fatal("provider and requester disagree about the active grant")
 		}
 	}
@@ -237,6 +260,13 @@ func TestTrainedExpertStorage(t *testing.T) {
 			t.Fatal("test provider retained an incoming grant")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if trusted {
+		p.action(command{Op: "revokeAccess", Fingerprint: pin})
+		if saved := p.snapshot().Known; len(saved) != 1 || saved[0].Access != nil || p.snapshot().AccessError != "" {
+			t.Fatal("temporary trust did not clear")
+		}
+		t.Log("Automatic trust verified after restart, open-ended grant released and permission revoked.")
 	}
 	if plan == "paired" || plan == "stage" {
 		t.Logf("Same host, ten alternating pairs. Totals include warm-up, held-out input and final remote-only run. Paired report %s", report.Paired)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -64,8 +65,16 @@ func (p packet) validWorkload() bool {
 }
 func (s *session) terms(op string) packet {
 	mlx := mlxWorkload(s.Workload)
-	return packet{Op: op, Mib: s.Mib, Seconds: s.Seconds, Workload: s.Workload, Adaptive: s.Adaptive,
+	p := packet{Op: op, Mib: s.Mib, Seconds: s.Seconds, Workload: s.Workload, Adaptive: s.Adaptive,
 		Revision: revision(s.Workload), Model: mlx, Cpu: mlx, Gpu: mlx}
+	if s.wireTrust {
+		if op == "request" {
+			p.TrustV1, p.Unlimited = true, s.RequestedUnlimited
+		} else {
+			p.Trusted, p.Unlimited = s.Trusted, s.Unlimited
+		}
+	}
+	return p
 }
 
 func strictJSON(data []byte, v any) error {
@@ -165,7 +174,7 @@ func spawnEngine(parent context.Context, deadline time.Time, adaptive bool) (*en
 	if adaptive {
 		mode = "adaptive"
 	}
-	ctx, stop := context.WithDeadline(parent, deadline)
+	ctx, stop := leaseContext(parent, deadline)
 	cmd := exec.CommandContext(ctx, binaryPath, "--inference-worker", mode)
 	return superviseEngine(cmd, stop, 5*time.Second)
 }
@@ -206,6 +215,8 @@ func superviseEngine(cmd *exec.Cmd, stop context.CancelFunc, startup time.Durati
 func (e *engine) call(in inference.Input) (inference.Output, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	timer := time.AfterFunc(timeout, e.cancel)
+	defer timer.Stop()
 	var out inference.Output
 	if err := writeModel(e.in, in); err != nil {
 		return out, err
@@ -239,10 +250,15 @@ func (a *agent) startCompute(s *session) bool {
 	return true
 }
 func (a *agent) serveCompute(c net.Conn, s *session) {
+	stream := bufio.NewReader(c)
 	for {
 		c.SetReadDeadline(s.deadline)
+		if _, err := stream.Peek(1); err != nil {
+			return
+		}
+		c.SetReadDeadline(minTime(s.deadline, time.Now().Add(timeout)))
 		var in inference.Input
-		if readModel(c, &in) != nil {
+		if readModel(stream, &in) != nil {
 			return
 		}
 		a.mu.Lock()
@@ -252,7 +268,7 @@ func (a *agent) serveCompute(c net.Conn, s *session) {
 			return
 		}
 		out, err := s.compute.call(in)
-		if err != nil || s.ctx.Err() != nil || time.Now().After(s.deadline) {
+		if err != nil || s.ctx.Err() != nil || timeLeft(s.deadline) <= 0 {
 			return
 		}
 		c.SetWriteDeadline(time.Now().Add(timeout))
@@ -297,7 +313,7 @@ func (a *agent) remoteCall(s *session) inference.Call {
 		lock.Lock()
 		defer lock.Unlock()
 		var out inference.Output
-		if s.Workload != "moe" || s.ctx.Err() != nil || !time.Now().Before(s.deadline) {
+		if s.Workload != "moe" || s.ctx.Err() != nil || timeLeft(s.deadline) <= 0 {
 			return out, errUnavailable
 		}
 		s.data.SetDeadline(minTime(s.deadline, time.Now().Add(timeout)))
@@ -309,7 +325,7 @@ func (a *agent) remoteCall(s *session) inference.Call {
 	}
 }
 func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
+	if !a.IsZero() && (b.IsZero() || a.Before(b)) {
 		return a
 	}
 	return b

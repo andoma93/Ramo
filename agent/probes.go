@@ -236,7 +236,7 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 	}
 	r := best.route
 	a.mu.Lock()
-	ctx, cancel := context.WithDeadline(s.ctx, s.deadline)
+	ctx, cancel := leaseContext(s.ctx, s.deadline)
 	a.mu.Unlock()
 	defer cancel()
 	c, _, err := a.connect(ctx, r, s.Fingerprint)

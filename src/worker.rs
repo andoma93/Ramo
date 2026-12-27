@@ -156,7 +156,7 @@ fn reply(out: &mut impl Write, code: u8, allocated: usize, bytes: &[u8]) -> io::
     out.flush()
 }
 
-fn serve(quota: usize, deadline: Instant) -> io::Result<u8> {
+fn serve(quota: usize, deadline: Option<Instant>) -> io::Result<u8> {
     let mut input = io::stdin().lock();
     let mut lease = Lease {
         store: Store::new(quota),
@@ -179,7 +179,7 @@ fn serve(quota: usize, deadline: Instant) -> io::Result<u8> {
             // Consume a bounded payload even if the offset or ID will be rejected.
             input.read_exact(&mut buffer[..frame.size as usize])?;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(EXPIRED);
         }
         if frame.opcode == CLOSE && frame.empty() {
@@ -189,7 +189,7 @@ fn serve(quota: usize, deadline: Instant) -> io::Result<u8> {
         }
         let result = lease.apply(&frame, &mut buffer);
         let mut out = io::stdout().lock();
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(EXPIRED);
         }
         match result {
@@ -206,7 +206,7 @@ fn supervise(quota: usize, seconds: u64) -> io::Result<u8> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let (done, finished) = mpsc::sync_channel(1);
     thread::Builder::new().spawn(move || {
-        let _ = done.send(serve(quota, deadline));
+        let _ = done.send(serve(quota, Some(deadline)));
     })?;
     match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(EXPIRED)) | Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -227,11 +227,20 @@ fn supervise(quota: usize, seconds: u64) -> io::Result<u8> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let mut next = || args.next()?.into_string().ok()?.parse::<usize>().ok();
-    let limits = (next(), next(), args.next());
-    if let (Some(quota @ 1..=MAX_QUOTA), Some(seconds @ 1..=600), None) = limits {
-        return ExitCode::from(supervise(quota, seconds as u64).unwrap_or(INVALID));
+    let quota = args
+        .next()
+        .and_then(|v| v.into_string().ok()?.parse::<usize>().ok());
+    let duration = args.next().and_then(|v| v.into_string().ok());
+    if let (Some(quota @ 1..=MAX_QUOTA), Some(duration), None) = (quota, duration, args.next()) {
+        // Only the local supervisor chooses this mode after a trusted grant.
+        // Closing its private pipe or cancelling the child ends the session.
+        if duration == "session" {
+            return ExitCode::from(serve(quota, None).unwrap_or(INVALID));
+        }
+        if let Ok(seconds @ 1..=600) = duration.parse::<u64>() {
+            return ExitCode::from(supervise(quota, seconds).unwrap_or(INVALID));
+        }
     }
-    eprintln!("Usage: ramo-worker <quota_bytes> <duration_seconds>");
+    eprintln!("Usage: ramo-worker <quota_bytes> <duration_seconds|session>");
     ExitCode::from(INVALID)
 }

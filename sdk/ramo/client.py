@@ -208,6 +208,7 @@ def _schedule_report(value, jobs, providers, local, goal):
 
 @dataclass(frozen=True)
 class Terms:
+    """Request unlimited time only when trusted. Seconds is the timed fallback."""
     mib: int = 256
     seconds: int = 600
     workload: str = "blocks"
@@ -215,8 +216,11 @@ class Terms:
     model: bool = False
     cpu: bool = False
     gpu: bool = False
+    unlimited: bool = False
 
     def __post_init__(self):
+        if type(self.unlimited) is not bool:
+            raise ValueError("unlimited must be a boolean.")
         minimum = {"blocks": 1, "moe": 16, "qwen": 384, "stage": STAGE_GRANTS[0]}
         if type(self.workload) is not str or self.workload not in minimum:
             raise ValueError("Expected blocks, moe, qwen or stage.")
@@ -234,6 +238,8 @@ class Terms:
                       adaptive=self.adaptive, model=self.model, cpu=self.cpu)
         if self.gpu:
             fields["gpu"] = True
+        if self.unlimited:
+            fields["unlimited"] = True
         return fields
 
 
@@ -533,7 +539,12 @@ class Client:
                                       or self._screen.get("notice") or "The provider declined.")
                 row = self._rows[key]
                 if row["state"] == "active" and _matches(row, pin, terms):
-                    lease = Lease(self, key, pin, terms)
+                    unlimited = row.get("unlimited", False)
+                    if (type(unlimited) is not bool or type(row.get("trusted", False)) is not bool or
+                            (unlimited and (not terms.unlimited or not row.get("trusted") or row["remaining"] != 0))):
+                        raise ProtocolError("Unexpected open-ended grant.")
+                    lease = Lease(self, key, pin, replace(terms, unlimited=unlimited),
+                                  trusted=row.get("trusted", False))
                     self._leases[key] = lease
                     return lease
                 if row["state"] != "offer" or not accept:
@@ -589,13 +600,17 @@ def _matches(row, pin, terms):
 
 
 class Lease:
-    def __init__(self, client, key, pin, terms):
+    def __init__(self, client, key, pin, terms, *, trusted=False):
         self._client, self._key = client, key
         self.fingerprint, self.terms = pin, terms
+        self.trusted = trusted
         self._ended = None
 
     def _matches(self, row):
-        return row["state"] == "active" and _matches(row, self.fingerprint, self.terms)
+        return (row["state"] == "active" and _matches(row, self.fingerprint, self.terms)
+                and row.get("trusted", False) is self.trusted
+                and row.get("unlimited", False) is self.terms.unlimited
+                and (not self.terms.unlimited or row["remaining"] == 0))
 
     def _check(self):
         if self._ended is not None or self._client._leases.get(self._key) is not self:
@@ -632,7 +647,8 @@ class Lease:
 
     def status(self):
         row = self._snapshot()
-        return {key: row[key] for key in ("remaining", "used", "route")}
+        return dict(remaining=row["remaining"], used=row["used"], route=row["route"],
+                    unlimited=self.terms.unlimited, trusted=self.trusted)
 
     def close(self):
         if self._ended is None:

@@ -107,7 +107,7 @@ func (a *agent) placeBlock(ctx context.Context, peers []*session, goal scheduler
 	a.mu.Lock()
 	for i, s := range peers {
 		if a.live(s) {
-			stores[i].Remaining = time.Until(s.deadline)
+			stores[i].Remaining = timeLeft(s.deadline)
 		}
 	}
 	index, err := scheduler.Place(goal, stores, size, chunk)
@@ -238,7 +238,7 @@ func (a *agent) schedule(ctx context.Context, peers []*session, goal scheduler.G
 		}
 		workers = append(workers, w)
 		report.Workers = append(report.Workers, w.scheduledWorker)
-		costs = append(costs, scheduler.Worker{Local: w.peer == nil, BudgetMiB: w.BudgetMiB, Unit: time.Duration(w.UnitNS), Remaining: time.Until(w.deadline)})
+		costs = append(costs, scheduler.Worker{Local: w.peer == nil, BudgetMiB: w.BudgetMiB, Unit: time.Duration(w.UnitNS), Remaining: timeLeft(w.deadline)})
 	}
 	a.mu.Unlock()
 	if ctx.Err() != nil {
@@ -271,7 +271,7 @@ func (a *agent) schedule(ctx context.Context, peers []*session, goal scheduler.G
 		}
 		wg.Go(func() {
 			for _, j := range queues[i] {
-				if ctx.Err() != nil || time.Until(w.deadline) <= 0 || w.peer != nil && w.peer.ctx.Err() != nil {
+				if ctx.Err() != nil || timeLeft(w.deadline) <= 0 || w.peer != nil && w.peer.ctx.Err() != nil {
 					failures[i] = errUnavailable
 					return
 				}

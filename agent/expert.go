@@ -164,7 +164,7 @@ func (a *agent) spawnExpert(parent context.Context, deadline time.Time) (*engine
 	if !validExpertHelper(a.expert) {
 		return nil, errWorkload
 	}
-	ctx, stop := context.WithDeadline(parent, deadline)
+	ctx, stop := leaseContext(parent, deadline)
 	cmd := exec.CommandContext(ctx, a.expert)
 	cmd.Dir = "/"
 	cmd.Env = []string{}

@@ -16,8 +16,22 @@ enum MacSafety {
 
     @MainActor static var canApprove: Bool {
         guard NSApp.isActive, let window = NSApp.keyWindow, window.isMainWindow,
-              window.isVisible, !window.isMiniaturized,
-              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              window.isVisible, !window.isMiniaturized else { return false }
+        return unlocked
+    }
+
+    // Promoting a paired device happens in the foreground devices sheet.
+    // All incoming grant approvals still require the main window itself.
+    @MainActor static var canApproveFromSheet: Bool {
+        guard NSApp.isActive, let sheet = NSApp.keyWindow, let parent = sheet.sheetParent,
+              sheet.isVisible, !sheet.isMiniaturized, sheet.attachedSheet == nil,
+              parent === NSApp.mainWindow, parent.isMainWindow, parent.attachedSheet === sheet,
+              parent.isVisible, !parent.isMiniaturized else { return false }
+        return unlocked
+    }
+
+    private static var unlocked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey] as? Bool == true,
               session[kCGSessionLoginDoneKey] as? Bool == true else { return false }
         // macOS may omit this additional flag while the screen is unlocked.

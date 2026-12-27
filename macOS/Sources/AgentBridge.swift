@@ -13,11 +13,12 @@ struct PeerInfo: Decodable, Identifiable {
     let available, compatible: Bool
 }
 
-struct DeviceInfo: Decodable, Identifiable {
+struct DeviceInfo: Decodable, Identifiable, Equatable {
     let fingerprint: String
     let blocked: Bool
     var access: DeviceAccess?
     var id: String { fingerprint }
+    var trusted: Bool { !blocked && access?.trusted == true }
 }
 
 struct DeviceAccess: Decodable, Equatable {
@@ -25,10 +26,13 @@ struct DeviceAccess: Decodable, Equatable {
     let adaptive: Bool
     let mib, seconds: Int
     let link: String
+    var trusted: Bool?
 
     func covers(_ session: Session) -> Bool {
-        workload == session.workload && adaptive == session.adaptive && link == session.route &&
-        mib >= session.mib && seconds >= session.seconds
+        if trusted == true { return true }
+        return session.unlimited != true && session.trusted != true &&
+            workload == session.workload && adaptive == session.adaptive && link == session.route &&
+            mib >= session.mib && seconds >= session.seconds
     }
 }
 
@@ -218,6 +222,9 @@ struct Session: Decodable, Identifiable {
     var metrics: [LinkMetric]?
     var automatic: Bool?
     var workerRSSBytes: Int?
+    var requestedUnlimited: Bool?
+    var trusted: Bool?
+    var unlimited: Bool?
 
     var workerMemory: String? {
         guard granted, let bytes = workerRSSBytes, bytes > 0 else { return nil }
@@ -225,26 +232,29 @@ struct Session: Decodable, Identifiable {
     }
 
     var granted: Bool { state == "active" || state == "testing" }
+    var noTimeLimit: Bool { granted && unlimited == true }
 
     // Consent survives progress and countdown updates. Any change to the terms
     // also replaces the SwiftUI card, clearing its identity and permission checks.
     struct ReviewKey: Hashable {
         let id, state, fingerprint, peer, route: String
         let mib, seconds: Int
-        let known, adaptive, automatic: Bool
+        let known, adaptive, automatic, requestedUnlimited, trusted, unlimited: Bool
         let workload: Workload
     }
 
     var reviewKey: ReviewKey {
         ReviewKey(id: id, state: state, fingerprint: fingerprint, peer: peer, route: route,
                   mib: mib, seconds: seconds, known: known, adaptive: adaptive,
-                  automatic: automatic == true, workload: workload)
+                  automatic: automatic == true, requestedUnlimited: requestedUnlimited == true,
+                  trusted: trusted == true, unlimited: unlimited == true, workload: workload)
     }
 
     func matches(_ other: Session?) -> Bool { reviewKey == other?.reviewKey }
 
     var notificationBody: String {
-        let terms = "\(mib) MiB for \(seconds) seconds"
+        let terms = "\(mib) MiB for \(seconds) seconds" +
+            (requestedUnlimited == true ? " or no time limit if trusted" : "")
         switch workload {
         case .memory: return "A nearby computer requested \(terms)."
         case .blocks: return "An app wants to store application data on this Mac using \(terms)."
@@ -302,6 +312,8 @@ struct AgentCommand: Encodable {
     // Only a local Qwen approval carries a GPU decision.
     var gpu: Bool?
     var remember: Bool?
+    var trust: Bool?
+    var unlimited: Bool?
     var configID: Int?
 }
 

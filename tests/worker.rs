@@ -20,9 +20,13 @@ struct Worker {
 
 impl Worker {
     fn new(quota: usize, duration: u64) -> Self {
+        Self::spawn(quota, &duration.to_string())
+    }
+
+    fn spawn(quota: usize, duration: &str) -> Self {
         let mut child = Command::new(BIN)
             .arg(quota.to_string())
-            .arg(duration.to_string())
+            .arg(duration)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -101,6 +105,9 @@ fn cli_enforces_both_limits() {
         &["0", "1"],
         &["-1", "1"],
         &["1", "601"],
+        &["0", "session"],
+        &["1", "session", "600"],
+        &["1", "forever"],
         &["68719476737", "1"],
         &["1", "1", "1"],
     ] {
@@ -111,6 +118,19 @@ fn cli_enforces_both_limits() {
     let mut w = Worker::new(64 << 30, 600);
     assert_eq!(w.call(STATUS, 0, 0, 0), (0, 0));
     w.close();
+}
+
+#[test]
+fn session_worker_retains_quota_and_exits_with_its_owner() {
+    let mut worker = Worker::spawn(4, "session");
+    assert_eq!(worker.call(ALLOCATE, 1, 0, 4), (0, 4));
+    assert_eq!(worker.write(1, 0, b"ramo"), (0, 4));
+    assert_eq!(worker.call(ALLOCATE, 2, 0, 1), (2, 4));
+    worker.input.take();
+    assert!(worker.wait().success());
+    let mut fresh = Worker::spawn(4, "session");
+    assert_eq!(fresh.call(STATUS, 0, 0, 0), (0, 0));
+    fresh.close();
 }
 
 #[test]

@@ -62,6 +62,7 @@ type session struct {
 	cancel      context.CancelFunc
 	deadline    time.Time
 	leaseEnd    time.Time // Requester starts its clock when it accepts the final offer.
+	wireTrust   bool      // Peer supports the optional v3 trust negotiation.
 	wire        string    // Local notification IDs are independent of peer-chosen IDs.
 	controlLink string    // The data channel may later choose another link.
 	routes      []route
@@ -106,7 +107,8 @@ func (a *agent) newSession(pin, link string, mib, seconds int) *session {
 		ctx: ctx, cancel: cancel, controlLink: link, deadline: time.Now().Add(reviewTime), send: make(chan packet, 4)}
 }
 func (a *agent) live(s *session) bool {
-	return s != nil && (s == a.in || slices.Contains(a.out, s)) && s.ctx.Err() == nil && time.Now().Before(s.deadline)
+	return s != nil && (s == a.in || slices.Contains(a.out, s)) && s.ctx.Err() == nil &&
+		((s.Unlimited && s.deadline.IsZero()) || time.Now().Before(s.deadline))
 }
 func (a *agent) endLocked(s *session, reason string) {
 	if s == nil || (s != a.in && !slices.Contains(a.out, s)) {
@@ -202,7 +204,12 @@ func (a *agent) snapshot() screen {
 			return nil
 		}
 		u := s.sessionView
-		u.Remaining = max(0, int(math.Ceil(time.Until(s.deadline).Seconds())))
+		if u.State != "active" && u.State != "testing" {
+			u.Unlimited = false
+		}
+		if !u.Unlimited {
+			u.Remaining = max(0, int(math.Ceil(time.Until(s.deadline).Seconds())))
+		}
 		return &u
 	}
 	v.Incoming = view(a.in)
@@ -222,7 +229,7 @@ func (a *agent) tick() {
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.applyPressureLocked(available)
-	if a.in != nil && a.in.Automatic && !a.me.current() {
+	if a.in != nil && (a.in.Automatic || a.in.Trusted) && !a.me.current() {
 		a.disableAccessLocked("Saved decisions changed. Automatic access stopped. Reopen Ramo to review.")
 	}
 	a.refreshLocked()
@@ -252,6 +259,9 @@ func (a *agent) action(c command) {
 		return
 	}
 	switch c.Op {
+	case "trust":
+		a.trustLocked(c.Fingerprint)
+		return
 	case "configure":
 		a.configureLocked(c)
 		return

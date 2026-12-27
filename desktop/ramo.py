@@ -3,7 +3,8 @@
 import queue
 import sys
 import tkinter as tk
-from tkinter import ttk, messagebox
+from pathlib import Path
+from tkinter import font, ttk, messagebox
 
 from engine import MAX_MIB, Agent, Budget, decision, fingerprint, number
 from guard import Guard, MIB, alert
@@ -11,13 +12,13 @@ from guard import Guard, MIB, alert
 
 def line(parent, text="", style="TLabel", **options):
     label = ttk.Label(parent, text=text, style=style, **options)
-    label.pack(anchor="w", fill="x", pady=3)
+    label.pack(anchor="w", fill="x", pady=2)
     return label
 
 
 def row(parent):
     frame = ttk.Frame(parent)
-    frame.pack(fill="x", pady=4)
+    frame.pack(fill="x", pady=3)
     return frame
 
 
@@ -141,7 +142,21 @@ def work_name(session):
             "moe": "Ramo Mini MoE v1 · CPU only"}.get(session.get("workload", ""), "Unsupported workload")
 
 
+TRUST_SCOPE = ("While offering is on, this computer can use all supported Ramo workloads "
+               "without another prompt, including RAM, CPU and adaptive expert placement. "
+               "This applies on every link you enable, up to your current limit and live memory budget. "
+               "It can request sessions with no time limit.")
+
+
+def trust_prompt(key, current=""):
+    return (f"{fingerprint(key)}\n\n{current}{TRUST_SCOPE}\n\n"
+            "Trust replaces any saved limits for this identity and survives restarts. "
+            "To remove it, choose Devices → Revoke access.")
+
+
 def access_summary(access):
+    if access.get("trusted"):
+        return "Trusted until revoked. " + TRUST_SCOPE
     detail = work_name(access)
     if access.get("workload") == "moe":
         detail += " · adaptive " + ("on" if access["adaptive"] else "off")
@@ -149,6 +164,11 @@ def access_summary(access):
 
 
 def permission_prompt(session, command):
+    if command.get("trust"):
+        duration = ("No time limit" if session.get("requestedUnlimited")
+                    else f"{command['seconds']} s")
+        return trust_prompt(session["fingerprint"], f"This request · {work_name(session)} · "
+                            f"{command['mib']} MiB · {duration}\n\n")
     access = dict(command, link=session["route"])
     return (f"{fingerprint(session['fingerprint'])}\n\n{access_summary(access)}\n\n"
             "While offering is on, this identity can repeat matching requests without another prompt. "
@@ -256,7 +276,8 @@ class SessionPane:
         self.goal = tk.StringVar(value=GOALS[0])
 
     def render(self, session, limit):
-        fields = ("id", "state", "fingerprint", "known", "mib", "seconds", "workload", "adaptive", "automatic")
+        fields = ("id", "state", "fingerprint", "known", "mib", "seconds", "workload", "adaptive",
+                  "automatic", "trusted", "unlimited", "requestedUnlimited")
         signature = tuple(session.get(k) for k in fields) if session else ()
         if session and session["state"] == "pending":
             signature += (session["route"], self.app.state["persistent"], self.app.access_error, limit)
@@ -282,9 +303,16 @@ class SessionPane:
             resident = (f"   •   Worker resident {rss / MIB:.1f} MiB"
                         if self.incoming and session["state"] in ("active", "testing")
                         and type(rss) is int and 0 < rss < 2**63 else "")
+            if session.get("unlimited"):
+                duration = "No time limit"
+            elif session.get("requestedUnlimited") and session["state"] in ("pending", "verify"):
+                duration = f"No time limit if trusted  •  Otherwise {session['seconds']} s"
+            elif session["state"] in ("pending", "verify", "waiting", "offer"):
+                duration = f"{session['seconds']} s duration"
+            else:
+                duration = f"{session['seconds']} s duration  •  {session['remaining']} s left"
             self.status.configure(text=(
-                f"{session['mib']} MiB  •  {session['seconds']} s duration"
-                f"  •  {session['remaining']} s left\n"
+                f"{session['mib']} MiB  •  {duration}\n"
                 f"Allocated {session['used'] / MIB:.2f} MiB   •   Route {session['route']}{resident}"
             ))
             self.progress.configure(value=session["progress"])
@@ -301,9 +329,11 @@ class SessionPane:
         detail = work_name(session)
         if session.get("adaptive"):
             detail += " · adaptive"
-        if session.get("automatic"):
+        if session.get("trusted"):
+            detail += " · Trusted computer"
+        elif session.get("automatic"):
             detail += " · Approved by saved permission"
-        line(self.page, detail, "Quiet.TLabel")
+        line(self.page, detail, "Quiet.TLabel", wraplength=480)
         self.status = line(self.page)
         if state == "pending":
             line(self.page, "Approval shares your OS, architecture, thread count and total RAM rounded down "
@@ -330,14 +360,15 @@ class SessionPane:
             self.amount = MemoryControl(self.page, "Offer MiB", min(maximum, self.app.budget.maximum or maximum),
                                         seconds=session["seconds"])
 
-        def approve(op, remember=False):
+        def approve(op, remember=False, trust=False):
             def send():
                 offer = self.amount if op == "allow" else None
                 cmd = decision(op, session, checked.get(), min(limit, self.app.budget.maximum),
                                offer.value.get() if offer else None, offer.seconds.get() if offer else None,
-                               remember=remember, persistent=self.app.state["persistent"],
+                               remember=remember, trust=trust, persistent=self.app.state["persistent"],
                                **{name: value.get() for name, value in checks.items()})
-                if remember and not messagebox.askyesno("Allow until revoked?", permission_prompt(session, cmd),
+                title = "Trust this computer until revoked?" if trust else "Save these limits until revoked?"
+                if remember and not messagebox.askyesno(title, permission_prompt(session, cmd),
                                                         default=messagebox.NO, parent=self.app.root):
                     return
                 if offer:
@@ -349,14 +380,19 @@ class SessionPane:
         actions = row(self.page)
         if state == "pending":
             once = button(actions, "Allow once", lambda: approve("allow"), "Primary.TButton")
-            remember = button(actions, "Allow until revoked", lambda: approve("allow", True))
+            remember = button(actions, "Save limits…", lambda: approve("allow", remember=True))
+            trust = button(actions, "Trust computer…", lambda: approve("allow", remember=True, trust=True))
             supported = session.get("workload", "") in ("", "moe", "blocks")
             ongoing = self.app.state["persistent"] and bool(session["route"]) and not self.app.access_error
-            self.amount.approvals = [(once, supported), (remember, supported and ongoing)]
+            self.amount.approvals = [(once, supported), (remember, supported and ongoing),
+                                     (trust, supported and ongoing)]
             if self.app.access_error:
                 line(self.page, "Ongoing access is suspended. Review saved permissions in Devices.", "Quiet.TLabel")
             elif not ongoing:
                 line(self.page, "Ongoing access needs a saved local identity and a verified link.", "Quiet.TLabel")
+            elif session.get("requestedUnlimited"):
+                line(self.page, "Trust computer removes the timer, even on a smaller offer.",
+                     "Quiet.TLabel", wraplength=455)
         elif state == "verify":
             button(actions, "Confirm and request", lambda: approve("confirm"), "Primary.TButton")
         elif state == "offer":
@@ -414,32 +450,57 @@ class Desktop:
         root.protocol("WM_DELETE_WINDOW", self.exit)
         style = ttk.Style(root)
         style.theme_use("clam")
-        bg, ink, accent = "#F5F7F9", "#15313B", "#00695D"
-        style.configure(".", font="TkDefaultFont", foreground=ink, background=bg)
-        style.configure("Heading.TLabel", font=("TkDefaultFont", 14, "bold"))
-        style.configure("Quiet.TLabel", foreground="#405F6B")
+        assets = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1])) / "brand"
+        self.mark = tk.PhotoImage(master=root, file=str(assets / "Mark.png")).subsample(4)
+        if sys.platform == "win32":
+            root.iconbitmap(default=str(assets / "Ramo.ico"))
+        else:
+            self.icon = tk.PhotoImage(master=root, file=str(assets / "Ramo.png")).subsample(4)
+            root.iconphoto(True, self.icon, self.mark)
+        bg, ink, accent = "#F6F9F6", "#103B33", "#087B64"
+        pale, mint = "#E6F8EF", "#81F6C4"
+        default = font.nametofont("TkDefaultFont", root=root)
+        if sys.platform == "win32":
+            default.configure(family="Segoe UI")
+        family = default.actual("family")
+        style.configure(".", font="TkDefaultFont", foreground=ink, background=bg,
+                        bordercolor="#BCD2C7", focuscolor=accent)
+        style.configure("Header.TFrame", background=ink)
+        style.configure("Header.TLabel", background=ink, foreground=pale)
+        style.configure("Brand.TLabel", background=ink, foreground=mint, font=(family, 17, "bold"))
+        style.configure("Heading.TLabel", font=(family, 14, "bold"))
+        style.configure("Quiet.TLabel", foreground="#44645D")
         style.configure("Low.TLabel", foreground=accent)
         style.configure("Moderate.TLabel", foreground="#815000")
         style.configure("High.TLabel", foreground="#9F2424")
         style.configure("Code.TLabel", font="TkFixedFont", foreground=accent)
-        style.configure("TButton", padding=(9, 6))
-        style.configure("Primary.TButton", background=accent, foreground="white")
-        style.map("Primary.TButton", background=[("disabled", "#D5DEE0"), ("active", "#00564D")],
-                  foreground=[("disabled", "#465E66")])
-        style.configure("TNotebook.Tab", padding=(12, 8))
+        style.configure("TButton", padding=(8, 6), background="white", lightcolor="white", darkcolor="white")
+        style.map("TButton", background=[("disabled", bg), ("pressed", mint), ("active", pale)])
+        style.configure("Primary.TButton", background=accent, foreground="white", lightcolor=accent,
+                        darkcolor=accent, bordercolor=accent, focuscolor=mint)
+        style.map("Primary.TButton", background=[("disabled", "#D5E4DD"), ("active", ink)],
+                  foreground=[("disabled", "#48615B")])
+        style.configure("TNotebook.Tab", padding=(11, 7))
+        style.map("TNotebook.Tab", background=[("selected", pale), ("active", "white")],
+                  foreground=[("selected", accent)])
+        style.configure("Horizontal.TScale", troughcolor=pale, background=accent)
+        style.configure("Horizontal.TProgressbar", troughcolor=pale, background=accent)
+        style.map("TCheckbutton", background=[("active", pale)])
         style.configure("Treeview", background="white", fieldbackground="white", rowheight=26)
         style.map("Treeview", background=[("selected", accent)], foreground=[("selected", "white")])
-        style.configure("Treeview.Heading", padding=(5, 5))
+        style.configure("Treeview.Heading", padding=(5, 5), background=pale)
 
-        outer = ttk.Frame(root, padding=18)
+        outer = ttk.Frame(root, padding=12)
         outer.pack(fill="both", expand=True)
-        head = row(outer)
-        self.alias = ttk.Label(head, text="Ramo", style="Heading.TLabel")
+        head = ttk.Frame(outer, padding=(8, 6), style="Header.TFrame")
+        head.pack(fill="x", pady=(0, 4))
+        ttk.Label(head, text=" Ramo", image=self.mark, compound="left", style="Brand.TLabel").pack(side="left")
+        self.alias = ttk.Label(head, text="", style="Header.TLabel", padding=(6, 0))
         self.alias.pack(side="left")
-        self.summary = ttk.Label(head, text="Starting local agent…", style="Quiet.TLabel")
-        self.summary.pack(side="left", padx=14)
         ttk.Button(head, text="Stop all", command=self.reset).pack(side="right")
         ttk.Button(head, text="Diagnostics", command=self.show_diagnostics).pack(side="right", padx=8)
+        self.summary = ttk.Label(head, text="Starting local agent…", style="Header.TLabel")
+        self.summary.pack(side="left", padx=12)
         self.notice = ttk.Label(outer, text="", wraplength=820, padding=(0, 6), style="Quiet.TLabel")
         self.notice.pack(side="bottom", anchor="w", fill="x")
         ttk.Separator(outer).pack(side="bottom", fill="x", pady=(8, 0))
@@ -476,7 +537,7 @@ class Desktop:
         self.tabs.pack(side="right", fill="both", expand=True, pady=(8, 0))
         self.pages = []
         for label in ("Nearby", "Pending", "Borrowing", "Devices"):
-            page = ttk.Frame(self.tabs, padding=14)
+            page = ttk.Frame(self.tabs, padding=12)
             self.tabs.add(page, text=label)
             self.pages.append(page)
         self.incoming = SessionPane(self, self.pages[1], True)
@@ -493,6 +554,9 @@ class Desktop:
         self.peers = table(nearby, [("Computer", 140), ("Links", 140), ("Status", 105)], 4)
         self.request_amount = MemoryControl(nearby, "Request MiB", 256, request=True, seconds=600)
         self.mib, self.seconds = self.request_amount.value, self.request_amount.seconds
+        self.unlimited = tk.BooleanVar(value=True)
+        ttk.Checkbutton(nearby, text="Stay connected if trusted", variable=self.unlimited).pack(anchor="w")
+        line(nearby, "The seconds above apply whenever a time limit is required.", "Quiet.TLabel")
         modes = row(nearby)
         self.compute, self.adaptive = tk.BooleanVar(), tk.BooleanVar()
         ttk.Checkbutton(modes, text="Mini MoE v1 on both CPUs", variable=self.compute).pack(side="left")
@@ -503,7 +567,7 @@ class Desktop:
         self.route.current(0)
         self.route.pack(side="left", padx=(0, 8))
         button(target, "Request memory", lambda: self.try_action(lambda: self.request(False)), "Primary.TButton")
-        ttk.Separator(nearby).pack(fill="x", pady=10)
+        ttk.Separator(nearby).pack(fill="x", pady=6)
         line(nearby, "Enter address", "Heading.TLabel")
         line(nearby, "Choose a specific link above, then enter the other computer’s local address and port.",
              "Quiet.TLabel", wraplength=465)
@@ -513,7 +577,7 @@ class Desktop:
         button(manual, "Review", lambda: self.try_action(lambda: self.request(True)))
 
         people = self.pages[3]
-        line(people, "Remembered and blocked computers", "Heading.TLabel", wraplength=450)
+        line(people, "Saved computers", "Heading.TLabel")
         self.known = table(people, [("Fingerprint prefix", 200), ("State", 175)], 5)
         self.known.bind("<<TreeviewSelect>>", self.show_identity)
         self.known_identity = line(people, style="Code.TLabel")
@@ -522,6 +586,9 @@ class Desktop:
              "Block and Forget also end outgoing sessions.",
              "Quiet.TLabel", wraplength=450)
         actions = row(people)
+        self.trust = button(actions, "Trust computer…", lambda: self.try_action(
+            lambda: self.change_device("trust")))
+        self.trust.state(["disabled"])
         self.revoke = button(actions, "Revoke access", lambda: self.try_action(
             lambda: self.change_device("revokeAccess")))
         self.revoke.state(["disabled"])
@@ -567,6 +634,8 @@ class Desktop:
             raise ValueError("Wait for review or close one of the eight providers.")
         route = self.route.get() if self.route.current() > 0 else ""
         cmd = dict(link=route, mib=number(self.mib.get(), MAX_MIB), seconds=number(self.seconds.get(), 600))
+        if self.unlimited.get():
+            cmd["unlimited"] = True
         if self.compute.get():
             if cmd["mib"] < 16:
                 raise ValueError("This model needs at least 16 MiB.")
@@ -621,6 +690,7 @@ class Desktop:
         focus = fresh[-1] if fresh else old
         self.provider_ids = new_ids
         labels = [f"{i + 1} · {s['fingerprint'][:12]} · {s['mib']} MiB · {s['state']}"
+                  + (" · No time limit" if s.get("unlimited") else "")
                   for i, s in enumerate(sessions)]
         self.selection.configure(values=labels)
         if sessions:
@@ -639,6 +709,14 @@ class Desktop:
         self.access.configure(text=access_summary(access) if access else
                               "No ongoing access." if key else "Select a device to review access.")
         self.revoke.state(["!disabled" if access and not self.ended else "disabled"])
+        self.trust.state(["!disabled" if self.can_trust(key) else "disabled"])
+
+    def can_trust(self, key):
+        if (self.ended or self.awaiting or self.blocked or self.access_error
+                or self.state.get("persistent") is not True):
+            return False
+        return any(person["fingerprint"] == key and not person["blocked"]
+                   and not (person.get("access") or {}).get("trusted") for person in self.known_rows or [])
 
     def saved_permission(self, key):
         return next((p.get("access") for p in self.known_rows or []
@@ -650,12 +728,22 @@ class Desktop:
             raise ValueError("Select a computer first.")
         if op == "revokeAccess" and not self.saved_permission(key):
             raise ValueError("Select a computer with ongoing access.")
+        if op == "trust":
+            if not self.can_trust(key):
+                raise ValueError("Select an unblocked, paired computer with a saved local identity.")
+            previous = self.saved_permission(key)
+            if not messagebox.askyesno("Trust this computer until revoked?", trust_prompt(key),
+                                       default=messagebox.NO, parent=self.root):
+                return
+            if selected(self.known) != key or not self.can_trust(key) or previous != self.saved_permission(key):
+                raise ValueError("The selection or permission changed. Review the saved computer again.")
         self.send(dict(op=op, fingerprint=key))
 
     def approve(self, session, command):
         # A modal confirmation can process new snapshots before it returns.
         current = self.state.get("incoming") or {}
-        fields = ("id", "state", "fingerprint", "route", "known", "mib", "seconds", "workload", "adaptive")
+        fields = ("id", "state", "fingerprint", "route", "known", "mib", "seconds", "workload", "adaptive",
+                  "trusted", "unlimited", "requestedUnlimited")
         if (self.blocked or current.get("state") != "pending" or command["id"] != current.get("id")
                 or any(current.get(key) != session.get(key) for key in fields)
                 or (command.get("remember") and (not self.state["persistent"] or self.access_error))):
@@ -671,6 +759,8 @@ class Desktop:
         disabled = self.ended or self.awaiting or self.blocked or not self.state
         for control in self.settings:
             control.state(["disabled" if disabled else "!disabled"])
+        if hasattr(self, "trust"):
+            self.trust.state(["!disabled" if self.can_trust(selected(self.known)) else "disabled"])
 
     def clear_selection(self):
         self.offer.set(False)
@@ -750,7 +840,7 @@ class Desktop:
             self.retry.pack_forget()
         self.budget = Budget.read(state)
         self.sharing.update_budget(self.budget)
-        self.alias.configure(text=state["alias"])
+        self.alias.configure(text=state["alias"].removeprefix("Ramo "))
         self.identity.configure(text=fingerprint(state["fingerprint"]))
         self.storage.configure(text="Saved device identity" if state["persistent"] else "Temporary identity for this launch")
         self.hardware.configure(text=hardware_summary(state.get("hardware")))
@@ -785,9 +875,10 @@ class Desktop:
             replace_rows(self.known, [(p["fingerprint"], (
                 p["fingerprint"][:20], "Blocked" if p["blocked"] else
                 "Suspended" if p.get("access") and self.access_error else
-                "Until revoked" if p.get("access") else "Remembered"
+                "Trusted" if (p.get("access") or {}).get("trusted") else
+                "Saved limits" if p.get("access") else "Remembered"
             )) for p in self.known_rows])
-            self.show_identity()
+        self.show_identity()
         self.incoming.render(state["incoming"], state["limit"])
         self.render_providers()
         incoming = state["incoming"]

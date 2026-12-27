@@ -41,6 +41,7 @@ def run(root, desktop):
         check(all(path.is_file() for path in binaries()))
     stub = Stub()
     app = desktop(root, stub, stub)
+    check(app.mark.width() == app.mark.height() == 32)
     state = dict(
         alias="Ramo Demo", fingerprint="12AB" * 16, persistent=False,
         browse=False, offer=False, limit=1024, notice="",
@@ -94,14 +95,16 @@ def run(root, desktop):
     app.request_amount.slider.set(65536)
     app.request(False)
     check(stub.commands[-1]["op"] == "request" and stub.commands[-1]["mib"] == 65536)
+    check(stub.commands[-1]["unlimited"] and stub.commands[-1]["seconds"] == 600)
+    app.unlimited.set(False)
     app.mib.set("256")
     app.route.current(1)
     app.address.set("192.0.2.2")
     app.port.set("1234")
     app.request(True)
-    check(stub.commands[-1]["op"] == "manual")
+    check(stub.commands[-1]["op"] == "manual" and not stub.commands[-1].get("unlimited"))
     app.alert_id = "two"  # Exercise the pending view without sending a real notification.
-    state["incoming"] = dict(session, id="two", state="pending")
+    state["incoming"] = dict(session, id="two", state="pending", requestedUnlimited=True)
     state["known"] = [dict(fingerprint="AE01" * 16, blocked=True)]
     for phase in ("verify", "waiting", "offer", "active", "testing"):
         state["outgoing"] = dict(session, state=phase)
@@ -114,7 +117,9 @@ def run(root, desktop):
                       if isinstance(w, ttk.Label)))
             approve(app.pages[2], "Confirm and request")
             check(stub.commands[-1] == dict(op="confirm", id="one"))
-            check(action(app.pages[1], "Allow until revoked").instate(["disabled"]))
+            check(action(app.pages[1], "Save limits…").instate(["disabled"]))
+            check(action(app.pages[1], "Trust computer…").instate(["disabled"]))
+            check("No time limit if trusted" in app.incoming.status.cget("text"))
             smaller = dict(state["budget"], maximumMiB=10, recommendedMiB=7, lowMiB=4)
             app.render(dict(state, budget=smaller))
             check(app.incoming.amount.value.get() == "16")
@@ -135,11 +140,16 @@ def run(root, desktop):
     confirm = messagebox.askyesno
     try:
         messagebox.askyesno = lambda title, message, **kw: False
-        approve(app.pages[1], "Allow until revoked")
+        approve(app.pages[1], "Save limits…")
+        action(app.pages[1], "Trust computer…").invoke()
         check(len(stub.commands) == 5)
         messagebox.askyesno = lambda title, message, **kw: kw["default"] == messagebox.NO and "12 MiB" in message
-        action(app.pages[1], "Allow until revoked").invoke()
+        action(app.pages[1], "Save limits…").invoke()
         check(stub.commands[-1] == dict(op="allow", id="two", mib=12, seconds=50, remember=True))
+        messagebox.askyesno = lambda title, message, **kw: (
+            kw["default"] == messagebox.NO and "No time limit" in message and "every link" in message)
+        action(app.pages[1], "Trust computer…").invoke()
+        check(stub.commands[-1] == dict(op="allow", id="two", mib=12, seconds=50, remember=True, trust=True))
     finally:
         messagebox.askyesno = confirm
     device = session["fingerprint"]
@@ -152,13 +162,38 @@ def run(root, desktop):
     app.known.selection_set(device)
     app.show_identity()
     check("12 MiB" in app.access.cget("text") and "demo" in app.access.cget("text"))
-    check("Until revoked" == app.known.set(device, "State"))
+    check("Saved limits" == app.known.set(device, "State"))
+    try:
+        count = len(stub.commands)
+        messagebox.askyesno = lambda title, message, **kw: False
+        app.trust.invoke()
+        check(len(stub.commands) == count)
+        messagebox.askyesno = lambda title, message, **kw: (
+            kw["default"] == messagebox.NO and "CPU" in message and "survives restarts" in message)
+        app.trust.invoke()
+        check(stub.commands[-1] == dict(op="trust", fingerprint=device))
+    finally:
+        messagebox.askyesno = confirm
+    state["known"] = [dict(fingerprint=device, blocked=False, access=dict(
+        trusted=True, workload="blocks", link="", adaptive=False, mib=0, seconds=0))]
+    state["incoming"] = dict(state["incoming"], trusted=True, unlimited=True, remaining=0)
+    app.render(state)
+    check(app.known.set(device, "State") == "Trusted" and app.trust.instate(["disabled"]))
+    check("Trusted until revoked" in app.access.cget("text"))
+    check("No time limit" in app.incoming.status.cget("text") and "s left" not in app.incoming.status.cget("text"))
+    for phase in ("offer", "active"):
+        trusted = dict(session, state=phase, trusted=True, requestedUnlimited=True, unlimited=True, remaining=0)
+        app.render(dict(state, outgoing=trusted))
+        check("No time limit" in app.outgoing.status.cget("text"))
+    app.render(dict(state, outgoing=dict(trusted, requestedUnlimited=False, unlimited=False, remaining=21)))
+    check("21 s left" in app.outgoing.status.cget("text"))
     app.revoke.invoke()
     check(stub.commands[-1] == dict(op="revokeAccess", fingerprint=device))
     problem = dict(state, accessError="Could not save.", retryAccess=True, notice="Ignored.", incoming=None)
     app.render(problem)
     check("Could not save." in app.notice.cget("text") and "Ignored." not in app.notice.cget("text"))
     check("Suspended" == app.known.set(device, "State"))
+    check(app.trust.instate(["disabled"]))
     check(app.retry.winfo_manager() == "pack")
     app.render(dict(problem, known=[]))
     app.retry.invoke()
@@ -168,6 +203,11 @@ def run(root, desktop):
     app.render(state)
     check(not app.retry.winfo_manager() and "Could not save." not in app.notice.cget("text"))
     check(app.revoke.instate(["disabled"]) and "12 MiB" not in app.access.cget("text"))
+    app.known.selection_set(device)
+    app.show_identity()
+    check(app.trust.instate(["!disabled"]))
+    app.render(dict(state, known=[dict(fingerprint=device, blocked=True)]))
+    check(app.trust.instate(["disabled"]))
     compute = dict(session, id="three", state="verify", workload="moe", adaptive=True)
     state["outgoings"] = [dict(session, state="active"), compute]
     app.render(state)

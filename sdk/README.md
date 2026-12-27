@@ -2,13 +2,13 @@
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.11.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.12.0 on both computers. The **requester** runs the Python SDK and a local `ramo-agent`. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Run a trial
 
-- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.11.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
-- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.11.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
-- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.11.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
+- [Memory and revocation](https://github.com/andoma93/Ramo/blob/v0.12.0/sdk/PEER_TRIAL.md) uses two computers and a 4 MiB test block.
+- [Paired MLX inference](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md#alternate-local-and-delegated-runs) measures one delegated Qwen3 layer.
+- [Local hardware comparison](https://github.com/andoma93/Ramo/blob/v0.12.0/sdk/HARDWARE.md) compares one GGUF checkpoint on the CPU and GPU.
 
 ## Generate locally
 
@@ -38,11 +38,23 @@ with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_laye
 
 `client.budget` reports `totalMiB`, `availableMiB`, `reserveMiB`, `lowMiB`, `recommendedMiB` and `maximumMiB`. Values describe local headroom. The provider checks its own budget separately. Choose a lower amount if other apps need space.
 
-`Client(persistent=True)` or `python -m ramo --persistent demo` uses a stable outbound-only SDK identity stored separately from the desktop identity in the OS credential store. It fails if the store is unavailable. Programs running under this OS account can use that same identity. The lender may choose **Allow until revoked** for matching requests. A fresh lease still expires within 600 seconds. Revoke the rule on the lender before removing an identity.
+`Client(persistent=True)` or `python -m ramo --persistent demo` uses a stable outbound-only SDK identity stored separately from the desktop identity in the OS credential store. It fails if the store is unavailable. Programs running under this OS account can use that same identity. Revoke the rule on the lender before removing an identity.
+
+### Stay connected to a trusted provider
+
+The lender can save limits for one workload or mark the verified SDK identity as a **Trusted computer**. Only the lender can do this. Trust automatically permits all current Ramo workloads supported on that provider, including CPU and Metal work, on the links the provider enables. The owner must still offer memory and have enough capacity. Use a stable SDK identity only on a private account that you trust with this access.
+
+```sh
+python -m ramo --persistent demo --unlimited --mib 64 --seconds 60 --hold
+```
+
+In Python, request `Terms(mib=64, seconds=60, unlimited=True)`. Check `lease.terms.unlimited` for the negotiated result. With trust and matching agents, the grant remains active until either side stops, access changes or the connection is lost. Otherwise the ordinary time limit applies. A caller that omits `unlimited=True` always gets a timed grant. The SDK still verifies the provider on each request. The desktop and the SDK have separate fingerprints.
+
+Both `generate` and `demo` accept `--unlimited` after the subcommand. For `python -m ramo.expert_trial`, add `--persistent --unlimited` directly to the trial. A new session always starts empty. Operation timeouts, memory pressure checks and revocation still apply.
 
 Use `LocalModel("llama", path, cpu=True, gpu=True, gpu_layers=-1, threads=4)` to request all GGUF layers on a supported GPU. A positive layer count requests partial offload. Check `model.offloaded_layers`. A missing runtime confirmation aborts the load. For CPU-only use `gpu=False` and `gpu_layers=0`. A driver or model label alone does not establish support.
 
-To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.11.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
+To compare single-worker and concurrent generation, see the [hardware guide](https://github.com/andoma93/Ramo/blob/v0.12.0/RESOURCES.md). `GenerationPool` accepts explicit model factories, estimated memory per worker and a callable returning live headroom. Calibrate with public test inputs, use `compare` to check repeated batches, then `generate_batch(..., goal="auto")` for comparable work. Each worker owns a thread, process and model. All workers must be trusted with all prompts. Invoking a peer-backed factory also requires that peer’s own permissions.
 
 ## Compare one expert layer with a peer
 
@@ -107,7 +119,7 @@ with model.remote_experts(lease, layer=0, share_weights=True, share_activations=
 
 ## Run complete decoder layers on a peer
 
-Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.11.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
+Use the [paired trial](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md#move-consecutive-layers-together) with `--stage-layers 2` to test two consecutive, resident layers of Qwen3-30B-A3B 4-bit. The provider must approve **Run complete Qwen3 layers**, CPU and Metal. An existing expert-bank permission cannot authorize this. Hidden states, especially the first layer's input, can reveal tokens. The provider also holds attention history. Use a public prompt and weights you may share.
 
 For the Python API, request `Terms(768, 600, workload="stage", model=True, cpu=True, gpu=True)` after consent. With the approved lease and a streamed MLX model open, use the following.
 
@@ -131,7 +143,7 @@ The minimum grants for one through four layers are 448, 768, 1120 and 1440 MiB. 
 
 Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
 
-See [the model guide](https://github.com/andoma93/Ramo/blob/v0.11.0/MODELS.md) for wheel installation, desktop use and measurements.
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.12.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 
@@ -197,7 +209,7 @@ Use `with Client() as client` to close pending requests and grants even after ex
 | `client.request_many(targets, terms, verify=compare, accept=review, partial=True)` | Request one lease at a time and hold the successful grants together. Pass shared terms or a sequence of terms in target order. |
 | `grants.leases`, `grants.failures` | Inspect the original leases and any failed requests as target/error pairs. |
 | `client.refresh()`, `client.total_mib`, `grants.total_mib` | Poll the agent for live leases or the current sum of granted MiB. |
-| `lease.terms`, `lease.status()` | Inspect the approved terms, seconds remaining, allocated bytes and route. |
+| `lease.terms`, `lease.status()` | Inspect terms, trusted and unlimited flags, allocation and route. An unlimited grant reports zero seconds remaining while active. |
 | `lease.hardware`, `lease.metrics` | Read the approved provider profile and a tuple of measured route dictionaries. |
 | `client.allocate(size, providers, goal="capacity")` | Place one block on one explicitly selected storage lease. |
 | `client.schedule(jobs, providers, model=True, cpu=True, local=True, goal="speed")` | After consent, run independent prefix jobs and return an ordered report. |
@@ -207,7 +219,7 @@ Use `with Client() as client` to close pending requests and grants even after ex
 | `block.release()`, `lease.close()`, `grants.close()` | Free a block, end a lease or close the batch. A block context manager releases on exit. |
 | `client.reset()` | End all leases, stop browsing and clear trusted links. Select links again before reuse. |
 
-`Terms(mib=256, seconds=600)` requests memory only. Supported limits are 1–65536 MiB within the current host budget and 1–600 seconds per provider. Quota measures permitted bytes. Process overhead can use extra memory and physical residency is not guaranteed. Each allocation must fit on its chosen provider.
+`Terms(mib=256, seconds=600)` requests memory only. Supported limits are 1–65536 MiB within the current host budget and 1–600 seconds per timed grant. Quota measures permitted bytes. Process overhead can use extra memory and physical residency is not guaranteed. Each allocation must fit on its chosen provider.
 
 Implement `compare(local_fingerprint, provider_fingerprint)` as an explicit user decision on both full fingerprints. Implement `review(requested_terms, offered_terms)` as a separate user decision on reduced memory or duration. Both callbacks must return the Boolean `True` to proceed. Omitting `accept` declines all reductions. See [the CLI](ramo/__main__.py) for interactive callbacks.
 

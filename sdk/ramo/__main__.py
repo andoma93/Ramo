@@ -125,7 +125,10 @@ def _demo(client, args):
     if args.command == "discover":
         return 0
     size = args.mib if args.mib is not None else (16 if args.moe else 256)
-    terms = Terms(size, args.seconds, "moe" if args.moe else "blocks", args.adaptive, args.moe, args.moe)
+    terms = Terms(size, args.seconds, "moe" if args.moe else "blocks", args.adaptive, args.moe, args.moe,
+                  unlimited=args.unlimited)
+    if terms.unlimited:
+        print("Requesting no time limit if trusted. The duration below applies otherwise.")
     if args.moe:
         if args.goal:
             print(f"Schedule {args.jobs or 8} jobs for {args.goal}. The local CPU can use 16 MiB for 60 s.")
@@ -146,7 +149,8 @@ def _demo(client, args):
         for index, lease in enumerate(grants.leases, 1):
             try:
                 status = lease.status()
-                print(f"Provider {index}  •  {lease.terms.mib} MiB  •  {status['remaining']} s left  •  {_safe(status['route'])}")
+                duration = "No time limit" if lease.terms.unlimited else f"{status['remaining']} s left"
+                print(f"Provider {index}  •  {lease.terms.mib} MiB  •  {duration}  •  {_safe(status['route'])}")
                 if args.moe:
                     print("Predictions", lease.predict(args.tokens))
                     print(json.dumps(lease.benchmark(args.repetitions or 3), indent=2))
@@ -195,7 +199,7 @@ def _expert_terms(args):
     if args.prefetch and not args.cache_mib:
         raise ValueError("--prefetch requires a positive --cache-mib budget.")
     if not sharing:
-        if args.link or args.manual or args.mib is not None:
+        if args.link or args.manual or args.mib is not None or args.unlimited:
             raise ValueError("Network selection and provider limits require explicit expert sharing.")
         return None
     if len(args.manual or []) > 1 or not 0 <= args.expert_layer <= 255:
@@ -204,12 +208,15 @@ def _expert_terms(args):
     if args.remote_compute:
         if not 384 <= mib <= MAX_GRANT_MIB:
             raise ValueError("Remote computation requires 384 to 65536 MiB.")
-        return Terms(mib, 600, workload="qwen", model=True, cpu=True, gpu=True)
-    return Terms(mib, 600)
+        return Terms(mib, 600, workload="qwen", model=True, cpu=True, gpu=True, unlimited=args.unlimited)
+    return Terms(mib, 600, unlimited=args.unlimited)
 
 
 def _approve_experts(args, terms):
-    print(f"One provider  •  {terms.mib} MiB  •  {terms.seconds} s  •  {args.repetitions} run(s)")
+    duration = f"{terms.seconds} s"
+    if terms.unlimited:
+        duration = f"No time limit if trusted, otherwise {duration}"
+    print(f"One provider  •  {terms.mib} MiB  •  {duration}  •  {args.repetitions} run(s)")
     print("The provider can inspect expert weights and access patterns. Only send weights you may share.")
     if args.remote_compute:
         print("Remote Qwen3 computation also sends activations that can reveal prompt information.")
@@ -249,6 +256,8 @@ def _generate(args):
                 print(f"{_safe(link.id)}  •  {_safe(link.title)}")
             target, = _targets(client, args)
             lease = client.request(target, terms, verify=verify, accept=accept)
+            if terms.unlimited:
+                print("No time limit" if lease.terms.unlimited else f"Granted {lease.terms.seconds} seconds")
             if args.remote_compute:
                 attachment = model.remote_experts(lease, layer=args.expert_layer, share_weights=True,
                                                   share_activations=True)
@@ -349,6 +358,8 @@ def main():
     local.add_argument("tokens", type=int, nargs="+")
     discover = commands.add_parser("discover", help="List compatible peers on chosen links")
     demo = commands.add_parser("demo", help="Request one or more simultaneous grants")
+    for sub in (demo, generate):
+        sub.add_argument("--unlimited", action="store_true", help="Request no time limit if trusted by the provider")
     for sub in (discover, demo):
         sub.add_argument("--link", action="append", help="Trusted interface ID, repeatable")
         sub.add_argument("--wait", type=int, default=3, help="Discovery wait in seconds")

@@ -22,7 +22,7 @@ struct RamoApp: App {
                 }
                 .onDisappear { model.stop() }
         }
-        .defaultSize(width: 860, height: 600)
+        .defaultSize(width: 940, height: 670)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {

@@ -1,6 +1,6 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.11.0.** Use matching builds on both computers. The [wire protocol](../agent/README.md) remains v3. Older builds can enforce smaller grants. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.12.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 
@@ -12,7 +12,7 @@ After approval, the requester can see the provider's OS, architecture, logical C
 
 After the first test or scheduled batch, select a provider in **Borrowing** and open **Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
 
-For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.11.0/SCHEDULING.md) for the selection rules.
+For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](../SCHEDULING.md) for the selection rules.
 
 The packaged Linux and Windows apps can store Qwen3 expert weights under an **SDK application data** grant. The requester uses the [Python SDK](../sdk/) and runs the model. Delegating the expert computation requires a separate grant on an Apple silicon Mac with Metal and macOS 15 or later. Its desktop app includes the native helper. Neither provider mode requires installing Python or a model on the provider.
 
@@ -28,20 +28,25 @@ The window always exposes incoming decisions. Linux uses `notify-send` when avai
 
 ## Choose a memory limit
 
-Drag the slider or type a whole number in MiB. **Limit MiB** sets the local sharing ceiling when you click **Apply**. The initial setting is 1024 MiB, lowered when the first known budget is smaller. **Request MiB** starts at 256 MiB and can reach 65536 MiB (64 GiB). The provider decides what it can offer. Each grant lasts 1–600 seconds.
+Drag the slider or type a whole number in MiB. **Limit MiB** sets the local sharing ceiling when you click **Apply**. The initial setting is 1024 MiB, lowered when the first known budget is smaller. **Request MiB** starts at 256 MiB and can reach 65536 MiB (64 GiB). The provider decides what it can offer.
+
+Enter 1–600 seconds for a timed grant. **Stay connected if trusted** is on by default for both discovered computers and manual addresses. It requests a session with **No time limit** if the provider grants full trust. Otherwise the entered seconds apply, subject to the provider's approval. Turn this option off to request a timed session even with a trusted computer. All sessions remain subject to revocation, disconnection and local safety checks.
 
 On the provider, **Suggest** fills in the current recommendation. In **Pending**, the slider also respects the request and your configured limit. Adjust the amount and duration before approving. Changes in available RAM update the risk label and slider range without changing your typed amount. If the estimate is unknown or too low, approval is disabled.
 
 The host reserve is the larger of 512 MiB and one eighth of total RAM. The current maximum is the available memory above that reserve, capped at 65536 MiB. The risk labels compare your amount with this maximum. **Low risk** covers up to 40%, **Moderate risk** up to the 70% recommendation and **High risk** the rest. The estimate can fall to zero under pressure. No setting guarantees physical residency or leaves a fixed amount of RAM free as other applications run.
 
-## Allow once or until revoked
+## Choose who can use this computer
 
-**Allow once** is the default. A remembered fingerprint alone gives no ongoing access. To permit repeat requests, choose **Allow until revoked** and review the full fingerprint, link, workload, adaptive setting if applicable, MiB and seconds in the confirmation. The provider needs a saved local identity. The permission is saved when the grant succeeds and replaces any previous permission for that requester.
+**Allow once** is the default. A remembered fingerprint alone gives no ongoing access. The two options below require a saved local identity, a reviewed fingerprint and explicit confirmation. Each replaces any previous permission for that identity and persists across restarts. A changed identity needs its own review. Automatic approvals require offering to be on and enough room under the current sharing ceiling and live budget.
 
-While offering is enabled, the same verified identity can request the same workload and adaptive setting on the same local link without a new prompt. Every request must stay within both saved limits, the current sharing ceiling and the live budget. A changed identity needs its own review. Requests outside the rule do not inherit approval. Repeated grants can extend use beyond the duration of a single grant.
+- **Save limits…** allows repeat requests for the same workload and adaptive setting on the same link. Each request must fit the approved MiB and seconds. Repeated grants can extend use beyond one grant.
+- **Trust computer…** lets this identity use all supported workloads on every link you enable, including RAM, SDK storage, Mini MoE CPU and adaptive expert placement, without another prompt. It also permits sessions with no time limit when requested. A smaller offer for the current request does not cap future requests. If the requester asked to stay connected, trusting it removes the countdown even on a reduced offer. You can also select an unblocked paired computer in **Devices** and choose **Trust computer…**.
+
+## Review or revoke access
 
 - **Sharing** identifies a request approved by a saved permission. **Stop sharing** ends only that grant. **Stop all** also turns off offering and browsing. Saved permissions remain available when you choose to offer again.
-- In **Devices**, select an **Until revoked** record to inspect the scope. **Revoke access** removes the permission and ends that device's incoming grant. Other providers and outgoing grants stay active. **Block** or **Forget** also ends outgoing sessions with that computer.
+- In **Devices**, select a **Trusted** or **Saved limits** record to inspect its scope. **Revoke access** removes the permission and ends that device's incoming grant. Other providers and outgoing grants stay active. **Block** or **Forget** also ends outgoing sessions with that computer.
 - If changing a saved decision fails, the last saved records remain visible. Automatic approvals pause and **Devices** marks affected permissions **Suspended**. When **Retry saving** is available, use it before quitting to retry pending revocations, blocks and removals. Check that the warning clears and review the records again. Earlier permissions can return after restart if the change was never saved.
 - SDK clients use temporary certificates by default. A saved permission can match only while that same identity is in use. An application can explicitly request a persistent SDK identity.
 
@@ -94,7 +99,7 @@ python -B desktop/ramo.py
 
 ## Package and verify
 
-Build on each target OS using the two executables already staged in `dist`. Install [PyInstaller](https://pyinstaller.org/en/stable/usage.html) into a Python environment that includes Tk. The build replaces the generated `dist/Ramo` directory. Distribute that directory as a unit. Preserve executable permissions and symbolic links in Linux archives.
+Build on each target OS using the two executables already staged in `dist`. Install [PyInstaller](https://pyinstaller.org/en/stable/usage.html) into a Python environment that includes Tk. The build scripts bundle the header mark and platform icon from [brand](../brand/). Windows also embeds the icon in the executable. The build replaces the generated `dist/Ramo` directory. Distribute that directory as a unit. Preserve executable permissions and symbolic links in Linux archives.
 
 Linux
 
@@ -115,4 +120,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths, memory controls, one-time and ongoing decisions, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, header mark, memory controls, timed and unlimited requests, one-time approval, saved limits, trust, cancellation and revocation with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.11.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.12.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Choose a limit
 
@@ -27,12 +27,22 @@ Reserving a block charges all its logical bytes immediately. The private Rust wo
 ## Grant and revoke access
 
 1. On a trusted network, enable **Offer memory** and choose the interface. Check the full fingerprints on both computers. A discovery name or address is insufficient.
-2. On the provider, review **Pending**. **Allow once** remains the default. For repeated work on a Mac choose **Approval → Until revoked**, check the summary and confirm **Allow until revoked**. On Linux and Windows use the separate persistent approval control and confirm it.
-3. The provider saves one rule per requester after the session starts successfully. A new rule replaces the previous one. A one-time approval leaves any old rule in place.
-4. To withdraw future permission, use **Fingerprint & devices → Revoke access** on macOS, or **Devices** on Linux and Windows. This also ends current incoming access from that identity. **Stop sharing** ends only the current session. Blocking or forgetting removes the rule.
-5. If saving fails, verify the warning and retry before restarting. Restoring a full backup of local application state can also restore old approvals. Review saved permissions after restoring a machine.
+2. On the provider, open **Pending** and choose one of the three options below. Review the fingerprint and the scope. Trusting a computer requires explicit confirmation.
+3. To trust a previously paired computer on macOS, open **Fingerprint & devices → Trust…**. On Linux and Windows use **Devices → Trust computer…**. Confirm only a device you control or trust with all supported work. Changing a saved rule affects future requests.
+4. To withdraw permission use **Revoke trust** or **Revoke access** in the device list. This also ends current incoming access from that identity. **Stop sharing** ends only the session. Blocking or forgetting removes the rule.
+5. If saving fails, check the warning and retry before restarting. Restoring a full backup of local application state can also restore old approvals. Review saved permissions after restoring a machine.
 
-A saved permission has no separate expiration date. It applies to the exact certificate, provider identity, interface, workload revision, compute permissions, and maximum amount and duration. A matching request may be smaller or shorter. A new certificate or an altered workload requires review. A matching permission cannot turn on sharing. It still needs an unlocked, offering provider and sufficient memory. Restarting, sleeping or disconnecting does not renew a lease. An interface name alone cannot identify a trusted Wi-Fi network.
+| Mac approval | Linux and Windows | What the provider allows |
+| --- | --- | --- |
+| Once | Allow once | One timed request. Any previous rule stays in place. |
+| Until revoked | Save limits… | Matching requests on one interface, for one workload and its compute options, up to the approved amount and duration. |
+| Trusted | Trust computer… | All current Ramo workloads supported on this provider, up to the provider's live sharing limit, across all enabled links. Sessions may have no time limit. |
+
+**Trust includes application data, CPU work, adaptive scheduling, model weights and Metal computation where available.** The current request's size is not a permanent cap for a trusted computer. Ramo still limits memory, checks the host reserve and runs only built-in operations. Trust gives no general file, shell or system access.
+
+On the requester, **Stay connected if trusted** is on by default in the desktop apps. When both sides agree, the active session shows **No time limit**. A timed request or a provider without support keeps the ordinary duration of up to 600 seconds. Each side can stop the session. Disconnecting, closing the app or pausing sharing ends the live grant and releases its data.
+
+Only one saved rule applies to each verified requester identity. A new approval from Pending is saved when the worker is ready. Both saved modes survive relaunch until revoked. Ramo starts with sharing off. Select a network and enable **Offer memory** to use stored decisions again. A new device identity requires fresh verification. An interface name alone cannot identify a trusted Wi-Fi network.
 
 The desktop uses its own device identity. A Python caller has a fresh identity by default. For a stable caller, explicitly use `Client(persistent=True)` or put `--persistent` before the CLI subcommand. This creates a separate SDK identity in the OS credential store. Other programs under the same OS account can use it. Do not grant ongoing access to that identity on a shared or untrusted account. Private keys never enter discovery, the source repository or a release package.
 

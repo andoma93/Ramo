@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -35,11 +36,18 @@ type worker struct {
 // Called without the agent lock. The initial status transaction has to
 // succeed before the provider acknowledges a grant.
 func (a *agent) launch(s *session) *worker {
-	seconds := int(math.Ceil(time.Until(s.deadline).Seconds()))
-	if seconds <= 0 || s.ctx.Err() != nil {
+	duration := "session"
+	if !s.Unlimited {
+		seconds := int(math.Ceil(time.Until(s.deadline).Seconds()))
+		if seconds <= 0 {
+			return nil
+		}
+		duration = strconv.Itoa(seconds)
+	}
+	if s.ctx.Err() != nil || s.Unlimited && (!s.Trusted || !s.deadline.IsZero()) {
 		return nil
 	}
-	cmd := exec.CommandContext(s.ctx, a.worker, strconv.Itoa(s.Mib*MiB), strconv.Itoa(seconds))
+	cmd := exec.CommandContext(s.ctx, a.worker, strconv.Itoa(s.Mib*MiB), duration)
 	out, writer, e := os.Pipe()
 	if e != nil {
 		return nil
@@ -143,6 +151,7 @@ func (r response) used() int { return int(binary.BigEndian.Uint64(r[1:])) }
 // Neither a remote length nor an allocation request controls a staging buffer.
 func (a *agent) forward(c net.Conn, s *session) {
 	w := s.worker
+	in := bufio.NewReader(c)
 	var highest, floor uint64
 	peak := 0
 	var nextCheck time.Time
@@ -152,16 +161,19 @@ func (a *agent) forward(c net.Conn, s *session) {
 		var h header
 		var r response
 		c.SetReadDeadline(s.deadline)
-		if _, e := io.ReadFull(c, h[:]); e != nil || !h.valid() {
+		if _, err := in.Peek(1); err != nil {
+			return
+		}
+		c.SetReadDeadline(minTime(s.deadline, time.Now().Add(timeout)))
+		if _, e := io.ReadFull(in, h[:]); e != nil || !h.valid() {
 			return
 		}
 		if h[0] == write {
-			c.SetReadDeadline(time.Now().Add(timeout))
-			if _, e := io.ReadFull(c, buf[:h.size()]); e != nil {
+			if _, e := io.ReadFull(in, buf[:h.size()]); e != nil {
 				return
 			}
 		}
-		if s.ctx.Err() != nil || !time.Now().Before(s.deadline) {
+		if s.ctx.Err() != nil || timeLeft(s.deadline) <= 0 {
 			return
 		}
 		// An offer can outlive a major change in host load. Check again
@@ -191,21 +203,8 @@ func (a *agent) forward(c net.Conn, s *session) {
 			}
 			continue
 		}
-		if _, e := w.input.Write(h[:]); e != nil {
+		if !w.exchange(h, &r, buf) {
 			return
-		}
-		if h[0] == write {
-			if _, e := w.input.Write(buf[:h.size()]); e != nil {
-				return
-			}
-		}
-		if _, e := io.ReadFull(w.output, r[:]); e != nil {
-			return
-		}
-		if r[0] == 0 && h[0] == read {
-			if _, e := io.ReadFull(w.output, buf[:h.size()]); e != nil {
-				return
-			}
 		}
 		if r[0] == 0 && h[0] == allocate {
 			highest = max(highest, id)
@@ -239,6 +238,29 @@ func (a *agent) forward(c net.Conn, s *session) {
 			}
 		}
 	}
+}
+
+// Idle grants can stay open, but a stalled worker must still terminate.
+func (w *worker) exchange(h header, r *response, buf []byte) bool {
+	timer := time.AfterFunc(timeout, func() { w.cmd.Process.Kill() })
+	defer timer.Stop()
+	if _, err := w.input.Write(h[:]); err != nil {
+		return false
+	}
+	if h[0] == write {
+		if _, err := w.input.Write(buf[:h.size()]); err != nil {
+			return false
+		}
+	}
+	if _, err := io.ReadFull(w.output, r[:]); err != nil {
+		return false
+	}
+	if r[0] == 0 && h[0] == read {
+		if _, err := io.ReadFull(w.output, buf[:h.size()]); err != nil {
+			return false
+		}
+	}
+	return timer.Stop()
 }
 
 // These are the internal client operations used by the desktop test.

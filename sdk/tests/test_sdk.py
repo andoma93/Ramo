@@ -34,6 +34,7 @@ class Fake:
         self.offers, self.denied = {}, set()
         self.pending = self.fail_read = None
         self.next_session = 0
+        self.trust, self.unlimited = False, False
 
     def close(self):
         self.closed = True
@@ -72,7 +73,9 @@ class Fake:
                         mib, seconds = self.offers[row["fingerprint"]]
                         row.update(state="offer", mib=mib, seconds=seconds)
                     else:
-                        row.update(state="active")
+                        row.update(state="active", trusted=self.trust, unlimited=self.unlimited)
+                        if self.unlimited:
+                            row["remaining"] = 0
         elif op in ("confirm", "accept"):
             row = self.rows[key]
             for field in ("mib", "seconds", "workload", "adaptive"):
@@ -153,6 +156,36 @@ class SDK(unittest.TestCase):
 
     def target(self, n):
         return self.client.manual("test", f"192.0.2.{n}", 1234)
+
+    def test_open_ended_requires_request_and_provider_trust(self):
+        for bad in (0, 1, None, "true"):
+            with self.assertRaises(ValueError):
+                Terms(unlimited=bad)
+        self.fake.unlimited = True
+        with self.assertRaises(ProtocolError):
+            self.client.request(self.a, Terms(unlimited=True), verify=compare)
+        self.fake.trust = True
+        with self.assertRaises(ProtocolError):
+            self.client.request(self.a, Terms(), verify=compare)
+        lease = self.client.request(self.a, Terms(3, 10, unlimited=True), verify=compare)
+        self.assertTrue(lease.trusted and lease.terms.unlimited)
+        self.assertTrue(lease.status()["unlimited"])
+        self.assertEqual(lease.status()["remaining"], 0)
+        with lease.allocate(4) as block:
+            block.write(b"ramo")
+            self.assertEqual(block.read(), b"ramo")
+        self.fake.revoke(lease._key)
+        with self.assertRaises(LeaseEnded):
+            lease.status()
+
+    def test_open_ended_falls_back_to_timed_without_changing_later(self):
+        lease = self.client.request(self.a, Terms(3, 10, unlimited=True), verify=compare)
+        self.assertEqual(lease.terms, Terms(3, 10))
+        self.assertFalse(lease.trusted)
+        self.assertTrue(next(q for q in self.fake.log if q["op"] == "manual")["unlimited"])
+        self.fake.rows[lease._key].update(unlimited=True, trusted=True, remaining=0)
+        with self.assertRaises(ProtocolError):
+            lease.status()
 
     def test_select_then_discover(self):
         with self.assertRaises(RamoError):

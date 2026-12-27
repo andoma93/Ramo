@@ -15,6 +15,7 @@ ditto --noextattr --norsrc "$sparkle/Sparkle.framework" "$app/Contents/Framework
 cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 cp LICENSE "$app/Contents/Resources/Ramo-LICENSE.txt"
 cp dist/THIRD_PARTY.txt "$app/Contents/Resources/"
+cp brand/Ramo.icns brand/Mark.png "$app/Contents/Resources/"
 cp dist/ramo-agent "$app/Contents/MacOS/"
 cp "${CARGO_TARGET_DIR:-target}/release/ramo-worker" "$app/Contents/MacOS/"
 for helper in ramo-agent ramo-worker; do

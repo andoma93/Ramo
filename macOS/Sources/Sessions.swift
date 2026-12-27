@@ -44,7 +44,7 @@ private struct MeasuredLinks: View {
                         HStack {
                             Text(verbatim: model.label(metric.link)).fontWeight(.medium)
                             if metric.selected {
-                                Label("Selected", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                                Label("Selected", systemImage: "checkmark.circle.fill").foregroundStyle(.tint)
                             }
                             Spacer()
                             Text("\(metric.samples) samples").foregroundStyle(.secondary)
@@ -108,6 +108,7 @@ private struct Limits: View {
     @Binding var unit: MemoryUnit
     @Binding var seconds: String
     let minMiB, maxMiB, maxSeconds: Int
+    var noTimeLimit = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -122,14 +123,18 @@ private struct Limits: View {
             }
             .labelsHidden().frame(width: 66)
             Spacer()
-            Text("Duration")
-            TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
-            Text("sec")
+            if noTimeLimit {
+                Label("No time limit", systemImage: "infinity").foregroundStyle(.tint)
+            } else {
+                Text("Duration")
+                TextField("Seconds", text: $seconds).frame(width: 60).accessibilityLabel("Duration in seconds")
+                Text("sec")
+            }
         }
         if maxMiB > 0 {
             HStack {
                 Text(maxMiB < minMiB ? "This request needs at least \(minMiB) MiB. The current limit is too low." :
-                        "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds.")
+                        (noTimeLimit ? "\(minMiB)–\(maxMiB) MiB" : "\(minMiB)–\(maxMiB) MiB for up to \(maxSeconds) seconds."))
                 if unit == .gib, let amount = unit.parse(draft) {
                     Spacer()
                     Text("\(amount) MiB").monospacedDigit()
@@ -151,7 +156,7 @@ private struct RiskLabel: View {
             } else if let amount {
                 switch budget.risk(amount) {
                 case .low:
-                    Label("Low risk", systemImage: "checkmark.circle").foregroundStyle(.teal)
+                    Label("Low risk", systemImage: "checkmark.circle").foregroundStyle(.tint)
                 case .moderate:
                     Label("Moderate risk", systemImage: "gauge.with.dots.needle.50percent").foregroundStyle(.orange)
                 case .high:
@@ -164,6 +169,23 @@ private struct RiskLabel: View {
             }
         }
         .font(.callout.weight(.medium))
+    }
+}
+
+private enum ApprovalChoice {
+    case once, scoped, trusted
+}
+
+private struct TrustScope: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Automatic access to all current Ramo workloads", systemImage: "checkmark.shield")
+                .fontWeight(.semibold).foregroundStyle(.tint)
+            Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
+            Text("While you offer memory, this computer can use any enabled network within your live sharing limit. It can request sessions with no time limit.")
+            Text("Trust stays in effect across restarts until you revoke it.").fontWeight(.medium)
+        }
+        .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -256,7 +278,8 @@ struct SessionCard: View {
     let incoming: Bool
     @State private var compared = false
     @State private var permissions = ComputeConsent()
-    @State private var remember = false
+    @State private var approval = ApprovalChoice.once
+    @State private var trustConfirmed = false
     @State private var editingStageLimit = false
     @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
@@ -284,7 +307,17 @@ struct SessionCard: View {
               value <= model.grantLimit(session) else { return nil }
         return value
     }
-    private var duration: Int? { seconds.within(session.seconds) }
+    private var trustingUnlimited: Bool {
+        pending && approval == .trusted && session.requestedUnlimited == true
+    }
+    private var duration: Int? { trustingUnlimited ? session.seconds : seconds.within(session.seconds) }
+    private var accessLabel: String {
+        if session.trusted == true {
+            return session.automatic == true ? "Trusted · Approved automatically" : "Trusted computer"
+        }
+        if savedAccess?.trusted == true { return "Trusted for future requests" }
+        return session.automatic == true ? "Approved automatically" : "Saved permission on this device"
+    }
     private var title: String {
         switch session.state {
         case "pending": "Pending · Incoming request"
@@ -301,20 +334,21 @@ struct SessionCard: View {
         VStack(alignment: .leading, spacing: pending && session.workload == .stage ? 8 : 11) {
             HStack {
                 Label(title, systemImage: incoming ? "arrow.up.right" : "arrow.down.left")
-                    .font(.headline).foregroundStyle(.teal)
+                    .font(.system(.headline, design: .rounded)).foregroundStyle(.tint)
                 Spacer()
-                Text("\(session.remaining) sec left").monospacedDigit().foregroundStyle(.secondary)
+                if session.noTimeLimit {
+                    Label("No time limit", systemImage: "infinity").fontWeight(.medium).foregroundStyle(.tint)
+                } else {
+                    Text("\(session.remaining) sec left").monospacedDigit().foregroundStyle(.secondary)
+                }
             }
             if !incoming {
                 Text(verbatim: model.providerName(session)).fontWeight(.medium).textSelection(.enabled)
             }
-            Text("\(Hardware.memory(session.mib)) · \(session.seconds) seconds · \(model.label(session.route))")
-                .fontWeight(.medium)
-            if incoming && !pending && (session.automatic == true || hasAccess) {
+            terms
+            if incoming && !pending && (session.automatic == true || session.trusted == true || hasAccess) {
                 HStack {
-                    Label(session.automatic == true ? "Approved automatically" : "Saved permission on this device",
-                          systemImage: "checkmark.shield.fill")
-                        .foregroundStyle(.teal)
+                    Label(accessLabel, systemImage: "checkmark.shield.fill").foregroundStyle(.tint)
                     Spacer()
                     if hasAccess {
                         Button("Revoke access", role: .destructive) { model.revokeAccess(session.fingerprint) }
@@ -426,7 +460,8 @@ struct SessionCard: View {
                         .padding(.top, 6)
                     } label: {
                         if let amount, let duration {
-                            Text("Adjust grant · \(amount) MiB for \(duration) seconds").monospacedDigit()
+                            Text(trustingUnlimited ? "Adjust grant · \(amount) MiB · No time limit" :
+                                    "Adjust grant · \(amount) MiB for \(duration) seconds").monospacedDigit()
                         } else {
                             Text("Check amount and duration").foregroundStyle(.orange)
                         }
@@ -463,37 +498,78 @@ struct SessionCard: View {
             actions
         }
         .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(pending ? Color.teal : Color.secondary.opacity(0.2)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(pending ? Color.accentColor : Color.secondary.opacity(0.2)))
         .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: draft) { _, _ in remember = false }
-        .onChange(of: seconds) { _, _ in remember = false }
+        .onChange(of: draft) { _, _ in approval = .once }
+        .onChange(of: seconds) { _, _ in approval = .once }
+        .onChange(of: approval) { _, _ in trustConfirmed = false }
+        .onChange(of: savedAccess) { _, _ in approval = .once }
         .onChange(of: amount, initial: true) { previous, current in
             if pending && session.workload == .stage {
                 if previous != current { permissions.model = false }
                 if current == nil { editingStageLimit = true }
             }
         }
-        .onChange(of: model.canRemember(session)) { _, allowed in if !allowed { remember = false } }
+        .onChange(of: model.canRemember(session)) { _, allowed in if !allowed { approval = .once } }
         .onChange(of: pending && session.workload.usesMetalHelper ? model.expertIssue : nil) { _, issue in
             if issue != nil { permissions = ComputeConsent() }
         }
     }
 
+    @ViewBuilder private var terms: some View {
+        let network = model.label(session.route)
+        let memory = Hardware.memory(session.mib)
+        let openRequest = !granted && session.requestedUnlimited == true
+        let trustedRequest = openRequest && (trustingUnlimited || session.trusted == true)
+        if session.noTimeLimit || trustedRequest {
+            Text("\(memory) · \(network)").fontWeight(.medium)
+        } else if openRequest {
+            Text("\(memory) · \(session.seconds) seconds fallback · \(network)").fontWeight(.medium)
+        } else {
+            Text("\(memory) · \(session.seconds) seconds · \(network)").fontWeight(.medium)
+        }
+        if openRequest {
+            Label(trustedRequest ? "No time limit for this session" : "No time limit requested if trusted",
+                  systemImage: "infinity")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        if !incoming && session.trusted == true {
+            Label("The provider trusts this Mac", systemImage: "checkmark.shield.fill")
+                .font(.callout).foregroundStyle(.tint)
+        }
+    }
+
     @ViewBuilder private var grantControls: some View {
         Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: session.workload.minimumMiB,
-               maxMiB: model.grantLimit(session), maxSeconds: session.seconds)
+               maxMiB: model.grantLimit(session), maxSeconds: session.seconds, noTimeLimit: trustingUnlimited)
         AmountSlider(draft: $draft, unit: unit, minimum: session.workload.minimumMiB,
                      maximum: model.grantLimit(session))
     }
 
     @ViewBuilder private var accessOptions: some View {
         if model.canRemember(session) {
-            Picker("Approval", selection: $remember) {
-                Text("Once").tag(false)
-                Text("Until revoked").tag(true)
+            Picker("Approval", selection: $approval) {
+                Text("Once").tag(ApprovalChoice.once)
+                Text("Until revoked").tag(ApprovalChoice.scoped)
+                Text("Trusted").tag(ApprovalChoice.trusted)
             }
             .pickerStyle(.segmented)
-            if remember, let amount, let duration {
+            if approval == .trusted {
+                VStack(alignment: .leading, spacing: 9) {
+                    Fingerprint(title: "Computer to trust", value: session.fingerprint)
+                    TrustScope()
+                    if let amount, let duration {
+                        Text(trustingUnlimited ? "First session · \(amount) MiB · No time limit" :
+                                "First session · \(amount) MiB for \(duration) seconds")
+                            .font(.callout.weight(.medium))
+                    }
+                    Text("This replaces any existing permission. Revoke in Fingerprint & devices.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Toggle("Trust this computer until I revoke access", isOn: $trustConfirmed)
+                        .toggleStyle(.checkbox)
+                }
+                .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            } else if approval == .scoped, let amount, let duration {
                 VStack(alignment: .leading, spacing: 7) {
                     Label("Allow matching requests automatically while offering", systemImage: "checkmark.shield")
                         .font(.callout.weight(.medium))
@@ -504,7 +580,7 @@ struct SessionCard: View {
                     Text("Only this fingerprint can use this permission. It replaces any previous permission for this computer. Revoke in Fingerprint & devices.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                .padding(10).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
             } else if savedAccess != nil {
                 Text("One-time approval leaves this computer’s saved permission unchanged.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -549,7 +625,7 @@ struct SessionCard: View {
         case .stage:
             Label(Workload.stage.title, systemImage: "square.stack.3d.up").fontWeight(.medium)
             if pending {
-                Text("Ramo’s built-in Metal helper uses uploaded weights for attention, routing and experts. It keeps a KV cache in memory. Full layers need their own permission.")
+                Text("Ramo’s built-in Metal helper uses uploaded weights for attention, routing and experts. It keeps a KV cache in memory. An expert bank permission covers only experts.")
                     .font(.callout).foregroundStyle(.secondary)
                 Label("Early BF16 hidden states can reveal input tokens. Only approve trusted weights and public prompts.",
                       systemImage: "exclamationmark.triangle")
@@ -573,6 +649,11 @@ struct SessionCard: View {
     private var actions: some View {
         let reduced = amount != session.mib || duration != session.seconds
         let mustCompare = !session.known && !compared
+        let approvalTitle = switch approval {
+        case .once: reduced ? "Offer less once" : "Allow once"
+        case .scoped: "Allow until revoked"
+        case .trusted: "Trust & allow"
+        }
         return HStack {
             if !session.fingerprint.isEmpty {
                 Button("Block", role: .destructive) { model.block(session.fingerprint) }
@@ -592,15 +673,16 @@ struct SessionCard: View {
             } else {
                 Button(pending || session.state == "offer" ? "Decline" : "Cancel") { model.close(session) }
                 if pending {
-                    Button(remember ? "Allow until revoked" : (reduced ? "Offer less once" : "Allow once")) {
-                        if let amount, let duration {
+                    Button(approvalTitle) {
+                        if let amount, let duration, approval != .trusted || trustConfirmed {
                             model.allow(session, mib: amount, seconds: duration, compared: compared,
-                                        permissions: permissions, remember: remember)
+                                        permissions: permissions, remember: approval != .once, trust: approval == .trusted)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(amount == nil || duration == nil || mustCompare || !session.matches(model.pending) ||
-                              model.localRunActive || (remember && !model.canRemember(session)) ||
+                              model.localRunActive || (approval != .once && !model.canRemember(session)) ||
+                              (approval == .trusted && !trustConfirmed) ||
                               (session.workload.usesMetalHelper && model.expertIssue != nil) ||
                               !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
@@ -619,10 +701,52 @@ struct SessionCard: View {
 struct DevicesSheet: View {
     @ObservedObject var model: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
+    @State private var candidate: DeviceInfo?
+    @State private var trustFailed = false
 
     var body: some View {
+        Group {
+            if let device = candidate {
+                trustReview(device)
+            } else {
+                devices
+            }
+        }
+        .padding(24).frame(width: 520)
+    }
+
+    private func trustReview(_ device: DeviceInfo) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Fingerprint & devices").font(.title2.bold())
+            Text("Trust this computer?").font(.system(.title2, design: .rounded).bold())
+            Fingerprint(title: "Paired computer", value: device.fingerprint)
+            TrustScope()
+            Text("This replaces any existing permission for future requests. Verify the full fingerprint before continuing.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let error = model.accessError {
+                Text(error).foregroundStyle(.orange)
+            } else if !model.canTrust(device) {
+                Text("This device or its permissions changed. Go back and review the current list.")
+                    .foregroundStyle(.orange)
+            } else if trustFailed {
+                Text("Unlock this Mac and bring the Ramo window to the front to continue.")
+                    .foregroundStyle(.orange)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { candidate = nil }.keyboardShortcut(.cancelAction)
+                Button("Trust until revoked") {
+                    if model.trust(device) { candidate = nil }
+                    else { trustFailed = true }
+                }
+                .buttonStyle(.borderedProminent).disabled(!model.canTrust(device))
+            }
+        }
+    }
+
+    private var devices: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Fingerprint & devices").font(.system(.title2, design: .rounded).bold())
             if let error = model.accessError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -632,21 +756,33 @@ struct DevicesSheet: View {
                 Button("Retry saving") { model.retryAccess() }
             }
             Fingerprint(title: model.alias, value: model.snapshot?.fingerprint ?? "")
-            Text("Compare every group on the other screen. Only a saved permission can approve matching requests automatically.")
+            Text("Compare every group on the other screen. Trust a paired computer to approve all current Ramo workloads automatically.")
                 .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
             Divider()
             if let devices = model.snapshot?.known, !devices.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        ForEach(devices) { device in
-                            Fingerprint(title: device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Until revoked"),
-                                        value: device.fingerprint)
-                            if let access = device.access, !device.blocked {
+                        ForEach(devices.sorted { $0.trusted && !$1.trusted }) { device in
+                            let status = device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Until revoked")
+                            Fingerprint(title: device.trusted ? "Trusted computer" : status, value: device.fingerprint)
+                            if device.trusted {
+                                TrustScope()
+                            } else if let access = device.access, !device.blocked {
                                 AccessSummary(access: access, network: model.label(access.link))
                             }
                             HStack {
+                                if !device.blocked && !device.trusted {
+                                    Button("Trust…") {
+                                        trustFailed = false
+                                        candidate = device
+                                    }
+                                    .disabled(!model.canTrust(device))
+                                    .help("Review permanent access for this computer")
+                                }
                                 if device.access != nil && !device.blocked {
-                                    Button("Revoke access", role: .destructive) { model.revokeAccess(device.fingerprint) }
+                                    Button(device.trusted ? "Revoke trust" : "Revoke access", role: .destructive) {
+                                        model.revokeAccess(device.fingerprint)
+                                    }
                                 }
                                 if !device.blocked {
                                     Button("Block", role: .destructive) { model.block(device.fingerprint) }
@@ -660,7 +796,7 @@ struct DevicesSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(height: 230)
+                .frame(height: 254)
                 Text("Revoking access stops this computer’s incoming session. Blocking or forgetting ends all its sessions.")
                     .foregroundStyle(.secondary).font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
@@ -672,7 +808,6 @@ struct DevicesSheet: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .padding(24).frame(width: 460)
     }
 }
 
@@ -718,7 +853,7 @@ struct QuotaSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Sharing limit").font(.title2.bold())
+                Text("Sharing limit").font(.system(.title2, design: .rounded).bold())
                 Spacer()
                 RiskLabel(budget: budget, amount: amount)
             }
@@ -798,6 +933,7 @@ struct RequestSheet: View {
     @State private var draft = "256"
     @State private var unit = MemoryUnit.mib
     @State private var seconds = "600"
+    @State private var unlimited = true
 
     init(model: DiscoveryModel, peer: PeerInfo?) {
         self.model = model
@@ -822,7 +958,7 @@ struct RequestSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(peer?.name ?? "Enter address").font(.title2.bold())
+            Text(peer?.name ?? "Enter address").font(.system(.title2, design: .rounded).bold())
             Text(peer == nil ? "Enter the IP address and port shown by Ramo on the other computer." :
                     "Names are unverified. Review the computer’s fingerprint before sending a request.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -868,6 +1004,11 @@ struct RequestSheet: View {
             }
             Limits(draft: $draft, unit: $unit, seconds: $seconds, minMiB: workload.minimumMiB,
                    maxMiB: MemoryBudget.protocolLimit, maxSeconds: 600)
+            Toggle("Stay connected if trusted", isOn: $unlimited).toggleStyle(.checkbox)
+            if unlimited {
+                Text("If the provider trusts this Mac, the session has no time limit. Otherwise the duration above applies.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -876,10 +1017,10 @@ struct RequestSheet: View {
                           let duration = seconds.within(600) else { return }
                     if let peer {
                         model.request(peer.id, link: selected, mib: amount, seconds: duration,
-                                      workload: workload, permissions: permissions)
+                                      workload: workload, permissions: permissions, unlimited: unlimited)
                     } else if let number = port.within(65535) {
                         model.manual(ip, port: UInt16(number), on: selected, mib: amount, seconds: duration,
-                                     workload: workload, permissions: permissions)
+                                     workload: workload, permissions: permissions, unlimited: unlimited)
                     }
                     dismiss()
                 }

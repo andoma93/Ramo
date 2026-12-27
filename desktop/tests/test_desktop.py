@@ -60,6 +60,20 @@ class ConsentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine.decision("allow", self.row, True, limit, mib, seconds)
 
+    def test_full_trust_preserves_identity_and_cpu_checks(self):
+        row = dict(self.row, route="wired", workload="moe", adaptive=True, requestedUnlimited=True)
+        flags = dict(remember=True, trust=True, persistent=True, model=True, cpu=True, adaptive=True)
+        for flag in ("remember", "persistent", "model", "cpu", "adaptive"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                engine.decision("allow", row, True, 128, 32, 90, **dict(flags, **{flag: False}))
+        with self.assertRaises(ValueError):
+            engine.decision("allow", row, False, 128, 32, 90, **flags)
+        with self.assertRaises(ValueError):
+            engine.decision("confirm", dict(row, state="verify"), True, 128, **flags)
+        cmd = engine.decision("allow", row, True, 128, 32, 90, **flags)
+        self.assertEqual(cmd, dict(op="allow", id="request", mib=32, seconds=90, remember=True,
+                                   trust=True, model=True, cpu=True, workload="moe", adaptive=True))
+
     def test_only_explicit_verified_ongoing_grants_set_remember(self):
         row = dict(self.row, route="wired")
         for checked, persistent, link in ((False, True, "wired"), (True, False, "wired"), (True, True, "")):

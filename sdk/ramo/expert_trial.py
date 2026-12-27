@@ -5,6 +5,7 @@ import json
 import math
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 
@@ -101,8 +102,8 @@ def _request(client, link, terms):
 
 
 def trial(args):
-    terms = _terms(args.stage_layers)
-    with Client(args.agent) as client:
+    terms = replace(_terms(args.stage_layers), unlimited=args.unlimited)
+    with Client(args.agent, persistent=args.persistent) as client:
         if not client.budget["maximumMiB"]:
             raise RamoError("No available memory headroom.")
         with LocalModel("mlx", args.model, cpu=True, gpu=True, stream=True,
@@ -120,7 +121,8 @@ def trial(args):
                                      repetitions=args.repetitions)
                     report.update(cold_local=cold, local_start_ms=model.load_ms + cold["wall_ms"],
                                   layer=args.layer, resident_layers=args.resident_layers,
-                                  workload=terms.workload, stage_layers=args.stage_layers, grant_mib=terms.mib)
+                                  workload=terms.workload, stage_layers=args.stage_layers, grant_mib=terms.mib,
+                                  unlimited=lease.terms.unlimited)
                     if lease.status()["route"] != args.link or lease.status()["used"] != storage.bytes_written:
                         raise RamoError("Unexpected route or provider allocation.")
                     report["route_metrics"] = [{k: v for k, v in rec.items() if k != "link"}
@@ -138,6 +140,8 @@ def trial(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent")
+    parser.add_argument("--persistent", action="store_true", help="Use the stable SDK identity in the OS key store")
+    parser.add_argument("--unlimited", action="store_true", help="Request no time limit if trusted, otherwise 600 s")
     parser.add_argument("--model", required=True, help="Local MLX Qwen3 MoE directory")
     parser.add_argument("--link", required=True, help="One trusted interface ID")
     parser.add_argument("--layer", type=int, default=0)

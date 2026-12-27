@@ -1,14 +1,18 @@
+<img src="brand/Mark.png" width="72" alt="Ramo app icon">
+
 # Ramo
 
 **Let an app borrow memory from a nearby computer, with permission.**
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.11.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.12.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
 ## What you can try
+
+- **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
 
 Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 experiment](MODELS.md#alternate-local-and-delegated-runs) or [CPU and GPU comparison](sdk/HARDWARE.md).
 
@@ -28,7 +32,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.11.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.11.0/Ramo-0.11.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.12.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.12.0/Ramo-0.12.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -213,7 +217,7 @@ Discovery, pairing, and resource access are separate decisions. Remembering a de
 2. Unless a matching rule applies, the provider receives the request directly, adds it to **Pending**, and asks its own OS to show a **local notification**. All notifications originate on the device displaying them. An offline peer receives no alert.
 3. On first contact, both owners verify the device identities on their screens. A changed identity requires new verification. The local user must unlock the device to approve.
 4. The provider may reduce the requested quota or duration. If limits change, the coordinator must accept the reduced offer before any allocation. Declining, dismissing, or ignoring a notification never grants access.
-5. The provider issues a **lease**, a temporary permission tied to the verified requester, allowed operations, final quota, and deadline. Check it on every operation. A lease identifier alone grants nothing.
+5. The provider issues a **lease** tied to the verified requester, allowed operations, final quota and agreed duration. A trusted requester may ask to keep the session open until disconnected or revoked. A lease identifier alone grants nothing.
 6. Either party may close the session. The provider can revoke it locally, even while disconnected. Cancel queued work, reject further operations, discard late responses, release buffers, and report a reason to the coordinator when reachable.
 
 Ask for [notification permission on macOS](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications) when the owner enables sharing. If notifications are disabled, keep the request visible in the app. Linux desktops may lack notification buttons. Windows notifications must run in a non-elevated app. Creating a standing permission requires an active approval screen.
@@ -225,13 +229,13 @@ Ask for [notification permission on macOS](https://developer.apple.com/documenta
 | Incoming request | Expires after 60 seconds | Prevent stale approvals |
 | Memory | Up to 1 GiB initially, adjustable to the live maximum | Keep headroom for local work |
 | Standing permission | Off | Require explicit consent for each scope |
-| Session | 10 minutes, no automatic extension | Keep the owner's decision time-limited |
+| Session | Up to 10 minutes, or no time limit by agreement for trusted computers | Timed requests keep their deadline |
 | Concurrent leases | One incoming grant per desktop agent and up to eight outgoing providers per agent | Keep local accounting simple while allowing both roles |
 | Lost connection | Release immediately on detection in the desktop preview | A new request is required after a lost connection |
 | Provider sleep, logout, agent restart, or explicit stop | End the lease | Avoid restoring an old grant |
 | Compute, persistent storage, public network access | Off | Keep memory sharing narrowly scoped |
 
-Use a provider-owned deadline. A lost session cannot be resumed. A stopped or expired session always requires a fresh request. The provider rate-limits prompts and lets owners block unwanted devices.
+The provider enforces the agreed duration. A lost session cannot be resumed. A stopped or expired session always requires a fresh request. The provider rate-limits prompts and lets owners block unwanted devices.
 
 ### Trust and privacy
 
@@ -467,6 +471,18 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Add an alternating full-model trial with a held-out prompt, token checks and a final run after releasing the local copies.
 - [x] [Compare stage sizes on one Mac](MODELS.md#one-to-four-complete-layers-on-one-m5) with matching MLX builds, per-run local controls and transfer counters.
 - [ ] Compare the same two-layer placement on two Macs over Wi-Fi and an active Thunderbolt Bridge. Report upload cost, first token, decode speed, overall time and memory separately.
+
+### Step 27 — Trust a computer until revoked
+
+- [x] Keep one-time and limited approvals. Add a separate, explicit trust decision for all supported workloads across enabled networks. Never promote old permissions automatically.
+- [x] Negotiate sessions without a time limit for trusted requesters. Retain the local sharing limit, memory pressure checks, link checks and worker cleanup.
+- [x] Exercise automatic approval after restart, timed fallback and revocation with isolated test identities.
+- [ ] Repeat on two physical computers with the same requester identity across relaunch.
+
+### Step 28 — Give Ramo a visual identity
+
+- [x] Package the [Ramo mark and icons](brand/README.md) with the three desktops. Use pine, mint and teal, native type and readable status labels.
+- [x] Refresh the macOS Nearby screen, memory gauge, trusted computer controls and Linux and Windows desktop controls.
 
 ### Next placement decisions
 

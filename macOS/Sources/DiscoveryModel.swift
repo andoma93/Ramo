@@ -17,6 +17,7 @@ final class DiscoveryModel: ObservableObject {
 
     private let agent: AgentConnection
     private let canApprove: @MainActor () -> Bool
+    private let canApproveFromSheet: @MainActor () -> Bool
     private let availableMiB: () -> Int
     let metalName: String?
     private let macOSMajor: Int
@@ -31,10 +32,13 @@ final class DiscoveryModel: ObservableObject {
     private struct Review {
         let session: Session
         let permissions: ComputeConsent
+        let requestedUnlimited: Bool
         var confirmed = false
 
         func covers(_ current: Session) -> Bool {
             session.id == current.id && session.fingerprint == current.fingerprint &&
+            (current.requestedUnlimited != true || requestedUnlimited) &&
+            (current.unlimited != true || (requestedUnlimited && current.trusted == true)) &&
             session.peer == current.peer && session.workload == current.workload &&
             session.adaptive == current.adaptive && current.mib >= current.workload.minimumMiB &&
             current.mib <= session.mib && current.seconds > 0 && current.seconds <= session.seconds
@@ -46,11 +50,13 @@ final class DiscoveryModel: ObservableObject {
     private var interfaceNames: [String: String] = [:]
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
+         canApproveFromSheet: @escaping @MainActor () -> Bool = { MacSafety.canApproveFromSheet },
          availableMiB: @escaping () -> Int = { MacSafety.availableMiB }, metalName: String? = MacSafety.metalName,
          macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
          expertHelperAvailable: @escaping () -> Bool = { AgentBridge.hasExpertHelper(for: Bundle.main.executableURL) }) {
         self.agent = agent ?? AgentBridge()
         self.canApprove = canApprove
+        self.canApproveFromSheet = canApproveFromSheet
         self.availableMiB = availableMiB
         self.metalName = metalName
         self.macOSMajor = macOSMajor
@@ -88,13 +94,31 @@ final class DiscoveryModel: ObservableObject {
         return nil
     }
     var savedPermissions: [DeviceInfo] { snapshot?.known.filter { !$0.blocked && $0.access != nil } ?? [] }
+    var trustedComputers: [DeviceInfo] { savedPermissions.filter(\.trusted) }
+
+    func canTrust(_ device: DeviceInfo) -> Bool {
+        guard ready, !configuring, !localRunActive, let snapshot, snapshot.persistent,
+              accessError == nil, snapshot.retryAccess != true,
+              !device.blocked, !device.trusted, device.fingerprint != snapshot.fingerprint,
+              device.fingerprint.utf8.count == 64, device.fingerprint.allSatisfy(\.isHexDigit),
+              snapshot.known.contains(device) else { return false }
+        return true
+    }
+
+    @discardableResult
+    func trust(_ device: DeviceInfo) -> Bool {
+        guard canTrust(device), canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "trust", fingerprint: device.fingerprint))
+        return true
+    }
 
     func grantLimit(_ request: Session) -> Int {
         min(request.mib, sharingLimit ?? 0, budget.ceiling)
     }
 
     func canRemember(_ session: Session) -> Bool {
-        accessError == nil && snapshot?.persistent == true && session.matches(pending) && session.automatic != true &&
+        accessError == nil && snapshot?.retryAccess != true && snapshot?.persistent == true &&
+        session.matches(pending) && session.automatic != true &&
         enabled.contains(where: { $0.id == session.route }) && (!session.workload.usesMetalHelper || expertIssue == nil)
     }
 
@@ -281,10 +305,11 @@ final class DiscoveryModel: ObservableObject {
             let permissions = ComputeConsent(cpu: command.cpu == true, model: command.model == true,
                                              adaptive: command.adaptive == true)
             guard command.mib == session.mib, command.seconds == session.seconds, command.workload == session.workload,
+                  session.unlimited != true, (session.requestedUnlimited == true) == (command.unlimited == true),
                   command.peer == nil || command.peer == session.peer,
                   command.link == "" || command.link == session.route,
                   permissions.allows(session.workload, adaptive: session.adaptive) else { return }
-            reviews[session.id] = Review(session: session, permissions: permissions)
+            reviews[session.id] = Review(session: session, permissions: permissions, requestedUnlimited: command.unlimited == true)
         } else if old?.connecting == true && next.connecting != true {
             requested = nil
         }
@@ -296,29 +321,31 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func manual(_ ip: String, port: UInt16, on link: String, mib: Int, seconds: Int,
-                workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent()) {
+                workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent(), unlimited: Bool = false) {
         guard validRequest(mib, seconds, workload, permissions), port > 0, enabled.contains(where: { $0.id == link }),
               Self.numeric(ip, on: link) else { return }
         let command = AgentCommand(op: "manual", link: link, address: ip, port: port, mib: mib, seconds: seconds,
-                                   workload: workload, cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive)
+                                   workload: workload, cpu: permissions.cpu, model: permissions.model,
+                                   adaptive: permissions.adaptive, unlimited: unlimited ? true : nil)
         requested = command
         send(command)
     }
 
     func request(_ id: String, link: String, mib: Int, seconds: Int,
-                 workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent()) {
+                 workload: Workload = .memory, permissions: ComputeConsent = ComputeConsent(), unlimited: Bool = false) {
         guard validRequest(mib, seconds, workload, permissions), let peer = peers.first(where: { $0.id == id }),
               canRequest(peer), enabled.contains(where: {
                   (link.isEmpty || link == $0.id) && peer.links.contains($0.id)
               }) else { return }
         let command = AgentCommand(op: "request", peer: id, link: link, mib: mib, seconds: seconds,
-                                   workload: workload, cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive)
+                                   workload: workload, cpu: permissions.cpu, model: permissions.model,
+                                   adaptive: permissions.adaptive, unlimited: unlimited ? true : nil)
         requested = command
         send(command)
     }
 
     private func validTime(_ session: Session) -> Bool {
-        ProcessInfo.processInfo.systemUptime - lastSnapshotTime < Double(session.remaining)
+        session.noTimeLimit || ProcessInfo.processInfo.systemUptime - lastSnapshotTime < Double(session.remaining)
     }
 
     private func consent(_ session: Session, compared: Bool) -> Bool {
@@ -354,9 +381,10 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool,
-               permissions: ComputeConsent = ComputeConsent(), remember: Bool = false) {
+               permissions: ComputeConsent = ComputeConsent(), remember: Bool = false, trust: Bool = false) {
         guard offering, !localRunActive, let snapshot, session.matches(pending),
-              session.automatic != true, !remember || canRemember(session),
+              session.automatic != true, session.unlimited != true, !remember || canRemember(session),
+              !trust || (remember && (session.requestedUnlimited != true || seconds == session.seconds)),
               permissions.allows(session.workload, adaptive: session.adaptive),
               mib >= session.workload.minimumMiB, mib <= min(snapshot.limit, session.mib, MemoryBudget.protocolLimit),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
@@ -381,7 +409,7 @@ final class DiscoveryModel: ObservableObject {
         send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
                           cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive,
                           gpu: session.workload.usesMetalHelper ? permissions.gpu : nil,
-                          remember: remember))
+                          remember: remember, trust: trust ? true : nil))
     }
 
     func canAccept(_ session: Session) -> Bool {

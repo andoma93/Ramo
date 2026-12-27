@@ -70,6 +70,7 @@ unexpected=$(find "$volume" -mindepth 1 -maxdepth 1 \
 [ -z "$unexpected" ] || fail "Unexpected content in the mounted image."
 expert=Contents/Helpers/RamoExpert.app/Contents
 for item in Contents/MacOS/Ramo Contents/MacOS/ramo-agent Contents/MacOS/ramo-worker Contents/_CodeSignature/CodeResources \
+    Contents/Resources/Ramo.icns Contents/Resources/Mark.png \
     "$expert/MacOS/ramo-expert" "$expert/Frameworks/libmlx.dylib" "$expert/Frameworks/mlx.metallib"; do
     cmp "$payload/Ramo.app/$item" "$volume/Ramo.app/$item"
 done
