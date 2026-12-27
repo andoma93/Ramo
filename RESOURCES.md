@@ -62,7 +62,7 @@ The benchmark alternates the order of the two modes. A decision to use concurren
 
 ## Measurements
 
-On a 24 GB Apple M5, the Rust release worker transferred and verified 1,280 MiB byte for byte on loopback in 3.12 seconds, with a combined write and read rate of 820.5 MiB/s and zero bytes left allocated. This measured two processes on the same host. A separate worker test reserved a 3 GiB block, wrote a partial payload and verified that reads remained blocked before release.
+On a 24 GB Apple M5, the Rust release worker transferred and verified 1,280 MiB byte for byte on loopback in 3.12 seconds, with a combined write and read rate of 820.5 MiB/s and zero bytes left allocated. A second test with the packaged worker changed only the test quota and transferred 4,096 MiB in 10.09 seconds at 811.6 MiB/s combined. It verified every byte and ended with zero allocated bytes. A process sample during the transfer showed about 4,111 MiB of resident memory in the worker. Both transfers used the same host. A separate worker test reserved a 3 GiB block, wrote a partial payload and verified that reads remained blocked before release.
 
 The local generation benchmark used llama-cpp-python 0.3.38 with a temporary Q4_1 GGUF repacked from the same Qwen3-4B 4-bit MLX checkpoint for both workers. The GPU loader reported 37 offloaded layers. Both processes used four CPU threads. The test prompt was `The capital of Italy is`. Each of ten paired trials generated eight independent 12-token completions per mode. Each completion started with fresh KV state. The times exclude startup and calibration and include generation, scheduling and result delivery.
 
@@ -72,3 +72,5 @@ The local generation benchmark used llama-cpp-python 0.3.38 with a temporary Q4_
 | Concurrent workers | 3 | 5 | 48.99 |
 
 All token IDs matched. The concurrent configuration won 10 of 10 pairs with a 20.6% increase in median aggregate throughput. This result is specific to independent jobs on one Mac. It establishes no corresponding improvement for a single stream, a second physical GPU, Qwen3-30B-A3B or Infer Ring.
+
+A second test used eight different prompts at the same 12-token limit. The comparison stopped on a token mismatch and produced no speed ranking. Running each input twice in opposite orders on each worker showed stable output within each backend. Seven of the eight outputs matched across backends. On `Two plus two equals`, CPU produced ` four.` and Metal produced ` four,` at the first two tokens. The second token also differed with 18 of 37 layers offloaded. This test measures exact token agreement. It does not measure accuracy. A successful calibration does not guarantee identical outputs for new inputs. Keep one backend when reproducibility matters.

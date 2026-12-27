@@ -413,7 +413,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 ### Step 19 — Support larger grants under pressure
 
-- [x] Carry quotas above 1 GiB through the SDK, placement code, supervisor and storage worker. Charge the full block at allocation and commit memory progressively. Verify an actual 1.25 GiB block on loopback.
+- [x] Carry quotas above 1 GiB through the SDK, placement code, supervisor and storage worker. Charge the full block at allocation and commit memory progressively. Verify both 1.25 GiB and 4 GiB blocks on loopback.
 - [x] Recheck available memory during uploads. End an affected grant when headroom runs out. Keep a 64 GiB per-grant protocol ceiling.
 - [ ] Repeat large transfers under controlled load on different physical computers and compare peak RSS with logical quotas.
 
@@ -427,7 +427,15 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 - [x] Calibrate explicitly selected workers, check available RAM before launch, preserve input order, compare generated IDs and avoid automatic retries. Benchmark one worker against a concurrent pool.
 - [x] Use the measured result for comparable batches only. Require a 5% median gain and a win in at least 80% of paired runs. Record the [M5 measurements](RESOURCES.md#measurements).
-- [ ] Repeat with varied prompt lengths, independent physical GPUs, power and thermal measurements and the full Qwen3 MoE layer on a second Mac.
+- [x] Compare eight different prompts across CPU, full Metal and partial Metal execution. Record disagreement and withhold the mixed-batch ranking when any token differs.
+- [ ] Repeat with independent physical GPUs, power and thermal measurements and the full Qwen3 MoE layer on a second Mac.
+
+### Next hardware trials
+
+1. **Two Macs.** On each trusted interface test one-time approval, a saved rule after restarting the provider and revocation during a transfer. Record the advertised limit, host reserve and resident memory on both sides. Check that the other providers keep working when one leaves.
+2. **One prompt.** Alternate M5-only decode with M5 plus an M2 Pro executing resident experts. Start with one bank and match token IDs for repeated and new prompts. Measure time to first token, steady decode, memory saved and bytes per token separately for Wi-Fi and Thunderbolt. Include upload time in cold runs.
+3. **Mixed hardware.** On a machine with a discrete GPU, verify VRAM availability and actual offload before allocating work. Compare CPU alone, GPU alone, partial offload and independent jobs. Measure temperature, sustained throughput and power. Add a third computer only after measuring the additional transfer and setup time.
+4. **Placement decisions.** Keep one backend for requests that need repeatable tokens. Prefer running the expert near its weights when that reduces measured delay. Keep a worker idle if scheduling it would increase completion time or compromise the host reserve. Compare with Infer Ring on the same checkpoint, quantization, prompts and hardware before claiming a speed advantage.
 
 ## Benchmarks
 

@@ -9,15 +9,15 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
 | Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
-| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+| Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
 ## Version 0.8.0 results
 
 The Apple silicon build passed the native Swift tests, 69 Go tests with the race detector, 35 Rust tests, 118 SDK tests with MLX installed and 23 Tk desktop tests. A separate SDK run without MLX ran 112 tests and skipped the optional Metal class. The Swift suite round-tripped every whole MiB value from 1 through 65,536 in both units. The Mac app showed all three risk levels with sharing off. Tests used temporary identities for persistent approval, restart, a second grant, revocation and write failure recovery.
 
-On a single M5 the [resource tests](RESOURCES.md#measurements) include a complete 1,280 MiB transfer and a ten-pair comparison of CPU and Metal work. The installed wheel repeated the comparison for three pairs with matching tokens. All three favored concurrent requests. The packaged agent and storage worker also passed a same-host MLX run with a small generated expert bank, a second prompt and a zero-byte release check.
+On a single M5 the [resource tests](RESOURCES.md#measurements) include complete 1,280 MiB and 4,096 MiB transfers and a ten-pair comparison of CPU and Metal work. The installed wheel repeated the comparison for three pairs with matching tokens. All three favored concurrent requests. One of eight varied prompts produced different CPU and Metal token IDs. Ramo stopped without ranking that batch. The packaged agent and storage worker also passed a same-host MLX run with a small generated expert bank, a second prompt and a zero-byte release check.
 
-To repeat the large loopback test, build the release worker, set `RAMO_WORKER` to the executable and run `RAMO_TEST_LARGE=1 go test -count=1 -run '^TestLargeGrantRoundTrip$' -v -timeout 3m .` from `agent` on a Mac with sufficient free memory. This test writes real data. Skip it on a busy machine. Pressure interruptions in the automated suite use controlled inputs. Physical pressure, persistent permissions between separate computers, discrete GPU memory and a second Mac running MLX are still unverified.
+To repeat the large loopback test, build the release worker, set `RAMO_WORKER` to the executable and run `RAMO_TEST_LARGE=1 go test -count=1 -run '^TestLargeGrantRoundTrip$' -v -timeout 3m .` from `agent` on a Mac with sufficient free memory. For the 4 GiB run, the same test used 4096 in place of 1280 in a temporary copy of the test file. This test writes real data. Skip it on a busy machine. Pressure interruptions in the automated suite use controlled inputs. Physical pressure, persistent permissions between separate computers, discrete GPU memory and a second Mac running MLX are still unverified.
 
 ## Version 0.7.0 results
 
