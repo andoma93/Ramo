@@ -13,6 +13,10 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.5.0 results
 
+The [release workflow](https://github.com/andoma93/Ramo/actions/runs/52095706467) passed on Linux and Windows x64, including a real local prediction and scheduled batch with the built agent, plus smoke tests of the packaged desktop UI. The Mac build passed local Swift controls and bridge tests, 47 Go tests with the race detector, 33 Rust tests, 25 SDK tests and 15 Tk desktop tests. A separate multicast test verified mutual discovery, a 1 MiB round trip and withdrawal on the same host.
+
+A 0.5.0 client with 0.4.0 providers and a 0.4.0 client with 0.5.0 providers each completed two 1 MiB block round trips, seven CPU benchmark modes and a revocation test on a single Mac. The newer client recognized three-sample legacy route measurements and correctly reported no provider hardware summary from 0.4.0.
+
 The [package exercise](SCHEDULING.md#same-host-results) used the installed SDK wheel, the Mac update archive and four test providers on one M5. It verified three blocks and 480 independent jobs. After revocation, the two surviving blocks and both compute leases still worked. Separate tests cover consent, hardware field filtering, legacy echoes, expired routes, permissions, quotas, timing expiry, queue selection, job order and local-only operation. Route comparisons between distinct computers remain open.
 
 ## Version 0.4.0 results
