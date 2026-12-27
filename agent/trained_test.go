@@ -25,17 +25,29 @@ func (m trainedTiming) valid() bool {
 	return m.TTFT > 0 && m.Decode > 0 && m.Elapsed >= m.TTFT && m.Peak > 0
 }
 
+func logTrainedTimings(t *testing.T, mode string, rows []trainedTiming) {
+	// With ten timed trials the nearest-rank p95 is the maximum.
+	for i, name := range []string{"ttft_ms", "decode_tps", "elapsed_ms", "peak_bytes"} {
+		var values [10]float64
+		for j, row := range rows {
+			values[j] = [4]float64{row.TTFT, row.Decode, row.Elapsed, row.Peak}[i]
+		}
+		slices.Sort(values[:])
+		t.Logf("%s %s median=%.3f p95=%.3f", mode, name, (values[4]+values[5])/2, values[9])
+	}
+}
+
 // TestTrainedExpertStorage loads a local Qwen3 model on Apple silicon.
-// One temporary provider on the same host holds layer-zero expert blocks.
+// One temporary provider on the same host holds or executes layer-zero experts.
 // The private pipes carry the expected identities, never the model weights.
 func TestTrainedExpertStorage(t *testing.T) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || os.Getenv("RAMO_TEST_METAL") != "1" {
-		t.Skip("Set RAMO_TEST_METAL=1 on Apple silicon to opt into the local MLX storage test.")
+		t.Skip("Set RAMO_TEST_METAL=1 on Apple silicon to opt into the local MLX expert test.")
 	}
 	for _, key := range []string{"RAMO_TEST_LINK", "RAMO_TEST_QWEN", "RAMO_SDK_PYTHON", "RAMO_SDK_AGENT", "RAMO_WORKER"} {
 		value := os.Getenv(key)
 		if value == "" {
-			t.Skipf("Set %s for the trusted-link MLX storage test.", key)
+			t.Skipf("Set %s for the trusted-link MLX expert test.", key)
 		}
 		if key == "RAMO_TEST_LINK" {
 			continue
@@ -44,6 +56,24 @@ func TestTrainedExpertStorage(t *testing.T) {
 		if err != nil || !filepath.IsAbs(value) || (key == "RAMO_TEST_QWEN" && !info.IsDir()) || (key != "RAMO_TEST_QWEN" && !info.Mode().IsRegular()) {
 			t.Fatalf("invalid absolute path for %s", key)
 		}
+	}
+	plan := os.Getenv("RAMO_TEST_PLAN")
+	if plan == "" {
+		plan = "storage"
+	}
+	approval := command{Op: "allow", Workload: "blocks", Mib: 384, Seconds: 600}
+	switch plan {
+	case "storage", "cache", "prefetch":
+	case "remote":
+		python := os.Getenv("RAMO_SDK_PYTHON")
+		approval.Workload = "qwen"
+		approval.Cpu, approval.Gpu, approval.Model = true, true, true
+		approval.Environment = filepath.Dir(filepath.Dir(python))
+		if _, ok := expertInterpreter(approval.Environment); !ok || filepath.Base(filepath.Dir(python)) != "bin" {
+			t.Fatal("remote requires an installed SDK virtual environment")
+		}
+	default:
+		t.Fatal("RAMO_TEST_PLAN must be storage, cache, prefetch or remote")
 	}
 	link := os.Getenv("RAMO_TEST_LINK")
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
@@ -89,48 +119,82 @@ func TestTrainedExpertStorage(t *testing.T) {
 	deadline := time.Now().Add(25 * time.Second)
 	for p.snapshot().Incoming == nil {
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			t.Fatal("no matching storage request")
+			t.Fatal("no matching expert request")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	matches := func(v *sessionView) bool {
-		return v != nil && v.Fingerprint == pin && v.Route == link && v.Workload == "blocks" &&
+		return v != nil && v.Fingerprint == pin && v.Route == link && v.Workload == approval.Workload &&
 			v.Mib == 384 && v.Seconds == 600 && !v.Adaptive && validID(v.Id, 32)
 	}
 	in := p.snapshot().Incoming
 	if !matches(in) || in.State != "pending" || in.Used != 0 || in.Known {
-		t.Fatal("unexpected storage request")
+		t.Fatal("unexpected expert request")
 	}
-	p.action(command{Op: "allow", Id: in.Id, Workload: "blocks", Mib: 384, Seconds: 600})
+	approval.Id = in.Id
+	p.action(approval)
 
 	// Pause inside the expert context and after release. Both ends must see
 	// the same live lease and allocation at each barrier.
 	var report struct {
-		LoadMS   float64       `json:"load_ms"`
-		ReadMS   float64       `json:"read_ms"`
-		UploadMS float64       `json:"upload_ms"`
-		Local    trainedTiming `json:"local"`
-		Remote   trainedTiming `json:"remote"`
-		IDs      int           `json:"ids"`
-		Written  int64         `json:"bytes_written"`
-		Read     int64         `json:"bytes_read"`
-		Used     int           `json:"used"`
+		LoadMS    float64          `json:"load_ms"`
+		ReadMS    float64          `json:"read_ms"`
+		UploadMS  float64          `json:"upload_ms"`
+		Local     []trainedTiming  `json:"local"`
+		Remote    []trainedTiming  `json:"remote"`
+		IDs       int              `json:"ids"`
+		UnseenIDs int              `json:"unseen_ids"`
+		Written   int64            `json:"bytes_written"`
+		Read      int64            `json:"bytes_read"`
+		Used      int              `json:"used"`
+		Sent      int64            `json:"sent_bytes"`
+		Received  int64            `json:"received_bytes"`
+		Calls     int              `json:"calls"`
+		ComputeMS float64          `json:"compute_ms"`
+		Stats     map[string]int64 `json:"stats"`
 	}
-	if !out.Scan() || strictJSON(out.Bytes(), &report) != nil || !report.Local.valid() || !report.Remote.valid() ||
-		report.LoadMS <= 0 || report.ReadMS <= 0 || report.UploadMS <= 0 || report.Written != int64(report.Used) ||
-		report.IDs < 2 || report.IDs > 8 || report.Written <= 0 || report.Read <= 0 || report.Used <= 0 || report.Used > 384*MiB {
+	if !out.Scan() || strictJSON(out.Bytes(), &report) != nil || len(report.Local) != 10 || len(report.Remote) != 10 ||
+		report.LoadMS <= 0 || report.UploadMS <= 0 || report.Written != int64(report.Used) ||
+		report.IDs < 2 || report.IDs > 8 || report.UnseenIDs < 1 || report.UnseenIDs > 8 ||
+		report.Used <= 0 || report.Used > 384*MiB {
 		t.Fatal("trained expert transfer or token comparison failed")
+	}
+	for i := range report.Local {
+		if !report.Local[i].valid() || !report.Remote[i].valid() {
+			t.Fatal("missing or invalid MLX timings")
+		}
+	}
+	cacheKeys := []string{"hits", "misses", "evictions", "prefetched", "useful", "unused", "resident_bytes", "peak_bytes", "steps"}
+	if plan == "remote" {
+		if report.Calls < 11 || report.Sent <= 0 || report.Received <= 0 || report.ComputeMS <= 0 ||
+			report.Read != 0 || report.ReadMS != 0 || report.Stats != nil {
+			t.Fatal("missing or inconsistent remote expert metrics")
+		}
+	} else {
+		stats := report.Stats
+		for _, k := range cacheKeys {
+			if n, ok := stats[k]; !ok || n < 0 {
+				t.Fatal("missing or invalid cache counter")
+			}
+		}
+		if report.Read <= 0 || report.ReadMS <= 0 || report.Calls != 0 || report.Sent != 0 || report.Received != 0 ||
+			report.ComputeMS != 0 || stats["misses"] == 0 || stats["peak_bytes"] > 64*MiB ||
+			stats["resident_bytes"] > stats["peak_bytes"] || stats["prefetched"] != stats["useful"]+stats["unused"] ||
+			(plan == "storage" && (stats["peak_bytes"] != 0 || stats["hits"] != 0)) ||
+			(plan != "storage" && stats["peak_bytes"] == 0) || (plan != "prefetch" && stats["prefetched"] != 0) {
+			t.Fatal("missing or inconsistent expert storage metrics")
+		}
 	}
 	checkUsage := func(used int) {
 		t.Helper()
 		v := p.snapshot().Incoming
 		if !matches(v) || v.State != "active" || v.Id != in.Id || v.Used != used {
-			t.Fatal("provider and requester disagree about the active storage grant")
+			t.Fatal("provider and requester disagree about the active grant")
 		}
 	}
 	checkUsage(report.Used)
 	if _, err = fmt.Fprintln(stdin, "release"); err != nil || !out.Scan() || out.Text() != "0" {
-		t.Fatal("SDK did not confirm release of expert blocks")
+		t.Fatal("SDK did not confirm release of the expert bank")
 	}
 	checkUsage(0)
 	if _, err = fmt.Fprintln(stdin, "close"); err != nil || out.Scan() || out.Err() != nil || cmd.Wait() != nil {
@@ -143,12 +207,18 @@ func TestTrainedExpertStorage(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Logf("One warm-up and ten trials per mode, local first. Median timings. Read totals include warm-up.")
-	t.Logf("load_ms=%.3f upload_ms=%.3f read_ms=%.3f", report.LoadMS, report.UploadMS, report.ReadMS)
-	t.Logf("ids=%d bytes_written=%d bytes_read=%d used_bytes=%d released_used_bytes=0",
-		report.IDs, report.Written, report.Read, report.Used)
-	t.Logf("local ttft_ms=%.3f decode_tps=%.3f elapsed_ms=%.3f peak_bytes=%.0f",
-		report.Local.TTFT, report.Local.Decode, report.Local.Elapsed, report.Local.Peak)
-	t.Logf("remote_storage ttft_ms=%.3f decode_tps=%.3f elapsed_ms=%.3f peak_bytes=%.0f",
-		report.Remote.TTFT, report.Remote.Decode, report.Remote.Elapsed, report.Remote.Peak)
+	t.Logf("Same host, local first, then %s. Each mode has one warm-up and ten timed trials. Totals include warm-up and exclude the unseen prompt.", plan)
+	t.Logf("load_ms=%.3f upload_ms=%.3f ids=%d unseen_ids=%d bytes_written=%d used_bytes=%d released_used_bytes=0",
+		report.LoadMS, report.UploadMS, report.IDs, report.UnseenIDs, report.Written, report.Used)
+	if plan == "remote" {
+		t.Logf("sent_bytes=%d received_bytes=%d calls=%d compute_ms=%.3f",
+			report.Sent, report.Received, report.Calls, report.ComputeMS)
+	} else {
+		t.Logf("bytes_read=%d read_ms=%.3f", report.Read, report.ReadMS)
+		for _, key := range cacheKeys {
+			t.Logf("cache_%s=%d", key, report.Stats[key])
+		}
+	}
+	logTrainedTimings(t, "local", report.Local)
+	logTrainedTimings(t, plan, report.Remote)
 }

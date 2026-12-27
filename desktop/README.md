@@ -1,6 +1,6 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.6.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.7.0.** Upgrade both computers to [protocol v3](../agent/README.md). Peers running 0.3.x cannot join. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window closes the pipe. A new launch starts with sharing off.
 
@@ -10,7 +10,7 @@ Choose **Diagnostics** for the local CPU, display label and memory estimate. Whe
 
 After the first test or scheduled batch, select a provider in **Borrowing** and open **Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
 
-For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.6.0/SCHEDULING.md) for the selection rules. GPU execution is disabled.
+For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](https://github.com/andoma93/Ramo/blob/v0.7.0/SCHEDULING.md) for the selection rules. Linux and Windows can provide application memory for the Qwen3 storage experiment. The optional Qwen3 compute provider requires an Apple silicon Mac running MLX.
 
 ## Try it on a trusted network
 

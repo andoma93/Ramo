@@ -88,7 +88,8 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		a.mu.Unlock()
 		send(c, packet{Op: "identity", Run: a.run})
 	case "request":
-		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
+		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
+			(p.Workload == "qwen" && !expertSupported) || a.in != nil || time.Since(a.lastPrompt) < 3*time.Second {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
@@ -147,9 +148,12 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
 		defer stop()
 		if send(c, packet{Op: "data"}) == nil {
-			if s.Workload == "moe" {
+			switch s.Workload {
+			case "qwen":
+				a.serveExperts(c, s)
+			case "moe":
 				a.serveCompute(c, s)
-			} else {
+			case "", "blocks":
 				a.forward(c, s)
 			}
 		}
@@ -318,10 +322,17 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		return false
 	}
 	if provider {
-		if p.Op != "accept" || p.Mib != s.Mib || p.Seconds != s.Seconds || p.Mib > a.limit {
+		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || p.Mib > a.limit {
 			return false
 		}
+		s.accepted = true
 		s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		if s.Workload == "qwen" {
+			// Keep reading the control channel during Python and Metal startup.
+			// A lost connection or a local revocation cancels the child immediately.
+			go a.startExperts(s)
+			return true
+		}
 		a.mu.Unlock()
 		ok := false
 		if s.Workload == "moe" {
@@ -334,9 +345,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 			a.endLocked(s, "Worker unavailable. No memory granted.")
 			return false
 		}
-		s.State = "active"
-		a.rememberLocked(s)
-		s.send <- s.terms("ready")
+		a.providerReadyLocked(s)
 		return true
 	}
 	switch p.Op {
@@ -363,4 +372,10 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		return false
 	}
 	return true
+}
+
+func (a *agent) providerReadyLocked(s *session) {
+	s.State = "active"
+	a.rememberLocked(s)
+	s.send <- s.terms("ready")
 }

@@ -32,11 +32,11 @@ struct ModelTests {
 
     static func screen(_ incoming: Session? = nil, _ outgoing: Session? = nil,
                        enabled: Bool = true, offer: Bool = true, connecting: Bool = false,
-                       known: [DeviceInfo] = [], providers: [Session] = []) -> Snapshot {
+                       known: [DeviceInfo] = [], providers: [Session] = [], limit: Int = 128) -> Snapshot {
         let link = LinkInfo(id: "wifi", title: "wifi", address: "10.0.0.1", enabled: enabled, port: offer ? 1234 : 0)
         let peer = PeerInfo(id: "a", name: "Ramo Test", links: [link.id], available: true, compatible: true)
         return Snapshot(alias: "Ramo Local", fingerprint: ourKey, persistent: false, browse: false,
-                        offer: offer, limit: 128, connecting: connecting, links: [link], peers: [peer],
+                        offer: offer, limit: limit, connecting: connecting, links: [link], peers: [peer],
                         known: known, notice: "", incoming: incoming, outgoings: providers + [outgoing].compactMap { $0 })
     }
 
@@ -275,6 +275,89 @@ struct ModelTests {
         model.stop()
     }
 
+    @MainActor static func expertTests() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: folder.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let python = folder.appendingPathComponent("bin/python")
+        try files.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
+        let config = folder.appendingPathComponent("pyvenv.cfg")
+
+        var unlocked = true
+        var memory = 1024
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent, canApprove: { unlocked }, availableMiB: { memory })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let request = session("bank", "pending", mib: 512, workload: .qwen)
+        let approved = ComputeConsent(cpu: true, model: true, gpu: true)
+        func grant(_ target: Session, compared: Bool = true) {
+            model.allow(target, mib: 384, seconds: 120, compared: compared, permissions: approved, environment: folder)
+        }
+        precondition(request.workload.notificationTitle.contains("Metal") && request.notificationBody.contains("Qwen3"))
+        precondition(!approved.allows(.moe, adaptive: false) && !approved.allows(.qwen, adaptive: true))
+        update(screen(request, limit: 512))
+        model.request("a", link: "", mib: 512, seconds: 600, workload: .qwen, permissions: approved)
+        model.manual("10.2.3.4", port: 12, on: "wifi", mib: 512, seconds: 600, workload: .qwen, permissions: approved)
+        grant(request) // No pyvenv.cfg.
+        try Data().write(to: config)
+        precondition(LocalModelRunner.interpreter(in: folder) == python)
+        grant(request, compared: false)
+        model.allow(request, mib: 384, seconds: 120, compared: true, permissions: approved)
+        model.allow(request, mib: 383, seconds: 120, compared: true, permissions: approved, environment: folder)
+        model.setLocalRunActive(true)
+        grant(request)
+        model.setLocalRunActive(false)
+        unlocked = false
+        grant(request)
+        unlocked = true
+        update(screen(request, limit: 383))
+        grant(request)
+        let known = session("bank", "pending", known: true, mib: 512, workload: .qwen)
+        update(screen(known, limit: 512))
+        grant(request) // Changed review.
+        for invalid in [ComputeConsent(cpu: true, model: true), ComputeConsent(cpu: true, gpu: true),
+                        ComputeConsent(model: true, gpu: true),
+                        ComputeConsent(cpu: true, model: true, adaptive: true, gpu: true)] {
+            model.allow(known, mib: 384, seconds: 120, compared: false, permissions: invalid, environment: folder)
+        }
+        try files.removeItem(at: python)
+        grant(known)
+        try files.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: CommandLine.arguments[0]))
+        memory = 639
+        grant(known)
+        precondition(agent.commands.isEmpty && model.notice.contains("256 MiB"))
+        memory = 640
+        grant(known, compared: false)
+        let command = agent.take("allow")
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as! [String: Any]
+        precondition(json["id"] as? String == "bank" && json["workload"] as? String == "qwen" &&
+                     json["mib"] as? Int == 384 && json["seconds"] as? Int == 120 &&
+                     json["cpu"] as? Bool == true && json["gpu"] as? Bool == true &&
+                     json["model"] as? Bool == true && json["adaptive"] as? Bool == false &&
+                     json["environment"] as? String == folder.path)
+        let active = session("bank", "active", mib: 384, workload: .qwen)
+        update(screen(active, limit: 512))
+        grant(known)
+        model.test(active)
+        model.schedule(active, goal: .speed)
+        model.close(active)
+        let close = agent.take("close")
+        precondition(close.id == active.id && close.environment == nil && close.gpu == nil)
+        let memoryRequest = session("memory", "pending")
+        update(screen(memoryRequest))
+        model.allow(memoryRequest, mib: 64, seconds: 60, compared: true, environment: folder)
+        model.allow(memoryRequest, mib: 64, seconds: 60, compared: true)
+        let memoryGrant = agent.take("allow")
+        precondition(memoryGrant.environment == nil && memoryGrant.gpu == nil)
+        update(screen(known, limit: 512))
+        model.reset()
+        grant(known)
+        precondition(agent.take("reset").environment == nil)
+    }
+
     @MainActor static func providersTest() {
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent, canApprove: { true })
@@ -378,6 +461,7 @@ struct ModelTests {
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         try modelTests()
         try workloadTests()
+        try expertTests()
         try hardwareTests()
         localModelTests()
         providersTest()
@@ -396,6 +480,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, safety reset and local agent bridge")
+        print("Passed · macOS controls, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, Qwen approvals, safety reset and local agent bridge")
     }
 }

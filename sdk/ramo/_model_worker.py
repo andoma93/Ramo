@@ -7,10 +7,10 @@ import time
 from pathlib import Path
 
 
-def load(backend, path, context, stream):
+def load(backend, path, context, stream, resident_layers=None):
     if backend == "mlx":
         from ramo._mlx import MLXBackend
-        return MLXBackend(path, context, stream)
+        return MLXBackend(path, context, stream, resident_layers)
     elif backend == "llama":
         os.environ["GGML_METAL_DEVICES"] = "0"
         os.environ.pop("GGML_BACKEND_PATH", None)
@@ -63,6 +63,23 @@ def run(channel, source):
             raise ValueError("Incomplete expert record.")
         return data
 
+    def install(identifier, tensors):
+        send(layout=identifier)
+        for tensor in tensors:
+            channel.write(tensor)
+        channel.flush()
+        if source.readline(4) != b"ok\n":
+            raise ValueError("Remote bank upload interrupted.")
+
+    def evaluate(rows, data, size):
+        send(evaluate=rows)
+        channel.write(data)
+        channel.flush()
+        output = source.read(size)
+        if len(output) != size:
+            raise ValueError("Incomplete expert output.")
+        return output
+
     model, request = None, {}
     try:
         # Keep the prompt, paths and weights off the command line.
@@ -70,14 +87,17 @@ def run(channel, source):
         path, context = Path(request["path"]), request["context"]
         if request["op"] != "load" or not path.is_absolute():
             raise ValueError("Invalid local configuration.")
-        model = load(request["backend"], path, context, request["stream"])
+        model = load(request["backend"], path, context, request["stream"], request.get("resident_layers"))
         send(done=True)
         for line in source:
             request = json.loads(line)
             if request["op"] == "generate":
                 send(done=complete(model, context, request["prompt"], request["limit"]))
+            elif request["op"] == "remote":
+                model.remote(request["layer"], install, evaluate)
+                send(done=True)
             elif request["op"] == "attach":
-                model.attach(request["layer"], upload, fetch)
+                model.attach(request["layer"], upload, fetch, lambda ids: send(observe=ids))
                 send(done=True)
             else:
                 raise ValueError("Unknown operation.")
@@ -87,6 +107,7 @@ def run(channel, source):
         # Native library messages can contain prompts or private file names.
         send(error={
             "load": "Cannot load this checkpoint. Check its format, context, runtime and available memory.",
+            "remote": "Select a resident Qwen3 MoE layer matching a supported MLX layout.",
             "attach": "Use a supported Qwen3 MoE layer with affine 4-bit experts.",
             "generate": "Generation failed. Check the vocabulary, context and available memory.",
         }.get(request.get("op"), "Model operation failed."))

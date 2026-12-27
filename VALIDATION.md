@@ -1,6 +1,6 @@
 # Desktop validation
 
-Run on a trusted network with synthetic data. Differentiate same-host socket tests from two-computer results. See [trained model measurements](MODELS.md#measurements) for a separate, single-host generation comparison.
+Run on a trusted network with synthetic data. Differentiate same-host socket tests from two-computer results. See [trained model measurements](MODELS.md#measurements) for the two-Mac Wi-Fi comparison and separate single-host measurements.
 
 | Configuration | Evidence | Still required |
 | --- | --- | --- |
@@ -10,6 +10,12 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+
+## Version 0.7.0 results
+
+The Apple silicon build passed the native Swift tests, 56 Go tests under the race detector, 33 Rust tests, 95 SDK tests with MLX installed and 15 Tk desktop tests. Without the optional MLX dependencies, 88 SDK tests passed and the Metal test class was skipped. The tiny generated bank matched the reference MLX expert output byte for byte with both one and 32 input rows. The installed wheel passed a same-host remote execution test including a second prompt and a zero-byte release check.
+
+The [physical Wi-Fi comparison](MODELS.md#two-macs-over-wi-fi) used a real Qwen3 checkpoint on an M5 and application storage on an M2 Pro. The request used a temporary SDK identity and the provider granted one session. The requester selected the single owner-identified advertisement without an independent comparison of the full provider fingerprint. Only public model weights and test inputs were used. This run measures the storage path. It does not validate the full pairing procedure, physical MLX execution on the lender, or throughput over Thunderbolt.
 
 ## Version 0.6.0 results
 

@@ -106,6 +106,9 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
+	if c.Environment != "" {
+		return errWorkload
+	}
 	switch c.Op {
 	case "snapshot":
 		return nil
@@ -119,7 +122,7 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 		a.action(c)
 		return nil
 	case "manual", "request":
-		if (c.Workload != "blocks" && c.Workload != "moe") || !c.permits(c.Workload, c.Adaptive, c.Mib) || !validTerms(c.Mib, c.Seconds) {
+		if c.Workload == "" || !c.permits(c.Workload, c.Adaptive, c.Mib) || !validTerms(c.Mib, c.Seconds) {
 			return errWorkload
 		}
 		a.mu.Lock()
@@ -173,7 +176,17 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	a.mu.Unlock()
 	// Only one command at a time reaches the caller's data channels. Lease
 	// cancellation and control heartbeats remain independent of these writes.
-	if c.Op == "predict" || c.Op == "benchmark" {
+	if c.Op == "expert" {
+		if s.Workload != "qwen" {
+			return errWorkload
+		}
+		var err error
+		r.Data, err = a.expertCall(s, q.Data)
+		if err != nil {
+			a.end(s, "Expert operation interrupted. Request a new session.")
+			return errUnavailable
+		}
+	} else if c.Op == "predict" || c.Op == "benchmark" {
 		if s.Workload != "moe" {
 			return errWorkload
 		}

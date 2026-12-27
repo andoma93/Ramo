@@ -1,8 +1,8 @@
 # Ramo Python SDK
 
-A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. Optional CPU inference uses a separate permission. SDK 0.6.0 adds optional offline text generation with MLX and llama.cpp and a peer storage experiment for trained Qwen3 MoE experts.
+A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. SDK 0.7.0 supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-Run Python 3.10 or later. The core client uses only the standard library. Use a matching Ramo build with an SDK-capable `ramo-agent`. Providers need the desktop app and its bundled workers. The Python package contains no executables or model files.
+Run Python 3.10 or later. The core client uses only the standard library. For peer operations, use matching Ramo 0.7.0 builds on both devices. The requester needs an SDK-capable `ramo-agent` and the provider needs the desktop app. The Python package contains no executables or model files.
 
 ## Generate locally
 
@@ -14,27 +14,91 @@ ramo-mlx/bin/python -m pip install './sdk[mlx]'
 ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" --cpu --gpu
 ```
 
-Set `MODEL_DIR` to the model folder before running the last command. For large Qwen3 MoE models, add `--stream-experts` to read the expert banks in the second half of the layers from disk as needed. For a single local GGUF, install `./sdk[llama]` instead and run `python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu` in that environment. Use a CPU build of llama.cpp. Both backends take plain text. No chat template is applied.
+Set `MODEL_DIR` to the model folder before running the last command. For a single local GGUF, install `./sdk[llama]` instead and run `python -m ramo generate --backend llama --model "$GGUF_FILE" --cpu` in that environment. Use a CPU build of llama.cpp. Both backends take plain text without a chat template.
+
+For an MLX Qwen3 MoE checkpoint, `--stream-experts` keeps the first half of the expert banks in memory, rounded up, and reads selected experts in later layers from local disk. To reduce memory use further, set `--resident-layers N` with streaming enabled. Choose 1–255, up to the number of layers. For example, `--resident-layers 1` keeps only layer 0's expert bank resident. Attention, routers and other shared weights still use memory. Disk access can slow generation. Streaming and both peer modes require affine 4-bit experts with group size 64 and BF16 scales and biases.
 
 ```python
 from ramo import LocalModel
 
-with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True) as model:
+with LocalModel("mlx", model_dir, cpu=True, gpu=True, stream=True, resident_layers=1) as model:
     result = model.generate("The capital of Italy is", max_tokens=8)
     print(result.text, result.ttft_ms, result.decode_tps)
-    # Optional. The caller must have a separate, approved blocks lease.
-    with model.experts(lease, layer=0, share_weights=True) as storage:
-        second = model.generate("The capital of Italy is", max_tokens=8)
-        if not result.token_ids or result.token_ids != second.token_ids:
-            raise RuntimeError("Generation mismatch")
-        print(storage.bytes_written, storage.bytes_read)
 ```
 
-`LocalModel` runs in a private child. Use one process and thread per handle. Choose a context of 32–8192 tokens, default 2048, and a timeout of 1–600 seconds per load, attachment or generation, default 120. An in-flight agent command may take additional time to unwind. Supply 1–32768 bytes of UTF-8 text or nonempty token IDs. Allow 1–1024 output tokens within context. Each run starts a fresh KV cache. The result excludes the end token. Decode speed is unavailable below two output tokens. MLX peak bytes exclude mapped files. CPU peak bytes are unavailable.
+`LocalModel` runs in a private child. Keep each handle on its creating process and thread. Choose a context of 32–8192 tokens, default 2048, and a timeout of 1–600 seconds per load, attachment or generation. The Python default is 120 seconds and the CLI default is 180. An in-flight agent command may take additional time to unwind. Supply 1–32768 bytes of UTF-8 text or nonempty token IDs. Allow 1–1024 output tokens within context. Each run starts a fresh KV cache. The result excludes the end token. Decode speed is unavailable below two output tokens. MLX peak bytes exclude mapped files and the SDK cache. CPU peak bytes are unavailable.
 
-`experts` requires a separate application storage lease and permission to disclose weights. The provider can see weights and which records the requester reads. No model or GPU operation runs on the provider. Keep the provider trusted and use only redistributable or generated weights. Exiting this inner context stops the child and releases the block. The caller owns the lease. Use a new model session for another local run. A worker or transfer error ends generation without a retry.
+## Compare one expert layer with a peer
 
-See [the setup and measurements](https://github.com/andoma93/Ramo/blob/v0.6.0/MODELS.md) for wheel installation, desktop use and a guided comparison on two computers.
+Select one **resident** layer by its zero-based index. With `--resident-layers N`, the index must be below N. Ramo uploads that layer's entire expert bank once to one provider. Routing stays local. Use only weights you may share and a trusted provider. The owner can inspect weights and access patterns. Remote computation also exposes activations, selected expert IDs and routing weights, which can reveal prompt information.
+
+1. On the provider, open Ramo, choose a trusted link and enable offering. Keep both computers unlocked. For remote computation, prepare a trusted MLX environment on the provider as described below.
+2. On the requester, run one of the commands below. The CLI asks for the prompt and runs the local reference first. Review each sharing permission, select a trusted interface and choose the provider. To bypass discovery, add one `--manual LINK IP PORT` using the requester's link ID and the provider's numeric address and port.
+3. Compare both full fingerprints on both screens. The provider approves the request or offers reduced terms. Any reduction needs separate acceptance. The CLI requests 384 MiB for 600 seconds by default. Change the quota with `--mib`. The bank must fit in the grant, with additional headroom for the runtime and temporary buffers.
+
+### Peer storage with local computation
+
+```sh
+ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" --cpu --gpu \
+  --stream-experts --resident-layers 1 --expert-layer 0 --share-weights \
+  --cache-mib 64 --prefetch 1 --max-tokens 12 --repetitions 3
+```
+
+This mode uses an ordinary memory grant, for example `Terms(384, 600)`. The provider stores bytes. The requester verifies each fetched expert against its local SHA-256 digest and computes locally. The bank can contain up to 256 experts of up to 16 MiB each.
+
+- Omit both cache flags to fetch every routed record from the provider. Each distinct expert is requested once per router step.
+- `--cache-mib` accepts 0–512 MiB, default 0. The budget counts whole retained records. Staging buffers and metadata use extra memory. A cache hit still requires a valid grant.
+- `--prefetch` accepts 0–4 speculative records per step, default 0. Positive values require a positive cache budget. The predictor learns from past routing steps, skips uncertain predictions and pauses after a miss. Prefetch may add traffic and can stay idle. It never changes routing decisions.
+
+Given an open model and an approved memory lease, compare two policies on the same bank. Calling `configure` clears the cache, predictor and cache counters while retaining network totals.
+
+```python
+with model.experts(lease, layer=0, share_weights=True) as storage:
+    uncached = model.generate(prompt, max_tokens=12)
+    storage.configure(cache_mib=64, prefetch=1)
+    cached = model.generate(prompt, max_tokens=12)
+    if not uncached.token_ids or uncached.token_ids != cached.token_ids:
+        raise RuntimeError("Generation mismatch")
+    print(storage.stats(), storage.bytes_written, storage.bytes_read)
+```
+
+### Remote expert computation
+
+Use an Apple silicon Mac with Metal as the provider. Install `./sdk[mlx]` in a trusted virtual environment there using the setup above. In the provider's approval window select **Choose environment…**, pick the environment folder and explicitly allow the uploaded model, CPU and Metal GPU. The provider needs no local checkpoint.
+
+```sh
+ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" --cpu --gpu \
+  --stream-experts --resident-layers 1 --expert-layer 0 --share-weights \
+  --remote-compute --share-activations --mib 384 --max-tokens 12
+```
+
+The requester sends BF16 activations and routing data in batches of up to 32 rows. The provider returns the weighted expert sum. Only two layouts are supported, both with a normalized router.
+
+| Layout | Width | Expert hidden size | Experts | Top-k | Bank |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Generated fixture | 128 | 128 | 8 | 2 | 216 KiB |
+| Qwen3-30B-A3B | 2048 | 768 | 128 | 8 | 324 MiB |
+
+Request 384–1024 MiB. Omit `--cache-mib` and `--prefetch` in this mode. In Python, after explicit consent, request a separate compute grant using `Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)`. With an open model and that approved lease, run the following.
+
+```python
+with model.remote_experts(lease, layer=0, share_weights=True, share_activations=True) as peer:
+    result = model.generate(prompt, max_tokens=12)
+    print(peer.bytes_written, peer.calls, peer.sent_bytes, peer.received_bytes, peer.compute_ms)
+```
+
+### Read the comparison
+
+`--repetitions` takes 1–10 runs per mode, default 1. The CLI runs all local trials first, then repeats the same prompt with one attachment. It stops on empty or inconsistent reference IDs or a difference from the local IDs. The expert cache and its learned history persist across repetitions without learning transitions between generations. Timing depends on the network, model, input and warm caches.
+
+- Each JSON report includes `repetition` and per-run generation measurements under `local`, `peer_storage` or `remote_compute`. Compare first-token time (`ttft_ms`), decode rate (`decode_tps`) and total generation time (`elapsed_ms`). Model load and bank upload are separate.
+- Transfer and cache counters accumulate across runs. `uploaded_bytes` and `upload_ms` cover the initial bank attachment. Payload counts exclude protocol and TLS overhead.
+- Storage reports `read_bytes` and `read_ms` including speculative reads. Under `cache`, `hits` and `misses` count demand reads. `useful` counts prefetched records later requested before eviction. `resident_bytes` and `peak_bytes` measure retained records.
+- Remote computation reports `calls`, `sent_bytes`, `received_bytes` and `compute_ms`. The time includes round trips to the provider and its computation.
+
+Exiting either attachment stops the local model worker and releases the bank. Close the lease when finished. To resume local generation open a new model session. A failed transfer, worker error or revocation stops generation without a retry.
+
+See [the model guide](https://github.com/andoma93/Ramo/blob/v0.7.0/MODELS.md) for wheel installation, desktop use and measurements.
 
 ## Start from a checkout
 

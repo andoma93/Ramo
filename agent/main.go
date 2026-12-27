@@ -64,6 +64,8 @@ type session struct {
 	nextBlock   uint64
 	data        net.Conn
 	compute     *engine
+	environment string // Only the provider's reviewed local choice. Never serialized.
+	bank        expertBank
 }
 
 func newAgent(me *identity, path string) *agent {
@@ -230,6 +232,10 @@ func (a *agent) action(c command) {
 		}
 		return
 	case "request", "manual":
+		if c.Workload == "qwen" {
+			a.notice = "Use the local SDK to request a trained expert bank."
+			return
+		}
 		if len(a.out) >= 8 || a.connecting != nil {
 			a.notice = "Wait for the connection check or close a provider. The limit is eight."
 			return
@@ -282,6 +288,13 @@ func (a *agent) action(c command) {
 			a.notice = "Choose limits within the request and your local quota."
 			return
 		}
+		if s.Workload == "qwen" {
+			if _, ok := expertInterpreter(c.Environment); !ok {
+				a.notice = "Select a local Python virtual environment with the installed MLX worker."
+				return
+			}
+			s.environment = c.Environment
+		}
 		s.Mib, s.Seconds = c.Mib, c.Seconds
 		s.State = "waiting"
 		s.send <- s.terms("offer")
@@ -300,7 +313,7 @@ func (a *agent) action(c command) {
 		s.Progress = 0
 		go a.demoSchedule(s, goal)
 	case c.Op == "test" && s != a.in && s.State == "active":
-		if s.Workload == "blocks" || c.Repetitions < 0 || c.Repetitions > 20 {
+		if (s.Workload != "" && s.Workload != "moe") || c.Repetitions < 0 || c.Repetitions > 20 {
 			return
 		}
 		s.State = "testing"

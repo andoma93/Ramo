@@ -212,21 +212,26 @@ class Terms:
     adaptive: bool = False
     model: bool = False
     cpu: bool = False
+    gpu: bool = False
 
     def __post_init__(self):
-        if self.workload not in ("blocks", "moe"):
-            raise ValueError("Expected blocks or moe.")
-        compute = self.workload == "moe"
-        if self.model is not compute or self.cpu is not compute or type(self.adaptive) is not bool:
-            raise ValueError("Only moe requires explicit model and CPU consent.")
-        if self.adaptive and not compute:
-            raise ValueError("Adaptive placement requires a compute grant.")
-        _integer(self.mib, 16 if compute else 1, 1024)
+        if self.workload not in ("blocks", "moe", "qwen"):
+            raise ValueError("Expected blocks, moe or qwen.")
+        compute, qwen = self.workload != "blocks", self.workload == "qwen"
+        if (self.model is not compute or self.cpu is not compute or self.gpu is not qwen
+                or type(self.adaptive) is not bool):
+            raise ValueError("Compute requires explicit model and CPU consent. Only qwen requires GPU consent.")
+        if self.adaptive and self.workload != "moe":
+            raise ValueError("Adaptive placement requires a moe grant.")
+        _integer(self.mib, 384 if qwen else (16 if compute else 1), 1024)
         _integer(self.seconds, 1, 600)
 
     def _fields(self):
-        return dict(mib=self.mib, seconds=self.seconds, workload=self.workload,
-                    adaptive=self.adaptive, model=self.model, cpu=self.cpu)
+        fields = dict(mib=self.mib, seconds=self.seconds, workload=self.workload,
+                      adaptive=self.adaptive, model=self.model, cpu=self.cpu)
+        if self.gpu:
+            fields["gpu"] = True
+        return fields
 
 
 @dataclass(frozen=True)

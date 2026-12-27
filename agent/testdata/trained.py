@@ -1,9 +1,8 @@
-"""Opt-in local MLX and peer expert storage test for TestTrainedExpertStorage."""
+"""Opt-in same-host MLX and peer expert test for TestTrainedExpertStorage."""
 
 import json
 import os
 import sys
-from statistics import median
 from contextlib import redirect_stdout
 from importlib.metadata import distribution
 from pathlib import Path
@@ -12,7 +11,7 @@ import ramo
 from ramo import Client, LocalModel, Terms
 
 
-def request_storage(client, link, channel):
+def request_lease(client, link, channel, plan):
     # Both expected pins are exchanged only with the parent test. Discovery
     # supplies an address, never authority to send any part of the model.
     own_pin = client.fingerprint
@@ -35,7 +34,8 @@ def request_storage(client, link, channel):
         verified = True
         return True
 
-    terms = Terms(384, 600, workload="blocks")
+    terms = (Terms(384, 600, workload="qwen", model=True, cpu=True, gpu=True)
+             if plan == "remote" else Terms(384, 600, workload="blocks"))
     lease = client.request(target, terms, verify=verify, link=link)
     assert verified and lease.fingerprint == expected_pin and lease.terms == terms
     assert client.refresh() == (lease,) and lease.status()["used"] == 0
@@ -51,7 +51,7 @@ def measure(model, prompt, expected=None):
         assert 2 <= len(expected) <= 8 and result.token_ids == expected
         if trial:
             timings.append(timing(result))
-    return expected, {key: median(row[key] for row in timings) for key in timings[0]}
+    return expected, timings
 
 
 def timing(result):
@@ -63,6 +63,21 @@ def timing(result):
                 elapsed_ms=result.elapsed_ms, peak_bytes=result.peak_bytes)
 
 
+def attach(model, lease, plan):
+    if plan == "remote":
+        return model.remote_experts(lease, layer=0, share_weights=True, share_activations=True)
+    return model.experts(lease, layer=0, share_weights=True,
+                         cache_mib=64 if plan in ("cache", "prefetch") else 0,
+                         prefetch=2 if plan == "prefetch" else 0)
+
+
+def counters(storage, plan):
+    if plan == "remote":
+        return dict(sent_bytes=storage.sent_bytes, received_bytes=storage.received_bytes,
+                    calls=storage.calls, compute_ms=storage.compute_ms)
+    return dict(bytes_read=storage.bytes_read, read_ms=storage.read_ms, stats=storage.stats())
+
+
 def main(channel):
     wheel = distribution("ramo-sdk")
     if (not __debug__ or os.environ.get("RAMO_TEST_METAL") != "1"
@@ -71,23 +86,34 @@ def main(channel):
         raise RuntimeError("The installed wheel and explicit Metal opt-in are required.")
     link = os.environ["RAMO_TEST_LINK"]
     model_path = os.environ["RAMO_TEST_QWEN"]
+    plan = os.environ.get("RAMO_TEST_PLAN") or "storage"
+    if plan not in ("storage", "cache", "prefetch", "remote"):
+        raise ValueError("Select storage, cache, prefetch or remote.")
     if not link or not Path(model_path).is_absolute() or not Path(model_path).is_dir():
         raise ValueError("Select a trusted interface and an existing local model directory.")
     prompt = "The capital of Italy is"
-    with LocalModel("mlx", model_path, cpu=True, gpu=True, stream=True, timeout=360) as model:
+    unseen = "The largest planet in the Solar System is"
+    resident = os.environ.get("RAMO_TEST_RESIDENT_LAYERS")
+    with LocalModel("mlx", model_path, cpu=True, gpu=True, stream=True, timeout=360,
+                    resident_layers=int(resident) if resident else None) as model:
         ids, local = measure(model, prompt)
+        expected = model.generate(unseen, max_tokens=8).token_ids
+        assert 1 <= len(expected) <= 8
         with Client(agent=os.environ["RAMO_SDK_AGENT"]) as client:
-            lease = request_storage(client, link, channel)
+            lease = request_lease(client, link, channel, plan)
             try:
-                with model.experts(lease, layer=0, share_weights=True) as storage:
+                with attach(model, lease, plan) as storage:
                     _, remote = measure(model, prompt, ids)
+                    # Freeze totals for the repeated prompt before the separate
+                    # correctness check can change cache or transfer statistics.
+                    totals = counters(storage, plan)
+                    assert model.generate(unseen, max_tokens=8).token_ids == expected
                     status = lease.status()
                     assert status["route"] == link and 0 < status["used"] <= 384 * 1024**2
-                    assert storage.bytes_written == status["used"] and storage.bytes_read > 0
+                    assert storage.bytes_written == status["used"]
                     report = dict(local=local, remote=remote, load_ms=model.load_ms,
-                                  read_ms=storage.read_ms, upload_ms=storage.upload_ms,
-                                  ids=len(ids), bytes_written=storage.bytes_written,
-                                  bytes_read=storage.bytes_read, used=status["used"])
+                                  upload_ms=storage.upload_ms, ids=len(ids), unseen_ids=len(expected),
+                                  bytes_written=storage.bytes_written, used=status["used"], **totals)
                     print(json.dumps(report, allow_nan=False), file=channel, flush=True)
                     assert input() == "release"
                 assert lease.status()["used"] == 0 and client.refresh() == (lease,)

@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._cache import ExpertCache
+from ._remote import RemoteExperts
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
@@ -30,13 +32,32 @@ class Generation:
 class ExpertStorage:
     """One block, fixed-size expert records and a local integrity manifest."""
 
-    def __init__(self, lease: Lease):
+    def __init__(self, lease: Lease, cache_mib=0, prefetch=0):
         self._lease = lease
+        self._cache = None
         self._block = None
+        self.configure(cache_mib=cache_mib, prefetch=prefetch)
         self._digests = []
         self._size = self._count = 0
         self.bytes_written = self.bytes_read = 0
         self.read_ms = self.upload_ms = 0.0
+
+    def configure(self, *, cache_mib=0, prefetch=0):
+        """Start a cold policy on the same bank. Network totals remain cumulative."""
+        _integer(cache_mib, 0, 512)
+        _integer(prefetch, 0, 4)
+        if prefetch and not cache_mib:
+            raise ValueError("Prefetch requires a nonzero cache.")
+        if self._cache is not None:
+            if not self._block:
+                raise RamoError("Expert storage has been released.")
+            self._lease.status()
+            self._cache.clear()
+            self._cache = ExpertCache(self._count, self._size, cache_mib * MIB, prefetch)
+        self._capacity, self._prefetch = cache_mib * MIB, prefetch
+
+    def stats(self):
+        return self._cache.stats() if self._cache else {}
 
     def _upload(self, stream, count, size):
         if self._block is not None:
@@ -55,8 +76,17 @@ class ExpertStorage:
             self._digests.append(hashlib.sha256(data).digest())
             self._block.write(data)
             self.bytes_written += size
+        self._cache = ExpertCache(count, size, self._capacity, self._prefetch)
 
     def _read(self, index):
+        if not self._block or self._cache is None:
+            raise ProtocolError("Missing expert bank.")
+        if self._capacity:
+            # Even a fully cached layer must respect owner revocation.
+            self._lease.status()
+        return self._cache.read(index, self._load)
+
+    def _load(self, index):
         start = time.perf_counter()
         if not self._block or len(self._digests) != self._count:
             raise ProtocolError("Missing expert bank.")
@@ -69,6 +99,8 @@ class ExpertStorage:
         return data
 
     def _release(self):
+        if self._cache is not None:
+            self._cache.clear()
         if self._block:
             self._block.release()
             self._block = None
@@ -81,13 +113,19 @@ class LocalModel:
     generation has its own wall-clock timeout. Operations are single-threaded.
     """
 
-    def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120):
+    def __init__(self, backend, path, *, cpu=False, gpu=False, stream=False, context=2048, timeout=120,
+                 resident_layers=None):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         if gpu is not (backend == "mlx"):
             raise ValueError("MLX requires explicit local GPU permission. llama.cpp uses CPU only.")
         if type(stream) is not bool or (stream and backend != "mlx"):
             raise ValueError("Disk streaming requires an MLX Qwen3 MoE model.")
+        if resident_layers is not None:
+            _integer(resident_layers, 1, 255)
+            if not stream:
+                raise ValueError("A resident layer count requires expert streaming.")
+        self._resident = resident_layers
         self._stream = stream
         if not path or str(path).startswith(("//", "\\\\")):
             raise ValueError("Select a trusted local checkpoint.")
@@ -113,7 +151,9 @@ class LocalModel:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        self._run("load", backend=self._backend, path=str(self._path), context=self._context, stream=self._stream)
+        options = {} if self._resident is None else dict(resident_layers=self._resident)
+        self._run("load", backend=self._backend, path=str(self._path), context=self._context,
+                  stream=self._stream, **options)
         self.load_ms = (time.perf_counter() - started) * 1000
         return self
 
@@ -168,18 +208,28 @@ class LocalModel:
                 if "error" in reply:
                     raise RamoError(reply["error"])
                 if "done" in reply:
-                    if op in ("load", "attach") and reply["done"] is not True:
+                    if op in ("load", "attach", "remote") and reply["done"] is not True:
                         raise ProtocolError("Missing local model acknowledgement.")
-                    if op == "attach" and not self._storage.bytes_written:
+                    if op in ("attach", "remote") and not self._storage.bytes_written:
                         raise ProtocolError("The worker did not upload an expert bank.")
                     return reply["done"]
                 if self._storage is None:
                     raise ProtocolError("No expert storage is active.")
-                if op == "attach" and "upload" in reply:
+                if isinstance(self._storage, RemoteExperts):
+                    if op == "remote" and "layout" in reply:
+                        self._storage._upload(child.stdout, reply["layout"])
+                        child.stdin.write(b"ok\n")
+                    elif op == "generate" and "evaluate" in reply:
+                        child.stdin.write(self._storage._evaluate(child.stdout, reply["evaluate"]))
+                    else:
+                        raise ProtocolError("Unexpected remote operation.")
+                elif op == "attach" and "upload" in reply:
                     self._storage._upload(child.stdout, *reply["upload"])
                     child.stdin.write(b"ok\n")
                 elif op == "generate" and "read" in reply:
                     child.stdin.write(self._storage._read(reply["read"]))
+                elif op == "generate" and "observe" in reply:
+                    self._storage._cache.observe(reply["observe"], self._storage._load)
                 else:
                     raise ProtocolError("Unexpected model operation.")
                 child.stdin.flush()
@@ -204,12 +254,15 @@ class LocalModel:
             prompt = [_integer(i, 0, 2**31 - 1) for i in prompt]
         else:
             raise ValueError("Provide nonempty text or token IDs within the context limit.")
+        self._check()
+        if isinstance(self._storage, ExpertStorage):
+            self._storage._cache.reset_sequence()
         result = self._run("generate", prompt=prompt, limit=limit)
         result["token_ids"] = tuple(result["token_ids"])
         return Generation(**result)
 
     @contextmanager
-    def experts(self, lease: Lease, *, layer: int, share_weights=False):
+    def experts(self, lease: Lease, *, layer: int, share_weights=False, cache_mib=0, prefetch=0):
         """Move one quantized Qwen3 MoE layer's experts to an approved storage grant.
 
         Exiting stops the model worker. Open a new local session to resume.
@@ -220,7 +273,7 @@ class LocalModel:
         if not isinstance(lease, Lease) or lease.terms.workload != "blocks":
             raise RamoError("Select an approved application memory grant.")
         _integer(layer, 0, 255)
-        storage = self._storage = ExpertStorage(lease)
+        storage = self._storage = ExpertStorage(lease, cache_mib, prefetch)
         try:
             start = time.perf_counter()
             self._run("attach", layer=layer)
@@ -230,3 +283,30 @@ class LocalModel:
             self.close()
             self._storage = None
             storage._release()
+
+    @contextmanager
+    def remote_experts(self, lease: Lease, *, layer: int, share_weights=False, share_activations=False):
+        """Delegate one Qwen3 feed-forward layer. The peer sees sensitive model inputs."""
+        self._check()
+        if (self._backend != "mlx" or self._storage is not None
+                or share_weights is not True or share_activations is not True):
+            raise RamoError("Explicitly allow sharing both MLX weights and activations.")
+        if not isinstance(lease, Lease) or lease.terms.workload != "qwen":
+            raise RamoError("Select an approved Qwen compute grant.")
+        _integer(layer, 0, 255)
+        storage = self._storage = RemoteExperts(lease)
+        try:
+            start = time.perf_counter()
+            self._run("remote", layer=layer)
+            storage.upload_ms = (time.perf_counter() - start) * 1000
+            yield storage
+        except BaseException:
+            # Never retry a partial transfer or replay a failed model call.
+            if storage._layout is not None:
+                lease.close()
+            raise
+        else:
+            storage._release()
+        finally:
+            self.close()
+            self._storage = None

@@ -3,6 +3,7 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	Environment string   `json:"environment,omitempty"` // Local approval only.
 	Goal        string   `json:"goal,omitempty"`
 	Workload    string   `json:"workload"`
 	Adaptive    bool     `json:"adaptive"`
@@ -80,6 +81,9 @@ type sessionView struct {
 	Result      string        `json:"result"`
 }
 type packet struct {
+	Model    bool          `json:"model,omitempty"`
+	Cpu      bool          `json:"cpu,omitempty"`
+	Gpu      bool          `json:"gpu,omitempty"`
 	Hardware *peerHardware `json:"hardware,omitempty"`
 	Workload string        `json:"workload"`
 	Adaptive bool          `json:"adaptive"`

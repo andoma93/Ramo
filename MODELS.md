@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.6.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. The provider holds bytes. The requesting Mac runs the router, attention, expert computation and sampling. No runtime, model, credentials or cloud account are needed on the lender beyond the regular desktop app.
+Ramo 0.7.0 can generate text with a local checkpoint on a Mac. Its Python client can also borrow memory for one layer of a trained mixture-of-experts model. A storage provider only needs the Ramo app. In a separate compute experiment, an Apple silicon provider with MLX runs one bank of trained experts. The requester always runs attention, routing and sampling. The data connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.6.0/ramo_sdk-0.6.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.7.0/ramo_sdk-0.7.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.6.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.7.0-py3-none-any.whl[mlx]'
 ```
 
 **CPU with llama.cpp** accepts a single GGUF v2 or v3 file. Use a CPU build. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.6.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.6.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.7.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The separate worker process runs with the same OS privileges. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -46,11 +46,54 @@ ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
   --cpu --gpu --stream-experts --max-tokens 8 --expert-layer 0 --share-weights
 ```
 
-The layer number is zero-based. Choose a resident expert layer. A single bank must fit in one grant. Each of up to 256 experts may occupy up to 16 MiB. The client packs the three projections and their quantization parameters without changing precision. It stores one SHA-256 digest per expert locally. Before using any returned record it checks the exact length and digest. During a forward pass the client reads each distinct routed expert once, preserving the original router slot order. No expert cache persists between passes.
+The layer number is zero-based. Choose a resident expert layer. A single bank must fit in one grant. Each of up to 256 experts may occupy up to 16 MiB. The client packs the three projections and their quantization parameters without changing precision. It stores one SHA-256 digest per expert locally. Before using any returned record it checks the exact length and digest. During a forward pass the client reads each distinct routed expert once, preserving the original router slot order. By default the requester reads these records again on each pass.
 
 The bank starts on the requester. The experiment measures steady-state placement after uploading it. It cannot yet admit a model solely because another computer has more free memory. MLX-LM may evaluate one extra token ahead, so traffic includes that work. See the [API](sdk/README.md#generate-locally) for token-ID inputs and direct lease control.
 
+### Cache and predictive reads
+
+To try the same generation several times on one storage grant, add `--cache-mib 192 --repetitions 6`. The first run populates the cache. Use `--resident-layers 10` together with `--stream-experts` to keep the first 10 banks resident before moving layer zero. This option leaves the other 38 layers in a 48-layer model backed by local files. All layers still participate.
+
+The 0–512 MiB cache budget covers retained expert bytes. Staging, Python objects, the predictor table and MLX buffers use additional memory. The cache ages demand counts and uses least recent demand to break ties. It checks the grant even for hits. Calling `storage.configure(cache_mib=64, prefetch=2)` inside a storage context drops the old cache and history without uploading the bank again. Cache counters restart while transfer counters remain cumulative.
+
+Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns from previous active sets, never changing which experts the model selects. It requires three observations per contributing source and at least 75% pooled support. It avoids evicting reused or currently active records and pauses for eight steps after a wrong prediction. Outstanding or wasted speculative reads cannot exceed one per eight demand misses. They can still increase wait time. Inspect `prefetched` and `useful` together with total transfer time. Both cache and prediction default to off.
+
+### Compute one bank on a peer
+
+1. Install Ramo 0.7.0 and the MLX environment above on both Apple silicon Macs. Only the requester needs a checkpoint. On the provider, choose the trusted link and enable **Offer memory** with at least 384 MiB. Keep the environment folder ready.
+2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
+3. On the provider, review the Qwen3 request. Click **Choose environment…**, select the virtual environment folder containing `pyvenv.cfg` and `bin/python`, enable the model, CPU and Metal checkboxes, and choose **Allow once**. Use **Revoke** to end the grant early.
+
+```sh
+ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
+  --cpu --gpu --stream-experts --resident-layers 10 --max-tokens 8 \
+  --expert-layer 0 --share-weights --remote-compute --share-activations --repetitions 3
+```
+
+The requester sends a bank of affine 4-bit MLX projections once, then BF16 activations, selected expert IDs and normalized routing weights for up to 32 rows per call. The provider returns a weighted BF16 result. For Qwen3-30B-A3B this means 324 MiB once, then 4,120 bytes out and 4,096 bytes back per row, excluding framing and TLS. The only other supported layout is the tiny test fixture. Cache options apply to storage only.
+
+**Trust both computers.** Activations can expose prompt details. A provider can inspect weights and inputs and could return plausible but incorrect answers. The client checks dimensions and finite values and compares greedy IDs in the CLI experiment. Such checks cannot certify arbitrary computations. The grant counts the logical bank size. Keep extra memory free for Python, Metal and temporary buffers. The worker runs with the provider’s user privileges. Ramo never requests a Python path from the network and never transfers executable code.
+
 ## Measurements
+
+### Two Macs over Wi-Fi
+
+A 24 GB M5 ran all 48 layers of `mlx-community/Qwen3-30B-A3B-4bit` with MLX 0.33.0 and MLX-LM 0.32.2. The M2 Pro with 16 GB supplied a 384 MiB storage grant. The requester used the development SDK with the 0.6.0 storage agent. An earlier run with 24 resident expert layers stopped under memory pressure. All comparisons use the same initial 10-layer resident configuration and 38 locally mapped banks. The storage modes replace bank zero with peer storage. Its one-time 324 MiB upload took 62.52 s and is excluded from generation times.
+
+The first input was `The capital of Italy is`. The second was `The largest ocean on Earth is`. Each completion used eight generated tokens and fresh KV state. Every compared token ID matched the corresponding local reference. Warm rows report medians of five repetitions. Other rows are individual observations. Decode excludes waiting for the first token. Total time includes that wait.
+
+| Mode | Prompt | Read from peer | First token | Decode tokens/s | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M5 local, warm | First | 0 | 388 ms | 15.60 | 845 ms |
+| Storage, no cache | First | 253.13 MiB | 26.24 s | 0.21 | 59.22 s |
+| 192 MiB cache, cold | First | 139.22 MiB | 20.69 s | 0.51 | 34.50 s |
+| 192 MiB cache, warm | First | 0 | 407 ms | 15.23 | 869 ms |
+| M5 local, single run | Second | 0 | 874 ms | 7.74 | 1.78 s |
+| 192 MiB cache after first prompt | Second | 35.44 MiB | 3.99 s | 1.22 | 9.74 s |
+
+A repeated prompt fit in 55 expert records. The next input missed on 14 more. This small, sequential experiment shows the cost of changing the working set. It gives no evidence of a speedup over the M5 alone. OS file caching, other activity and Wi-Fi conditions were uncontrolled. The local baseline used the same memory settings and may be slower than a machine with more resident layers.
+
+### Earlier storage baseline on one Mac (0.6.0)
 
 The test uses one Apple M5 with 24 GB, MLX 0.33.0 and MLX-LM 0.32.2. The checkpoint is `mlx-community/Qwen3-30B-A3B-4bit`, revision `d388dead1515f5e085ef7a0431dd8fadf0886c57`. All 48 layers participate. In both modes the final 24 expert banks use local disk streaming. A fully resident load triggered memory pressure on this Mac and was stopped. The local baseline below measures this lower-memory configuration.
 
@@ -80,4 +123,4 @@ cd agent
 RAMO_TEST_METAL=1 go test -count=1 -run '^TestTrainedExpertStorage$' -v -timeout 11m .
 ```
 
-For an offline functional check with small generated weights, create a new model with [fixture.py](backends/fixture.py) and select it instead. Its timing and output have no relevance to language model quality.
+Set `RAMO_TEST_PLAN` to `storage` (default), `cache` (64 MiB), `prefetch` (64 MiB, up to two predictions), or `remote` (MLX computation). Use `RAMO_TEST_RESIDENT_LAYERS=10` to repeat the smaller memory configuration with the full checkpoint. Leave that variable unset for the tiny fixture. The test compares ten timed runs after a warm-up, checks a second prompt separately and verifies release on both ends.\n\nFor an offline functional check with small generated weights, create a new model with [fixture.py](backends/fixture.py) and select it instead. Its timing and output have no relevance to language model quality.

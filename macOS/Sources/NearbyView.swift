@@ -36,9 +36,10 @@ struct NearbyView: View {
                             }
                         }
                         Spacer()
-                        if model.pending != nil {
-                            Button("Pending") { model.reviewPending() }
-                                .buttonStyle(.borderedProminent)
+                        if let pending = model.pending {
+                            Button("Pending · \(pending.remaining) sec") { model.reviewPending() }
+                                .monospacedDigit().buttonStyle(.borderedProminent)
+                                .help("Jump to the incoming request")
                         }
                         Button { panel = .request(nil) } label: {
                             Label("Enter address…", systemImage: "plus")
@@ -137,7 +138,7 @@ struct NearbyView: View {
                                 VStack(alignment: .leading, spacing: 14) {
                                     Label("This Mac", systemImage: "desktopcomputer").font(.headline)
                                     HardwareRows(hardware: hardware, local: true)
-                                    Text("Local MLX runs require Metal approval. CPU and GPU names stay on this Mac.")
+                                    Text("MLX runs require Metal approval. CPU and GPU names stay on this Mac.")
                                         .font(.callout).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }

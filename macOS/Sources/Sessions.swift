@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct HardwareRows: View {
@@ -132,12 +133,67 @@ private struct ComputeChecks: View {
 }
 
 @MainActor
+private struct QwenChecks: View {
+    @ObservedObject var model: DiscoveryModel
+    let session: Session
+    @Binding var environment: URL?
+    @Binding var permissions: ComputeConsent
+    @State private var chooser: NSOpenPanel?
+    @State private var invalidFolder = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Select a trusted local Python environment with Ramo SDK 0.7.0 and MLX. The folder path stays on this Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Button("Choose environment…", action: choose)
+                if let environment {
+                    Text(verbatim: environment.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        .help(environment.path)
+                }
+            }
+            if invalidFolder {
+                Text("Choose a local folder with pyvenv.cfg and executable bin/python.")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Run uploaded Qwen3 4-bit MLX experts", isOn: $permissions.model)
+                HStack(spacing: 20) {
+                    Toggle("Allow CPU", isOn: $permissions.cpu)
+                    Toggle("Allow Metal GPU", isOn: $permissions.gpu)
+                }
+            }
+            .toggleStyle(.checkbox).disabled(environment == nil)
+        }
+        .disabled(!session.matches(model.pending))
+        .onChange(of: model.pending?.reviewKey) { _, key in
+            if key != session.reviewKey { chooser?.cancel(nil) }
+        }
+        .onDisappear { chooser?.cancel(nil) }
+    }
+
+    private func choose() {
+        guard session.matches(model.pending), let window = NSApp.keyWindow, chooser == nil else { return }
+        let panel = LocalModelRunner.selectionPanel(environment: true, folder: true)
+        chooser = panel
+        panel.beginSheetModal(for: window) { response in
+            chooser = nil
+            guard response == .OK, session.matches(model.pending), let url = panel.url else { return }
+            permissions = ComputeConsent()
+            invalidFolder = LocalModelRunner.interpreter(in: url) == nil
+            environment = invalidFolder ? nil : url
+        }
+    }
+}
+
+@MainActor
 struct SessionCard: View {
     @ObservedObject var model: DiscoveryModel
     let session: Session
     let incoming: Bool
     @State private var compared = false
     @State private var permissions = ComputeConsent()
+    @State private var environment: URL?
     @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
     @State private var mib: String
@@ -158,7 +214,8 @@ struct SessionCard: View {
         switch session.state {
         case "pending": "Pending · Incoming request"
         case "verify": "Review this computer"
-        case "waiting": incoming ? "Waiting for acceptance" : "Waiting for approval"
+        case "waiting": incoming ? (session.workload == .qwen ? "Preparing session" : "Waiting for acceptance") :
+                                   "Waiting for approval"
         case "offer": incoming ? "Waiting for acceptance" : "Review reduced offer"
         case "active", "testing": incoming ? "Sharing now" : "Borrowing now"
         default: "Connecting…"
@@ -186,7 +243,9 @@ struct SessionCard: View {
                 Fingerprint(title: "This Mac", value: model.snapshot?.fingerprint ?? "")
                 Fingerprint(title: "Other computer", value: session.fingerprint)
                 if verify || pending {
-                    Text("Open Fingerprint & devices on the other computer. Match every group in Other computer above to its own fingerprint.")
+                    Text(session.workload.desktopRequestable ?
+                         "Open Fingerprint & devices on the other computer. Match every group in Other computer above to its own fingerprint." :
+                         "Match every group in Other computer above to the requester’s full fingerprint on their screen.")
                         .font(.callout).foregroundStyle(.secondary)
                     Toggle("I compared the full fingerprint on both screens.", isOn: $compared)
                         .toggleStyle(.checkbox)
@@ -212,7 +271,10 @@ struct SessionCard: View {
                 if let metrics = session.metrics, !metrics.isEmpty {
                     MeasuredLinks(model: model, metrics: metrics)
                 }
-                if session.workload == .moe {
+                if session.workload == .qwen {
+                    Text("\(session.used.formatted()) bytes of weights reserved · \(session.mib) MiB grant plus Python and MLX overhead")
+                        .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                } else if session.workload == .moe {
                     Text("\(session.mib) MiB compute budget. Process overhead can use additional memory.")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
@@ -220,7 +282,8 @@ struct SessionCard: View {
                         .monospacedDigit().font(.callout)
                 }
                 if session.state == "testing" {
-                    let task = session.workload == .moe ? "CPU workload" : "Testing memory"
+                    let task = session.workload == .qwen ? "MLX computation" :
+                        (session.workload == .moe ? "CPU workload" : "Testing memory")
                     if session.progress == 0 {
                         ProgressView("\(task) in progress…").controlSize(.small)
                     } else {
@@ -236,11 +299,22 @@ struct SessionCard: View {
                 }
             }
             if pending {
+                if session.workload == .qwen {
+                    if session.adaptive {
+                        Text("Adaptive placement is unavailable. Decline this request.").foregroundStyle(.orange)
+                    } else {
+                        QwenChecks(model: model, session: session, environment: $environment, permissions: $permissions)
+                    }
+                }
                 Label("Approval shares this Mac’s operating system, architecture, memory tier and logical CPU count with the requester.",
                       systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary)
                 Limits(mib: $mib, seconds: $seconds, minMiB: session.workload.minimumMiB,
                        maxMiB: min(session.mib, model.snapshot?.limit ?? 0), maxSeconds: session.seconds)
+                if session.workload == .qwen {
+                    Text("Ramo checks for 256 MiB of headroom above the grant. Python and MLX can use additional memory.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             if (verify && !model.canConfirm(session)) ||
                 (!incoming && session.state == "offer" && !model.canAccept(session)) {
@@ -279,6 +353,15 @@ struct SessionCard: View {
             Label(Workload.blocks.title, systemImage: "shippingbox").fontWeight(.medium)
             Text("An app on the other computer can store, read and release its own data in this grant. Only approve trusted applications.")
                 .font(.callout).foregroundStyle(.secondary)
+        case .qwen:
+            Label(Workload.qwen.title, systemImage: "cpu").fontWeight(.medium)
+            if pending {
+                Text("This Mac runs one bank at a time, up to 324 MiB of weights each. It receives selected expert IDs, scores and activations. These can reveal private information even though the SDK keeps prompt text on the requester’s device.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("CPU and Metal GPU · Uploaded weights and derived inputs")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         case .moe:
             if pending {
                 ComputeChecks(permissions: $permissions, requester: false, adaptive: session.adaptive)
@@ -304,7 +387,7 @@ struct SessionCard: View {
             Spacer()
             if granted {
                 Button(incoming ? "Stop sharing" : "Stop borrowing") { model.close(session) }
-                if !incoming && session.workload != .blocks {
+                if !incoming && session.workload.desktopRequestable {
                     Button(session.workload == .moe ? "Run benchmark" : "Test memory") {
                         model.test(session, repetitions: repetitions)
                     }
@@ -317,11 +400,13 @@ struct SessionCard: View {
                 if pending {
                     Button(reduced ? "Offer less" : "Allow once") {
                         if let amount, let duration {
-                            model.allow(session, mib: amount, seconds: duration, compared: compared, permissions: permissions)
+                            model.allow(session, mib: amount, seconds: duration, compared: compared,
+                                        permissions: permissions, environment: environment)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(amount == nil || duration == nil || mustCompare || model.pending == nil ||
+                    .disabled(amount == nil || duration == nil || mustCompare || !session.matches(model.pending) ||
+                              model.localRunActive || (session.workload == .qwen && environment == nil) ||
                               !permissions.allows(session.workload, adaptive: session.adaptive))
                 } else if verify {
                     Button("Confirm & request") { model.confirm(session, compared: compared) }

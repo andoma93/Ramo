@@ -6,10 +6,10 @@ from .client import (
     Target, Terms, Unavailable,
 )
 
-from .model import ExpertStorage, Generation, LocalModel
+from .model import ExpertStorage, Generation, LocalModel, RemoteExperts
 
 __all__ = [
-    "ExpertStorage", "Generation", "LocalModel",
+    "ExpertStorage", "Generation", "LocalModel", "RemoteExperts",
     "CHUNK", "MIB", "MODEL", "BenchmarkReport", "Block", "Client", "Declined", "Grants", "Lease",
     "Hardware", "LeaseEnded", "Link", "LinkMetric", "ProtocolError", "RamoError", "ScheduleJob",
     "ScheduleReport", "ScheduleWorker", "Target", "Terms", "Unavailable",

@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"time"
+)
+
+const (
+	expertMinMiB = 384
+	expertMarker = 0xa7
+	expertStart  = 30 * time.Second
+	expertStep   = 25 * time.Second
+)
+
+// The fixed bank size is charged in full as soon as initialization succeeds.
+// Runtime, transfer buffers, and accelerator overhead are additional.
+type expertBank struct {
+	size, remaining int
+	width, top      int
+}
+
+// Both agents validate the same transition before sending any bytes to
+// the next hop. The worker validates the numeric tensors and routing IDs.
+// Return the proposed next state and the exact expected reply length.
+func (bank expertBank) plan(body []byte) (expertBank, int, error) {
+	if len(body) == 0 || len(body) > chunk+1 {
+		return bank, 0, errProtocol
+	}
+	switch body[0] {
+	case 1: // Initialize one catalog layout.
+		if len(body) != 2 || bank.size != 0 {
+			return bank, 0, errProtocol
+		}
+		switch body[1] {
+		case 1:
+			bank = expertBank{size: 221184, width: 128, top: 2}
+		case 2:
+			bank = expertBank{size: 339738624, width: 2048, top: 8}
+		default:
+			return bank, 0, errProtocol
+		}
+		bank.remaining = bank.size
+	case 2: // Append exactly the next chunk.
+		n := min(chunk, bank.remaining)
+		if n == 0 || len(body) != 1+n {
+			return bank, 0, errProtocol
+		}
+		bank.remaining -= n
+	case 3: // BF16 activations, byte expert IDs and BF16 router weights.
+		if bank.size == 0 || bank.remaining != 0 || len(body) < 2 {
+			return bank, 0, errProtocol
+		}
+		rows := int(body[1])
+		if rows < 1 || rows > 32 || len(body) != 2+rows*(bank.width*2+3*bank.top) {
+			return bank, 0, errProtocol
+		}
+		return bank, 1 + rows*bank.width*2, nil
+	case 4: // Release the complete bank before loading another.
+		if len(body) != 1 || bank.size == 0 || bank.remaining != 0 {
+			return bank, 0, errProtocol
+		}
+		bank = expertBank{}
+	default:
+		return bank, 0, errProtocol
+	}
+	return bank, 1, nil
+}
+
+func writeExpert(w io.Writer, body []byte) error {
+	if len(body) == 0 || len(body) > chunk+1 {
+		return errProtocol
+	}
+	frame := make([]byte, 5+len(body))
+	frame[0] = expertMarker
+	binary.BigEndian.PutUint32(frame[1:], uint32(len(body)))
+	copy(frame[5:], body)
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// A zero expected length denotes a request. Responses always start with
+// a success marker and must match the request's exact output shape.
+func readExpert(r io.Reader, expected int) ([]byte, error) {
+	var h [5]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(h[1:])
+	if h[0] != expertMarker || n == 0 || n > chunk+1 || (expected != 0 && int(n) != expected) {
+		return nil, errProtocol
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	if expected != 0 && body[0] != 1 {
+		return nil, errProtocol
+	}
+	return body, nil
+}
+
+func spawnExpert(parent context.Context, deadline time.Time, folder string) (*engine, error) {
+	python, ok := expertInterpreter(folder)
+	if !ok {
+		return nil, errWorkload
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, errUnavailable
+	}
+	ctx, stop := context.WithDeadline(parent, deadline)
+	cmd := exec.CommandContext(ctx, python, "-I", "-B", "-m", "ramo._expert_worker")
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + os.TempDir(),
+		"HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1",
+		"TOKENIZERS_PARALLELISM=false", "LANG=en_US.UTF-8"}
+	return superviseEngine(cmd, stop, expertStart)
+}
+
+func (a *agent) startExperts(s *session) {
+	ok := a.startCompute(s)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s.environment = ""
+	if !ok || !a.live(s) || s != a.in {
+		a.endLocked(s, "MLX worker unavailable. No expert bank granted.")
+		return
+	}
+	a.providerReadyLocked(s)
+	a.changed()
+}
+
+func (e *engine) expert(body []byte, expected int) ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Also interrupt a child stalled in a pipe write or waiting for Metal.
+	timer := time.AfterFunc(expertStep, e.cancel)
+	if err := writeExpert(e.in, body); err != nil {
+		timer.Stop()
+		return nil, err
+	}
+	reply, err := readExpert(e.out, expected)
+	if !timer.Stop() {
+		return nil, errUnavailable
+	}
+	return reply, err
+}
+
+func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.live(s) || s.State != "active" || s.Workload != "qwen" || s.Mib < expertMinMiB || s.Adaptive {
+		return expertBank{}, 0, errWorkload
+	}
+	next, n, err := s.bank.plan(body)
+	if next.size > s.Mib*MiB {
+		return expertBank{}, 0, errWorkload
+	}
+	return next, n, err
+}
+
+// Operations are serial per lease. Publish the new accounting only after
+// a successful response and a second check of the original permission.
+func (a *agent) commitExpert(s *session, bank expertBank) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.live(s) {
+		return false
+	}
+	s.bank = bank
+	if s.Used != bank.size {
+		s.Used = bank.size
+		a.changed()
+	}
+	return true
+}
+
+func (a *agent) serveExperts(c net.Conn, s *session) {
+	in := bufio.NewReader(c)
+	for {
+		// The caller may be idle between generations. Once a frame arrives,
+		// limit how long the worker can be held by a partial request.
+		c.SetReadDeadline(s.deadline)
+		if _, err := in.Peek(1); err != nil {
+			return
+		}
+		c.SetReadDeadline(minTime(s.deadline, time.Now().Add(timeout)))
+		body, err := readExpert(in, 0)
+		if err != nil {
+			return
+		}
+		bank, expected, err := a.planExpert(s, body)
+		if err != nil {
+			return
+		}
+		reply, err := s.compute.expert(body, expected)
+		if err != nil || !a.commitExpert(s, bank) {
+			return
+		}
+		c.SetWriteDeadline(minTime(s.deadline, time.Now().Add(timeout)))
+		if writeExpert(c, reply) != nil {
+			return
+		}
+	}
+}
+
+func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
+	bank, expected, err := a.planExpert(s, body)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.ensureData(s); err != nil {
+		return nil, err
+	}
+	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(expertStep+timeout)))
+	if err := writeExpert(s.data, body); err != nil {
+		return nil, err
+	}
+	reply, err := readExpert(s.data, expected)
+	if err != nil {
+		return nil, err
+	}
+	if !a.commitExpert(s, bank) {
+		return nil, errUnavailable
+	}
+	return reply, nil
+}

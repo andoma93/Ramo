@@ -72,6 +72,21 @@ final class LocalModelRunner: ObservableObject {
         return executable
     }
 
+    static func selectionPanel(environment: Bool, folder: Bool) -> NSOpenPanel {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = folder
+        panel.canChooseFiles = !folder
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.canDownloadUbiquitousContents = false
+        panel.resolvesAliases = false
+        if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
+        if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.7.0 installed." :
+            (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
+        return panel
+    }
+
     static func validCheckpoint(_ file: URL, for backend: LocalBackend) -> Bool {
         if backend == .mlx { return local(file, directory: true) }
         return file.pathExtension.lowercased() == "gguf" && local(file, directory: false)
@@ -292,7 +307,7 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Select a trusted Python environment with Ramo SDK 0.6.0 and the matching backend installed. Only open models you trust.")
+            Text("Select a trusted Python environment with Ramo SDK 0.7.0 and the matching backend installed. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -347,17 +362,7 @@ struct LocalModelSheet: View {
 
     private func choose(python: Bool) {
         guard let window = NSApp.keyWindow, chooser == nil, !runner.running else { return }
-        let panel = NSOpenPanel()
-        let folder = python || backend == .mlx
-        panel.canChooseDirectories = folder
-        panel.canChooseFiles = !folder
-        panel.canCreateDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.canDownloadUbiquitousContents = false
-        panel.resolvesAliases = false
-        if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = python ? "Select a trusted Python virtual environment with Ramo installed." :
-            (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
+        let panel = LocalModelRunner.selectionPanel(environment: python, folder: python || backend == .mlx)
         chooser = panel
         panel.beginSheetModal(for: window) { response in
             chooser = nil

@@ -11,9 +11,11 @@ from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
+from ._expert_wire import LAYOUTS, MAX_ROWS
+
 
 class MLXBackend:
-    def __init__(self, path: Path, context: int, stream=False):
+    def __init__(self, path: Path, context: int, stream=False, resident_layers=None):
         if not mx.metal.is_available():
             raise ValueError("Metal unavailable.")
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
@@ -46,7 +48,10 @@ class MLXBackend:
                             raise ValueError("Duplicate expert tensor.")
                         index[name] = (data, 8 + size, info)
             layers = self.model.model.layers
-            for i in range((len(layers) + 1) // 2, len(layers)):
+            resident = (len(layers) + 1) // 2 if resident_layers is None else resident_layers
+            if not 1 <= resident <= len(layers):
+                raise ValueError("Invalid resident layer count.")
+            for i in range(resident, len(layers)):
                 mlp = layers[i].mlp
                 mlp.switch_mlp = _MappedExperts(mlp.switch_mlp, mlp.num_experts, index, i)
             mx.eval(self.model.parameters())
@@ -78,11 +83,18 @@ class MLXBackend:
         if self.files:
             mx.clear_cache()
 
-    def attach(self, layer, upload, fetch):
+    def attach(self, layer, upload, fetch, observe):
         if self.model.model_type != "qwen3_moe":
             raise ValueError("Expected Qwen3 MoE.")
         mlp = self.model.model.layers[layer].mlp
-        mlp.switch_mlp = _PagedExperts(mlp.switch_mlp, mlp.num_experts, upload, fetch)
+        mlp.switch_mlp = _PagedExperts(mlp.switch_mlp, mlp.num_experts, upload, fetch, observe)
+        mx.clear_cache()
+
+    def remote(self, layer, upload, evaluate):
+        if self.model.model_type != "qwen3_moe":
+            raise ValueError("Expected Qwen3 MoE.")
+        block = self.model.model.layers[layer]
+        block.mlp = _RemoteMLP(block.mlp, upload, evaluate)
         mx.clear_cache()
 
     def close(self):
@@ -132,9 +144,10 @@ class _ExpertBank:
 
 
 class _PagedExperts(_ExpertBank):
-    def __init__(self, bank, count, upload, fetch):
+    def __init__(self, bank, count, upload, fetch, observe):
         super().__init__(bank, count)
         self.fetch = fetch
+        self.observe = observe
         upload((self._pack(i) for i in range(count)), count, self.size)
         self._drop()
 
@@ -145,6 +158,8 @@ class _PagedExperts(_ExpertBank):
 
     def _select(self, active):
         records = [self.fetch(int(i), self.size) for i in active]
+        # No acknowledgement. Prefetch can overlap the rest of the forward pass.
+        self.observe(active.tolist())
         for proj, key, start, n, shape, dtype, _ in self.fields:
             raw = b"".join(memoryview(record)[start:start + n] for record in records)
             proj[key] = mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dtype).reshape(len(active), *shape)
@@ -172,3 +187,44 @@ class _MappedExperts(_ExpertBank):
             raw = np.frombuffer(data, np.uint8, count=count * n, offset=offset).reshape(count, n)
             selected = raw if len(active) == count else raw[active]
             proj[key] = mx.array(selected).view(dtype).reshape(len(active), *shape)
+
+
+class _RemoteMLP:
+    """Keep the original router locally and delegate only its weighted expert sum."""
+
+    def __init__(self, mlp, upload, evaluate):
+        if not mlp.norm_topk_prob or mlp.sharding_group is not None:
+            raise ValueError("Expected a single normalized Qwen3 router.")
+        bank = mlp.switch_mlp
+        _ExpertBank(bank, mlp.num_experts)
+        for identifier, layout in LAYOUTS.items():
+            if (layout.count == mlp.num_experts and layout.top == mlp.top_k
+                    and all(bank[name][key].shape == shape and bank[name][key].nbytes == n
+                            for name, key, shape, n in layout.tensors())):
+                break
+        else:
+            raise ValueError("Unsupported expert layout.")
+        self.gate, self.layout, self.evaluate = mlp.gate, layout, evaluate
+        upload(identifier, (memoryview(np.asarray(bank[name][key].view(mx.uint8))).cast("B")
+                            for name, key, _, _ in layout.tensors()))
+
+    def __call__(self, x):
+        if x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != self.layout.width or x.dtype != mx.bfloat16:
+            raise ValueError("Expected a BF16 sequence.")
+        k = self.layout.top
+        probs = mx.softmax(self.gate(x), axis=-1, precise=True)
+        ids = mx.stop_gradient(mx.argpartition(probs, kth=-k, axis=-1)[..., -k:])
+        scores = mx.take_along_axis(probs, ids, axis=-1)
+        scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+        if scores.dtype != mx.bfloat16:
+            raise ValueError("Expected BF16 routing weights.")
+        inputs = np.asarray(x.view(mx.uint16))[0]
+        slots = np.asarray(ids.astype(mx.uint8))[0]
+        weights = np.asarray(scores.view(mx.uint16))[0]
+        results = []
+        for offset in range(0, x.shape[1], MAX_ROWS):
+            section = slice(offset, offset + MAX_ROWS)
+            data = inputs[section].tobytes() + slots[section].tobytes() + weights[section].tobytes()
+            rows = len(inputs[section])
+            results.append(self.evaluate(rows, data, rows * self.layout.width * 2))
+        return mx.array(np.frombuffer(b"".join(results), dtype=np.uint16)).view(mx.bfloat16).reshape(x.shape)

@@ -165,40 +165,106 @@ def _demo(client, args):
             return 0 if success and (args.partial or success == len(targets)) else 1
 
 
-def _generate(args):
-    share = args.expert_layer is not None
-    if args.share_weights != share or (share and args.backend != "mlx"):
-        raise ValueError("Expert storage requires --backend mlx, --expert-layer and --share-weights.")
-    if not share and (args.link or args.manual):
-        raise ValueError("Network selection requires explicit expert storage.")
-    if share and (len(args.manual or []) > 1 or not 0 <= args.expert_layer <= 255):
+def _expert_terms(args):
+    """Validate all modes and permissions before loading a model or starting an agent."""
+    sharing = args.expert_layer is not None
+    if args.backend == "mlx" and not args.gpu:
+        raise ValueError("MLX requires --cpu and --gpu.")
+    if args.backend == "llama" and (args.gpu or args.stream_experts):
+        raise ValueError("The GGUF backend supports local CPU execution only.")
+    if args.resident_layers is not None:
+        if not args.stream_experts or not 1 <= args.resident_layers <= 255:
+            raise ValueError("--resident-layers requires --stream-experts and a count from 1 to 255.")
+        if sharing and args.expert_layer >= args.resident_layers:
+            raise ValueError("Select an --expert-layer below the number of resident layers.")
+    if not 1 <= args.max_tokens <= 1024 or not 1 <= args.repetitions <= 10:
+        raise ValueError("Select 1 to 1024 output tokens and 1 to 10 repetitions.")
+    if args.share_weights != sharing or (sharing and args.backend != "mlx"):
+        raise ValueError("Sharing experts requires --backend mlx, --expert-layer and --share-weights.")
+    if args.remote_compute != args.share_activations or (args.remote_compute and not sharing):
+        raise ValueError("Remote execution requires --expert-layer, --share-weights, "
+                         "--remote-compute and --share-activations.")
+    if (args.cache_mib is not None or args.prefetch is not None) and (not sharing or args.remote_compute):
+        raise ValueError("--cache-mib and --prefetch apply only to peer storage with local computation.")
+    if not 0 <= (args.cache_mib or 0) <= 512 or not 0 <= (args.prefetch or 0) <= 4:
+        raise ValueError("Select 0 to 512 MiB of local cache and 0 to 4 prefetched records per step.")
+    if args.prefetch and not args.cache_mib:
+        raise ValueError("--prefetch requires a positive --cache-mib budget.")
+    if not sharing:
+        if args.link or args.manual or args.mib is not None:
+            raise ValueError("Network selection and provider limits require explicit expert sharing.")
+        return None
+    if len(args.manual or []) > 1 or not 0 <= args.expert_layer <= 255:
         raise ValueError("Select exactly one provider and one valid expert layer.")
-    if not 1 <= args.max_tokens <= 1024:
-        raise ValueError("Select 1 to 1024 output tokens.")
+    mib = args.mib if args.mib is not None else 384
+    if args.remote_compute:
+        if not 384 <= mib <= 1024:
+            raise ValueError("Remote computation requires 384 to 1024 MiB.")
+        return Terms(mib, 600, workload="qwen", model=True, cpu=True, gpu=True)
+    return Terms(mib, 600)
+
+
+def _approve_experts(args, terms):
+    print(f"One provider  •  {terms.mib} MiB  •  {terms.seconds} s  •  {args.repetitions} run(s)")
+    print("The provider can inspect expert weights and access patterns. Only send weights you may share.")
+    if args.remote_compute:
+        print("Remote Qwen3 computation also sends activations that can reveal prompt information.")
+    else:
+        print(f"Local computation  •  {args.cache_mib or 0} MiB cache  •  "
+              f"up to {args.prefetch or 0} speculative reads per step")
+    if not _yes(f"Share layer {args.expert_layer} expert weights with one verified provider?"):
+        raise RamoError("Sharing cancelled.")
+    if args.remote_compute:
+        if not _yes("Share this layer's activations with that provider?"):
+            raise RamoError("Activation sharing cancelled.")
+        if not _yes("Request Qwen3 expert computation on that provider's CPU and GPU?"):
+            raise RamoError("Remote computation cancelled.")
+
+
+def _generate(args):
+    terms = _expert_terms(args)
     prompt = input("Local completion prompt: ")
     with LocalModel(args.backend, args.model, cpu=args.cpu, gpu=args.gpu,
-                    stream=args.stream_experts, timeout=args.timeout) as model:
-        baseline = model.generate(prompt, max_tokens=args.max_tokens)
-        print(json.dumps({"local": vars(baseline), "load_ms": model.load_ms}))
-        if not share:
+                    stream=args.stream_experts, resident_layers=args.resident_layers, timeout=args.timeout) as model:
+        baseline_ids = None
+        for repetition in range(1, args.repetitions + 1):
+            baseline = model.generate(prompt, max_tokens=args.max_tokens)
+            print(json.dumps({"local": vars(baseline), "load_ms": model.load_ms, "repetition": repetition}))
+            if terms and (not baseline.token_ids or
+                          (baseline_ids is not None and baseline_ids != baseline.token_ids)):
+                raise RamoError("Missing or inconsistent local token IDs. Comparison cancelled.")
+            baseline_ids = baseline.token_ids
+        if terms is None:
             return 0
-        print("The provider can inspect the selected layer's weights and access pattern.")
-        print("The local computer runs the entire model. Transfers can be slower than local generation.")
-        if not _yes(f"Share layer {args.expert_layer} expert weights with one verified provider?"):
-            raise RamoError("Sharing cancelled.")
+        _approve_experts(args, terms)
         with Client(args.agent) as client:
             for link in client.links:
                 print(f"{_safe(link.id)}  •  {_safe(link.title)}")
             target, = _targets(client, args)
-            lease = client.request(target, Terms(args.mib, 600), verify=verify, accept=accept)
-            with model.experts(lease, layer=args.expert_layer, share_weights=True) as storage:
-                result = model.generate(prompt, max_tokens=args.max_tokens)
-                if not result.token_ids or baseline.token_ids != result.token_ids:
-                    raise RamoError("Missing or different token IDs. Comparison failed.")
-                print(json.dumps({"peer_storage": vars(result), "identical_ids": True,
-                                  "uploaded_bytes": storage.bytes_written, "read_bytes": storage.bytes_read,
-                                  "upload_ms": storage.upload_ms, "read_ms": storage.read_ms}))
-            if lease.status()["used"] != 0:
+            lease = client.request(target, terms, verify=verify, accept=accept)
+            if args.remote_compute:
+                attachment = model.remote_experts(lease, layer=args.expert_layer, share_weights=True,
+                                                  share_activations=True)
+            else:
+                attachment = model.experts(lease, layer=args.expert_layer, share_weights=True,
+                                           cache_mib=args.cache_mib or 0, prefetch=args.prefetch or 0)
+            print("Generation timings are per run. Transfer and cache counters are cumulative.")
+            with attachment as storage:
+                for repetition in range(1, args.repetitions + 1):
+                    result = model.generate(prompt, max_tokens=args.max_tokens)
+                    if result.token_ids != baseline_ids:
+                        raise RamoError("Missing or different token IDs. Comparison failed.")
+                    report = dict(repetition=repetition, identical_ids=True, uploaded_bytes=storage.bytes_written,
+                                  upload_ms=storage.upload_ms)
+                    if args.remote_compute:
+                        report.update(remote_compute=vars(result), sent_bytes=storage.sent_bytes,
+                                      received_bytes=storage.received_bytes, calls=storage.calls,
+                                      compute_ms=storage.compute_ms)
+                    else:
+                        report.update(peer_storage=vars(result), read_bytes=storage.bytes_read,
+                                      read_ms=storage.read_ms, cache=storage.stats())
+                    print(json.dumps(report))
+            if not args.remote_compute and lease.status()["used"] != 0:
                 raise RamoError("The provider did not confirm release.")
     return 0
 
@@ -207,19 +273,27 @@ def main():
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
     commands = parser.add_subparsers(dest="command", required=True)
-    generate = commands.add_parser("generate", help="Use a trusted local model with an optional expert storage grant")
+    generate = commands.add_parser("generate", allow_abbrev=False,
+                                   help="Generate locally or compare one approved Qwen3 MoE layer on a peer")
     generate.add_argument("--backend", choices=("mlx", "llama"), required=True)
     generate.add_argument("--model", required=True, help="Local MLX directory or single GGUF file")
     generate.add_argument("--cpu", action="store_true", required=True, help="Allow local CPU use")
     generate.add_argument("--gpu", action="store_true", help="Allow local Metal use for MLX")
-    generate.add_argument("--stream-experts", action="store_true", help="Read the last half of Qwen3 MoE experts from disk")
+    generate.add_argument("--stream-experts", action="store_true", help="Stream later Qwen3 MoE expert banks from disk")
+    generate.add_argument("--resident-layers", type=int, metavar="N",
+                          help="With --stream-experts, keep the first N expert banks in memory (1 to 255, default half rounded up)")
     generate.add_argument("--max-tokens", type=int, default=32)
+    generate.add_argument("--repetitions", type=int, default=1, help="Runs per mode, 1 to 10 (default 1)")
     generate.add_argument("--timeout", type=int, default=180, help="Per-operation timeout in seconds")
-    generate.add_argument("--expert-layer", type=int, help="Store this zero-based expert bank on a peer")
+    generate.add_argument("--expert-layer", type=int, help="Share one zero-based Qwen3 MoE layer")
     generate.add_argument("--share-weights", action="store_true", help="Allow that peer to receive expert weights")
+    generate.add_argument("--cache-mib", type=int, help="Local expert cache for peer storage, 0 to 512 MiB (default 0)")
+    generate.add_argument("--prefetch", type=int, help="Speculative reads per step, 0 to 4 (default 0, requires cache)")
+    generate.add_argument("--remote-compute", action="store_true", help="Request CPU and GPU use on the provider")
+    generate.add_argument("--share-activations", action="store_true", help="Allow that provider to receive activations")
     generate.add_argument("--link", action="append", help="Trusted interface ID, repeatable")
     generate.add_argument("--manual", action="append", nargs=3, metavar=("LINK", "IP", "PORT"))
-    generate.add_argument("--mib", type=int, default=384)
+    generate.add_argument("--mib", type=int, help="Requested provider limit in MiB (default 384)")
     generate.set_defaults(providers=1, wait=3)
     commands.add_parser("info", help="Show local hardware and links without browsing")
     local = commands.add_parser("local", help="Run the fixed model locally after consent")

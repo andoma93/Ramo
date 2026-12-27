@@ -229,7 +229,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private func validRequest(_ mib: Int, _ seconds: Int, _ workload: Workload, _ permissions: ComputeConsent) -> Bool {
-        canRequest && workload != .blocks && (workload.minimumMiB...1024).contains(mib) &&
+        canRequest && workload.desktopRequestable && (workload.minimumMiB...1024).contains(mib) &&
         (1...600).contains(seconds) && permissions.allows(workload, adaptive: permissions.adaptive)
     }
 
@@ -279,7 +279,8 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func canConfirm(_ session: Session) -> Bool {
-        session.state == "verify" && currentProvider(session) && reviews[session.id]?.session.matches(session) == true
+        session.workload.desktopRequestable && session.state == "verify" &&
+        currentProvider(session) && reviews[session.id]?.session.matches(session) == true
     }
 
     func confirm(_ session: Session, compared: Bool) {
@@ -291,21 +292,29 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func allow(_ session: Session, mib: Int, seconds: Int, compared: Bool,
-               permissions: ComputeConsent = ComputeConsent()) {
-        guard offering, let snapshot, session.matches(pending), consent(session, compared: compared),
+               permissions: ComputeConsent = ComputeConsent(), environment: URL? = nil) {
+        guard offering, !localRunActive, let snapshot, session.matches(pending),
               permissions.allows(session.workload, adaptive: session.adaptive),
               mib >= session.workload.minimumMiB, mib <= min(1024, snapshot.limit, session.mib),
               seconds > 0, seconds <= min(600, session.seconds) else { return }
+        if session.workload == .qwen {
+            guard let environment, LocalModelRunner.interpreter(in: environment) != nil else {
+                message = "Choose a trusted local Python environment with Ramo and MLX installed."
+                return
+            }
+        } else if environment != nil { return }
+        guard consent(session, compared: compared) else { return }
         guard availableMiB() >= mib + 256 else {
-            message = "Insufficient available memory. Reduce the grant or free memory. Ramo keeps 256 MiB in reserve."
+            message = "Free memory or reduce the grant. Approval requires 256 MiB of headroom."
             return
         }
         send(AgentCommand(op: "allow", id: session.id, mib: mib, seconds: seconds, workload: session.workload,
-                          cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive))
+                          cpu: permissions.cpu, model: permissions.model, adaptive: permissions.adaptive,
+                          gpu: session.workload == .qwen ? permissions.gpu : nil, environment: environment?.path))
     }
 
     func canAccept(_ session: Session) -> Bool {
-        guard ready, session.state == "offer", currentProvider(session),
+        guard ready, session.workload.desktopRequestable, session.state == "offer", currentProvider(session),
               let review = reviews[session.id] else { return false }
         return review.confirmed && review.covers(session)
     }
@@ -317,7 +326,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     func test(_ session: Session, repetitions: Int = 3) {
-        guard session.state == "active", currentProvider(session), session.workload != .blocks,
+        guard session.state == "active", currentProvider(session), session.workload.desktopRequestable,
               (1...20).contains(repetitions), let review = reviews[session.id], review.confirmed,
               review.covers(session), consent(session, compared: true) else { return }
         send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? repetitions : nil))

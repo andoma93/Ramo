@@ -29,24 +29,34 @@ func validWork(work string, adaptive bool, mib int) bool {
 		return !adaptive
 	case "moe":
 		return mib >= inference.MinMiB
+	case "qwen":
+		return !adaptive && mib >= expertMinMiB
 	}
 	return false
 }
 func (c command) permits(work string, adaptive bool, mib int) bool {
-	return !c.Gpu && work == c.Workload && adaptive == c.Adaptive && validWork(work, adaptive, mib) &&
-		c.Cpu == (work == "moe") && c.Model == (work == "moe")
+	compute := work == "moe" || work == "qwen"
+	return work == c.Workload && adaptive == c.Adaptive && validWork(work, adaptive, mib) &&
+		c.Cpu == compute && c.Model == compute && c.Gpu == (work == "qwen")
 }
 func revision(work string) string {
+	if work == "qwen" {
+		return "qwen3-mlx-q4-v1"
+	}
 	if work == "moe" {
 		return inference.Model + "/" + inference.Revision
 	}
 	return ""
 }
 func (p packet) validWorkload() bool {
-	return validWork(p.Workload, p.Adaptive, p.Mib) && p.Revision == revision(p.Workload)
+	qwen := p.Workload == "qwen"
+	return validWork(p.Workload, p.Adaptive, p.Mib) && p.Revision == revision(p.Workload) &&
+		p.Model == qwen && p.Cpu == qwen && p.Gpu == qwen
 }
 func (s *session) terms(op string) packet {
-	return packet{Op: op, Mib: s.Mib, Seconds: s.Seconds, Workload: s.Workload, Adaptive: s.Adaptive, Revision: revision(s.Workload)}
+	qwen := s.Workload == "qwen"
+	return packet{Op: op, Mib: s.Mib, Seconds: s.Seconds, Workload: s.Workload, Adaptive: s.Adaptive,
+		Revision: revision(s.Workload), Model: qwen, Cpu: qwen, Gpu: qwen}
 }
 
 func strictJSON(data []byte, v any) error {
@@ -147,6 +157,10 @@ func spawnEngine(parent context.Context, deadline time.Time, adaptive bool) (*en
 	}
 	ctx, stop := context.WithDeadline(parent, deadline)
 	cmd := exec.CommandContext(ctx, binaryPath, "--inference-worker", mode)
+	return superviseEngine(cmd, stop, 5*time.Second)
+}
+
+func superviseEngine(cmd *exec.Cmd, stop context.CancelFunc, startup time.Duration) (*engine, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		stop()
@@ -170,7 +184,7 @@ func spawnEngine(parent context.Context, deadline time.Time, adaptive bool) (*en
 	}
 	e := &engine{in: input, out: r, cancel: stop, done: make(chan struct{})}
 	go func() { cmd.Wait(); r.Close(); stop(); close(e.done) }()
-	timer := time.AfterFunc(5*time.Second, stop)
+	timer := time.AfterFunc(startup, stop)
 	var ready [1]byte
 	_, err = io.ReadFull(r, ready[:])
 	if !timer.Stop() || err != nil || ready[0] != 1 {
@@ -191,7 +205,13 @@ func (e *engine) call(in inference.Input) (inference.Output, error) {
 }
 
 func (a *agent) startCompute(s *session) bool {
-	engine, err := spawnEngine(s.ctx, s.deadline, s.Adaptive)
+	var engine *engine
+	var err error
+	if s.Workload == "qwen" {
+		engine, err = spawnExpert(s.ctx, s.deadline, s.environment)
+	} else {
+		engine, err = spawnEngine(s.ctx, s.deadline, s.Adaptive)
+	}
 	if err != nil {
 		return false
 	}

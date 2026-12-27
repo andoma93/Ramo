@@ -55,14 +55,24 @@ enum Workload: String, Codable {
     case memory = ""
     case blocks
     case moe
+    case qwen
 
-    var minimumMiB: Int { self == .moe ? 16 : 1 }
+    var desktopRequestable: Bool { self == .memory || self == .moe }
+
+    var minimumMiB: Int {
+        switch self {
+        case .memory, .blocks: 1
+        case .moe: 16
+        case .qwen: 384
+        }
+    }
 
     var title: String {
         switch self {
         case .memory: "Synthetic memory test"
         case .blocks: "Application data · SDK"
         case .moe: "Ramo Mini MoE v1"
+        case .qwen: "Qwen3 · 4-bit MLX expert bank"
         }
     }
 
@@ -71,6 +81,7 @@ enum Workload: String, Codable {
         case .memory: "Memory request"
         case .blocks: "Application data storage request"
         case .moe: "CPU benchmark request"
+        case .qwen: "CPU and Metal GPU request"
         }
     }
 }
@@ -79,10 +90,14 @@ struct ComputeConsent: Equatable {
     var cpu = false
     var model = false
     var adaptive = false
+    var gpu = false
 
     func allows(_ workload: Workload, adaptive: Bool) -> Bool {
-        guard workload == .moe else { return self == ComputeConsent() && !adaptive }
-        return cpu && model && self.adaptive == adaptive
+        switch workload {
+        case .memory, .blocks: self == ComputeConsent() && !adaptive
+        case .moe: cpu && model && !gpu && self.adaptive == adaptive
+        case .qwen: cpu && model && gpu && !self.adaptive && !adaptive
+        }
     }
 }
 
@@ -123,6 +138,8 @@ struct Session: Decodable, Identifiable {
         case .moe:
             return adaptive ? "A synthetic CPU benchmark requests adaptive placement and \(terms)." :
                               "A synthetic CPU benchmark requests \(terms)."
+        case .qwen:
+            return "An app wants to run uploaded Qwen3 experts on this Mac using \(terms). Review before allowing."
         }
     }
 }
@@ -163,6 +180,9 @@ struct AgentCommand: Encodable {
     var adaptive: Bool?
     var repetitions: Int?
     var goal: ScheduleGoal?
+    // Only a local Qwen approval carries a GPU decision and interpreter folder.
+    var gpu: Bool?
+    var environment: String?
 }
 
 @MainActor

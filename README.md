@@ -4,7 +4,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.6.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and physical multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.7.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -15,13 +15,14 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 - **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
 - **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU. No model or Python runtime is bundled.
-- **Test trained expert storage.** The SDK can use a separate memory grant for the experts of one Qwen3 MoE layer. Only the requester runs the model. In the [same-host comparison](MODELS.md#measurements), reading the weights through a peer slowed generation.
+- **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. The last option needs a separate grant and an MLX environment on both Macs. Activations can disclose prompt information.
+- **See the [two-Mac Wi-Fi test](MODELS.md#two-macs-over-wi-fi).** A warm cache nearly matched local decode on the repeated prompt. Moving to a different prompt required new network reads and slowed generation.
 
 [Mac app](#mac-app) · [Updates](#updates) · [Run locally](#run-locally) · [Desktop demo](#desktop-demo) · [Architecture](#architecture) · [Discovery](#discovery) · [Permissions](#permissions) · [Memory](#memory) · [Build plan](#build-plan) · [Benchmarks](#benchmarks) · [Release checklist](#release-checklist) · [First contribution](#first-contribution)
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.6.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.6.0/Ramo-0.6.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.7.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.7.0/Ramo-0.7.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -274,7 +275,7 @@ The context manager releases the block. The agent publishes a block only after t
 
 ## Build plan
 
-Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Run physical tests with internet access disabled and all required software already installed.
+Checked items describe implementation work. Physical validation and performance gates are recorded separately. Steps 1–5 established the original memory demo. Step 6 added Linux and Windows in 0.3.0. Version 0.4.0 added the SDK and the experiments in steps 7–9. Version 0.5.0 implements the scheduling features in steps 10–12. Version 0.6.0 adds local models and trained expert storage in step 13. Version 0.7.0 adds three ways to reduce expert transfer costs in steps 14–16. Run physical tests with internet access disabled and all required software already installed.
 
 ### Step 1 — Prove the permission model locally
 
@@ -375,11 +376,29 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 - [x] Generate text locally using a trusted MLX folder or GGUF file, with explicit CPU and Metal controls, fresh generation state and bounded execution.
 - [x] Use the SDK to store a Qwen3 MoE expert bank in one approved block. Check each selected record against its local digest before computing on the requester. Compare generated IDs and verify release.
 - [x] Test an optional lower-memory path that reads the second half of the expert layers from local files.
-- [ ] Repeat on two physical computers. Evaluate a bounded expert cache, prefetch and provider-side execution under separate permissions. Measure throughput against the fastest suitable local baseline.
+- [x] Run a trained Qwen3 checkpoint with a second Mac holding the first expert bank over Wi-Fi. Compare the output IDs and transfer volume with the same local setup.
+
+### Step 14 — Cache expert records
+
+- [x] Limit local retention to a user-selected number of MiB. Verify each downloaded record against a local digest. Track demand hits, misses, evictions and bytes. Drop records when leaving the attachment.
+- [x] Test cold and warm runs, a change of prompt and a revoked lease with cached data.
+- [ ] Measure longer conversations across several domains, including total process memory and the cost of the initial upload.
+
+### Step 15 — Predict the next expert reads
+
+- [x] Learn only from completed routing decisions. Limit speculation by observed misses, confidence, recent errors and available cache slots. Preserve the actual router choices and compare token IDs.
+- [x] Report speculative reads and how many a later demand used. Keep prediction off by default.
+- [ ] Establish a reproducible gain over the same cache with prediction disabled on held-out workloads.
+
+### Step 16 — Execute a trained expert bank on the provider
+
+- [x] Require explicit permissions for weights, activations, CPU and Metal. Accept one fixed-layout Qwen3 bank at a time. Run the router on the requesting Mac and combine the selected experts on the provider.
+- [x] Compare the returned IDs with local output, account for the full bank and release it. Test the installed MLX worker using two processes on one Mac.
+- [ ] Benchmark remote computation on two Macs over Wi-Fi and Thunderbolt. Compare with the fastest local runtime and a matched Infer Ring run before claiming any speed advantage.
 
 ## Benchmarks
 
-See the [0.6.0 trained model results](MODELS.md#measurements), [0.5.0 scheduler comparison](SCHEDULING.md#same-host-results) and the [0.4.0 expert experiment](BENCHMARKS.md). The table below is a broader evaluation plan. Measure three outcomes separately. **Capacity** asks whether the job fits. **Latency** asks how long one user waits. **Throughput** asks how many requests finish together. More available memory can improve capacity even when one response becomes slower.
+See the [trained model results](MODELS.md#measurements), [0.5.0 scheduler comparison](SCHEDULING.md#same-host-results) and the [0.4.0 expert experiment](BENCHMARKS.md). The table below is a broader evaluation plan. Measure three outcomes separately. **Capacity** asks whether the job fits. **Latency** asks how long one user waits. **Throughput** asks how many requests finish together. More available memory can improve capacity even when one response becomes slower.
 
 For example, the theoretical minimum for sending 2 MiB over a 1 Gbit/s link is about 16.8 ms in one direction before protocol overhead. At 50 tokens per second, the entire time budget is 20 ms per token. This is why running an operation where its data lives is worth testing.
 
