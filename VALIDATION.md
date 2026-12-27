@@ -13,6 +13,10 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 
 ## Version 0.8.0 results
 
+The [source workflow](https://github.com/andoma93/Ramo/actions/runs/52105285479) passed on Apple silicon, Linux x64 and Windows x64. Both portable archives matched their workflow digests. All seven [release files](https://github.com/andoma93/Ramo/releases/tag/v0.8.0) were downloaded again and compared byte for byte. All five package checksums and both Sparkle signatures passed. The 14 Python modules in the public wheel matched the source files.
+
+A temporary copy of 0.7.0 found the public update and installed it using **Install and Relaunch**. It reopened as 0.8.0 build 9 with browsing and offering off. All three executables matched the public ZIP. The updated Mac app accepted a 4 GiB limit and returned to 1 GiB without enabling the network. The Mac app is ad hoc signed and has no Apple notarization. This exercise used the manual update action. Unattended installation on a second Mac remains untested.
+
 The Apple silicon build passed the native Swift tests, 69 Go tests with the race detector, 35 Rust tests, 118 SDK tests with MLX installed and 23 Tk desktop tests. A separate SDK run without MLX ran 112 tests and skipped the optional Metal class. The Swift suite round-tripped every whole MiB value from 1 through 65,536 in both units. The Mac app showed all three risk levels with sharing off. Tests used temporary identities for persistent approval, restart, a second grant, revocation and write failure recovery.
 
 On a single M5 the [resource tests](RESOURCES.md#measurements) include complete 1,280 MiB and 4,096 MiB transfers and a ten-pair comparison of CPU and Metal work. The installed wheel repeated the comparison for three pairs with matching tokens. All three favored concurrent requests. One of eight varied prompts produced different CPU and Metal token IDs. Ramo stopped without ranking that batch. The packaged agent and storage worker also passed a same-host MLX run with a small generated expert bank, a second prompt and a zero-byte release check.
