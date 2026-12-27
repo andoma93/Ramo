@@ -11,6 +11,29 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.16.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.16.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization.
+
+The Windows x64 and Linux x64 [release jobs](https://github.com/andoma93/Ramo/actions/runs/52149319889) passed. Their archives matched the workflow digests. The hosted macOS job was queued at publication. Local Apple silicon checks passed for Swift, 86 Go race tests, 36 Rust tests, 253 SDK tests with Metal and the native helper, 12 benchmark tests, 31 portable desktop tests and a Tk smoke test. The loopback server now returns its error before discarding a bounded amount of rejected input. The Windows job passed the oversized request tests after a connection abort in the initial build.
+
+### Keeping a worker loaded
+
+The [Swift bridge measurements](examples/results/desktop-switching-m5.csv) used the real `LocalModelRunner`, its private pipes and the installed MLX worker on one 24 GiB M5 with simulated idle discovery state. They exercised the same [12 different prompts](SWITCHING.md) and 32 output tokens each, with an adaptive 6,000 MiB ceiling and asynchronous reads in both modes. All 48 responses used a 6,000 MiB budget. Each pair returned identical text per input. The first pair used a retained process first and the second reversed that order. The Swift harness timed each call through receipt of its result, polling every 10 ms. These measurements include startup, generation and delivery. They exclude user interaction, UI drawing, idle time between requests and final session teardown.
+
+| Worker lifetime | First 12 requests | Second 12 requests | Mean time for 12 | Decode tokens/s | Output tokens/s including startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New process per request | 54.30 s | 54.91 s | 54.60 s | 20.10 | 7.03 |
+| One process per series | 24.64 s | 24.69 s | 24.67 s | 24.47 | 15.57 |
+
+Retaining the worker saved 54.8% of the measured wall time. The [backend comparison](SWITCHING.md) isolates decode from startup. Token digests matched per input and output length across 120 short and 24 longer generations. The 35 tokens/s target remains open. No peer participated.
+
+### Adaptive sizing and local API
+
+A separate full-model check lowered the available-memory estimate for the second request while leaving real pressure checks active. The budget went from 1,536 to 768 MiB, stayed at 768 and returned to 1,536 MiB after sustained headroom and evictions. All four 12-token sequences matched. This simulated a change in headroom without deliberately putting the Mac under memory pressure.
+
+The release SDK produced identical text through the desktop worker, four CLI completions and four authenticated local API requests. The CLI and loopback API finished with 51,243 hits, 2,341 misses, a 6,000 MiB active budget and zero resizes. The server reported zero remote layers and shut down after the test.
+
 ## Version 0.15.0 results
 
 The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.15.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac build has an ad hoc signature and no Apple notarization.

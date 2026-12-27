@@ -538,6 +538,8 @@ On the 24 GiB M5, three mixed runs with a 6,000 MiB expert pool delivered **27.2
 
 ### Step 35.1 — Retain local weights and profile prompt changes
 
+With a different prompt on each request, the 24 GiB M5 delivered **24.69 decode tokens/s** in two 12-request runs at 6,000 MiB with adaptive caching and asynchronous reads. Individual replies ranged from 17.93 to 31.04 tokens/s. In a separate [Swift bridge test](VALIDATION.md#version-0160-results), keeping one worker open cut the mean time for 12 complete requests from **54.60 to 24.67 seconds**, including process startup and reply delivery.
+
 - [x] Add opt-in Mac sessions with fresh context, explicit unloading and an idle timeout.
 - [x] Respect the local memory ceiling and resize between requests as headroom changes.
 - [x] Profile routing waits, file reads, CPU time and Metal synchronization. Check identical outputs across policies on 12 distinct prompts.
