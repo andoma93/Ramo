@@ -93,6 +93,25 @@ The first input was `The capital of Italy is`. The second was `The largest ocean
 
 A repeated prompt fit in 55 expert records. The next input missed on 14 more. This small, sequential experiment shows the cost of changing the working set. It gives no evidence of a speedup over the M5 alone. OS file caching, other activity and Wi-Fi conditions were uncontrolled. The local baseline used the same memory settings and may be slower than a machine with more resident layers.
 
+With a fresh 64 MiB cache and up to two speculative reads per step, five runs of the first prompt reached a median 0.29 tokens/s. The predictor fetched eight records ahead of demand. All eight were used. This involved 348 demand misses and 331 evictions across five runs. We did not run a matched 64 MiB no-prediction control on this physical link. The session ended with zero bytes allocated and no outstanding grant. The 21 link probes measured 9.48 ms median RTT and 13.23 ms p95.
+
+### Four plans on one Mac (0.7.0)
+
+The installed release wheel and Mac update archive were tested with the same full checkpoint and 10 resident expert layers. Each plan ran in a fresh process, with local generation first and a separate temporary provider on the **same M5** second. The local and peer modes each used one warm-up and ten measured eight-token trials. The table shows medians. Payload is the mean per generation including warm-up, excluding the one-time upload, control messages, framing and TLS. The storage rows count weight reads. The compute row counts both directions.
+
+| Plan | Matched local tokens/s | With provider tokens/s | First token with provider | Total with provider | Payload per generation | Upload |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Storage without a cache | 16.34 | 6.05 | 926 ms | 2,075 ms | 253.13 MiB | 2.40 s |
+| Cache, 64 MiB | 16.25 | 7.44 | 800 ms | 1,740 ms | 178.57 MiB | 2.45 s |
+| Same cache, up to two predictions | 16.33 | 7.75 | 800 ms | 1,714 ms | 178.57 MiB | 2.46 s |
+| MLX expert computation | 16.36 | 16.00 | 385 ms | 829 ms | 104.30 KiB | 2.33 s |
+
+The predictor moved 34 reads ahead of demand. All were used. Both 64 MiB plans transferred the same number of bytes. The measured 4.1% higher median decode and 1.5% lower median total latency in this single comparison do not establish a general benefit. Prediction stays off by default.
+
+The compute plan made 110 calls for 143 rows, including prefill and look-ahead. It sent 589,160 bytes and received 585,728 bytes in the 11 generations. All four plans reproduced the local output IDs for both the repeated input and a separate prompt, `The largest planet in the Solar System is`. Each provider confirmed a 324 MiB bank and zero used bytes after release. Peak MLX allocation on the requester fell from 4.06 GiB to 3.74 GiB. This figure excludes the provider, Python cache, mapped files and filesystem cache.
+
+Only the storage trials above used two physical computers. The compute plan here measures serialization, local IPC and MLX on one machine. A physical peer adds network latency, and changing the link or checkpoint can change the result. No matched Infer Ring or Thunderbolt benchmark was performed.
+
 ### Earlier storage baseline on one Mac (0.6.0)
 
 The test uses one Apple M5 with 24 GB, MLX 0.33.0 and MLX-LM 0.32.2. The checkpoint is `mlx-community/Qwen3-30B-A3B-4bit`, revision `d388dead1515f5e085ef7a0431dd8fadf0886c57`. All 48 layers participate. In both modes the final 24 expert banks use local disk streaming. A fully resident load triggered memory pressure on this Mac and was stopped. The local baseline below measures this lower-memory configuration.
