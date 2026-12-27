@@ -11,6 +11,22 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.12.0 results
+
+The Linux and Windows jobs in the [source build](https://github.com/andoma93/Ramo/actions/runs/52132055420) passed. Their archives matched the workflow digests and contained the platform icons and the in-app mark. The macOS CI job was still queued at publication. The local macOS app showed the trust confirmation and the default **Stay connected if trusted** option. The reviewer cancelled both screens without granting access to a real device.
+
+All seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.12.0) matched their local copies. Both Sparkle signatures verified against the downloaded files.
+
+The local Apple silicon run passed the Swift model and bridge tests, 84 Go tests with the race detector, 36 Rust tests, 163 SDK tests including the native helper, and 26 desktop tests. The packaged SDK also exercised four temporary providers on the same host. The disk image was mounted read-only and checked against the build. Both the disk image and the extracted ZIP contained the new icon and in-app mark.
+
+### Trusted computers
+
+The [trust tests](agent/trust_test.go) cover promotion, fresh approval, matching across enabled interfaces, timed fallback, failed persistence, worker shutdown, connection loss and revocation. A real Rust worker retained a test block beyond the one-second fallback on a trusted session. An explicitly timed request from the same trusted identity still used the timed worker. The [desktop tests](macOS/Tests/ModelTests.swift) and [Tk tests](desktop/tests/) cover trust controls with synthetic identities.
+
+The [trained-model test](agent/trained_test.go) used the installed SDK, the packaged requester and Metal helper and an isolated provider on a single M5. It paired only the temporary SDK identity, saved a trusted rule, reconstructed the provider and verified automatic approval with a two-second fallback. Uploading two complete Qwen3 layers took 4.62 seconds and transferred 701,023,232 bytes. The session continued through ten alternating pairs, a held-out prompt and a final run without the requester's original layers. Token IDs matched. The provider reported zero payload bytes after release and the test revoked the temporary rule.
+
+These are same-host results. To validate on two devices, pair them and trust the requester, quit both apps, then reopen them. Check that sharing starts off. Enable the chosen link and offer, request another workload, verify **No time limit**, and revoke trust during work. The next request must require review. Repeat with **Stay connected if trusted** off to confirm timed expiry. Use a persistent SDK identity for tests that restart the SDK.
+
 ## Version 0.11.0 results
 
 The Linux and Windows jobs in the [source build](https://github.com/andoma93/Ramo/actions/runs/52122926316) passed. Their archives matched the workflow digests. The following Apple silicon checks ran locally. The Swift tests, 79 Go tests under the race detector, 35 Rust tests, 161 SDK tests including the native stage checks and 23 Tk tests passed. The disk image passed verification. The update ZIP was extracted separately and its app signature was checked before the trials.

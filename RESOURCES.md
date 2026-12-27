@@ -22,7 +22,7 @@ On macOS, Ramo counts free pages (including speculative pages) plus the smaller 
 
 The agent checks memory again before admission and during uploads. On macOS an elevated pressure signal also blocks new grants. Linux respects visible cgroup v2 headroom. Windows takes the lower of available physical memory and available commit. Three low samples in a row or one below half the reserve stop a live grant. An upload can stop sooner. Unknown headroom prevents new grants. Recovery never starts a new session automatically.
 
-Reserving a block charges all its logical bytes immediately. The private Rust worker backs it in segments of at most 1 MiB as writes arrive. A reader cannot access an unfinished block. The OS may swap pages. A quota excludes runtime overhead and does not pin memory. Large transfers must still finish before expiry. At 5 MiB/s a 2 GiB write and read would need at least 819 seconds, longer than the 600-second session maximum.
+Reserving a block charges all its logical bytes immediately. The private Rust worker backs it in segments of at most 1 MiB as writes arrive. A reader cannot access an unfinished block. The OS may swap pages. A quota excludes runtime overhead and does not pin memory. Large transfers must still finish before expiry. At 5 MiB/s a 2 GiB write and read would need at least 819 seconds, longer than the 600-second maximum for timed sessions. For longer jobs use a trusted connection with no time limit.
 
 ## Grant and revoke access
 

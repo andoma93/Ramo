@@ -4,6 +4,8 @@ The [vector mark](Ramo.svg) traces an R with a shared junction and two endpoints
 
 ![Ramo](Mark.png)
 
+The [light](Nearby-Light.png) and [dark](Nearby-Dark.png) macOS previews and the [trusted computer sheet](Trusted.png) use the native views with synthetic network, memory and identity data.
+
 | Color | Hex | Role |
 | --- | --- | --- |
 | Pine | `#103B33` | Mark, titles, high-contrast surfaces |

@@ -10,16 +10,20 @@ Ramo is a peer-to-peer memory library in development. Each computer decides how 
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
-## What you can try
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/Nearby-Dark.png">
+  <img src="brand/Nearby-Light.png" width="840" alt="Nearby on macOS with sample data, sharing controls and a memory limit">
+</picture>
 
-- **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
+## What you can try
 
 Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 experiment](MODELS.md#alternate-local-and-delegated-runs) or [CPU and GPU comparison](sdk/HARDWARE.md).
 
+- **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
 - **Set a live sharing limit.** Drag the slider, enter an exact number or use the recommendation. The provider keeps a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
 - **Approve a known peer until revoked.** Save a narrow permission after checking fingerprints. New sessions still require the owner to offer on the approved link. [Review or revoke a decision](RESOURCES.md#grant-and-revoke-access).
 - **Compare CPU and GPU execution.** Test a local GGUF on the GPU and compare independent requests using the [hardware benchmark](RESOURCES.md#benchmark-independent-generations).
-- **Borrow memory from several computers.** Request up to eight direct grants. Each provider sets its own quota and deadline. Check the combined capacity, then revoke one grant and read a block on another provider.
+- **Borrow memory from several computers.** Request up to eight direct grants. Each provider enforces its own quota and session lifetime. Check the combined capacity, then revoke one grant and read a block on another provider.
 - **Compare resources and connections.** See local CPU, display and memory hints. An approved peer can share its OS, architecture, logical CPU count and RAM tier. The agent compares verified links before the first transfer.
 - **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
@@ -106,7 +110,7 @@ All computers are equal peers. The requester is the **coordinator** for one job.
 | Screen | Information | Actions |
 | --- | --- | --- |
 | Nearby | Unverified discovery names and available connections | Request memory, enter an address, inspect connections |
-| Incoming request | Requesting device, verification state, purpose, memory limit, duration, and optional compute | Allow once, approve until revoked, reduce limits, decline, block |
+| Incoming request | Requesting device, verification state, purpose, memory limit, duration, and optional compute | Allow once, save limits, trust, reduce limits, decline, block |
 | Sharing now | Device, bytes reserved and in use, current connection, time left, and memory pressure | Stop one session or stop all sharing |
 | Settings | Allowed networks, resource limits, paired devices, and notification status | Pause offers, forget a device, change limits |
 
