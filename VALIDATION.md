@@ -11,6 +11,33 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.14.0 results
+
+The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.14.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. The Mac build has an ad hoc signature and no Apple notarization.
+
+The Windows x64 and Linux x64 [release jobs](https://github.com/andoma93/Ramo/actions/runs/52140378799) passed, and both portable archives matched their workflow digests. The macOS job was still waiting for a hosted runner at publication. The local Mac build passed the Swift model and bridge tests, 86 Go race tests, 36 Rust tests, 217 SDK tests with Metal and the native helper, 31 portable desktop tests and a Tk smoke test. The separate [Inferrax experiment](backends/inferrax/README.md) passed five Rust tests and both layer-zero MLX comparisons at 8 and 64 MiB. Its routing matched both eight-expert sets. The largest relative L2 output error was 0.003857.
+
+The installed wheel completed a local Mac worker request and two CLI repetitions at 512 MiB. Two authenticated loopback API requests generated identical text and `/v1/cluster` returned the same final counters as the CLI. The runtime reported 1,310 hits, 7,818 misses, 588 mixed submissions and zero remote layers. The test stopped the server. The packaged app on the M5 also rejected a 31 MiB entry, then generated 32 tokens at 13.0 tokens/s with the 512 MiB pool and asynchronous reads. It displayed 2,685 hits, 11,095 misses, 536,150,016 peak payload bytes and 1,229 mixed submissions. Sharing stayed off and the dashboard showed zero grants.
+
+### Repeating the expert cache trial
+
+The [initial results](MODELS.md#results-on-one-24-gib-m5) used the same 3,240 MiB budget as this repeat. Between the two series, the SDK gained last-selection tracking for pools smaller than one decode pass. That branch stays off at 3,240 MiB on Qwen3-30B-A3B. We repeated both rotations with the release wheel on the same M5. Each series measured 24 completions per mode after excluding one warm-up per worker. The script checked the token IDs of all 180 completions including warm-ups against a per-prompt reference within each run.
+
+| Series | Policy | Median decode tokens/s | Median generation ms | Median first token ms |
+| --- | --- | ---: | ---: | ---: |
+| Initial | Ten fixed banks | 16.17 | 972.69 | 533.52 |
+| Initial | Shared pool | 27.23 | 511.02 | 226.86 |
+| Initial | Asynchronous pool | 28.13 | 498.36 | 245.95 |
+| Release | Ten fixed banks | 12.27 | 1,591.65 | 905.78 |
+| Release | Shared pool | 9.49 | 1,854.44 | 1,080.92 |
+| Release | Asynchronous pool | 12.33 | 1,692.84 | 1,066.14 |
+
+On the release wheel, asynchronous reads gained only 0.5% in median decode rate over fixed banks. Median generation time increased by 6.4%. Synchronous reads lost 22.6% in median decode rate. Repeated prompts on the release wheel reached 13.83, 16.59 and 15.87 tokens/s for fixed, synchronous and asynchronous modes respectively. The cache's benefit on repeats did not carry over consistently to the full prompt mix.
+
+The [raw observations](examples/results/expert-cache-m5.csv) include all warm-ups. Filter on `warmup=0` for the table. Prompt IDs index the public fixture list in [the trial script](examples/expert_cache.py). Trial numbers identify rotations and step numbers identify requests in each worker. Cache counters accumulate within one worker and reset on each new trial and policy.
+
+Both series used the complete local model. The same pool counters recurred in each worker. The pressure monitor reported normal pressure throughout, with no change in observed swap usage. These short tests include file-backed reads, and the OS file cache and other activity were uncontrolled. The variation prevents a general performance claim. Keep the options off by default, then compare them on the target workload. No physical peer or network link contributed to generation.
+
 ## Version 0.13.0 results
 
 All seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.13.0) matched their local copies. The five packages passed the published SHA-256 checks. Sparkle verified both the downloaded feed and the macOS update archive. The DMG passed local image verification. This developer preview has no Apple notarization.

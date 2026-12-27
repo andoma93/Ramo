@@ -64,6 +64,8 @@ The [optional Rust and Metal prototype](backends/inferrax/README.md) separately 
 
 ### Results on one 24 GiB M5
 
+**A second series changed the conclusion.** On the [release wheel](VALIDATION.md#repeating-the-expert-cache-trial) asynchronous loading reached 12.33 tokens/s versus 12.27 with fixed banks. Synchronous loading reached 9.49. Median generation took longer in both pool modes. The following initial series shows how much the result varied.
+
 The two rotations above used the full 48-layer model on one Mac with MLX 0.33.0 and MLX-LM 0.32.2. Each run checked 45 completions, including nine warm-ups. All eight token IDs matched for each prompt within each run. These are medians over the combined 24 measured requests per policy. The 3,240 MiB expert budget was identical for every row.
 
 | Policy | Decode tokens/s | First token ms | Generation ms | MLX peak MiB |
