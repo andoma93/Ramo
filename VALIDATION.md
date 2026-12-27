@@ -11,6 +11,18 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, direct USB data transport, iOS or general-purpose remote GPU access | Thunderbolt requires working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.11.0 results
+
+The Linux and Windows jobs in the [source build](https://github.com/andoma93/Ramo/actions/runs/52122926316) passed. Their archives matched the workflow digests. The following Apple silicon checks ran locally. The Swift tests, 79 Go tests under the race detector, 35 Rust tests, 161 SDK tests including the native stage checks and 23 Tk tests passed. The disk image passed verification. The update ZIP was extracted separately and its app signature was checked before the trials.
+
+### Complete layers on one Mac
+
+The [paired trial](MODELS.md#move-consecutive-layers-together) ran the full Qwen3-30B-A3B 4-bit checkpoint on one 24 GB M5 with 10 resident expert banks. The installed SDK and packaged native provider ran on the same host. Moving layers 0 and 1 transferred 701,023,232 bytes in 4.81 seconds. Each eight-token sample used ten calls, sending and receiving 53,248 bytes each way. Both prompts matched the local token IDs, including a separate repeat after the requester released the original layers. The provider reported zero bytes in use on release.
+
+Across ten alternating pairs, median decode was 16.66 tokens/s locally and 16.10 with the helper. Median wall time rose from 818 to 836 ms. The helper won zero pairs. The requester's reported MLX peak fell by 669.55 MiB on the single post-release run. The two processes still shared one physical memory pool. These measurements do not predict performance on a second Mac.
+
+In an additional test with the range changed to layers 2 through 5, the first delegated generation failed the token check with the macOS 27 arm64 requester build of MLX 0.33.0 and the provider's macOS 15 arm64 build. We discarded those timings. With both sides using the macOS 15 builds of MLX and MLX Metal 0.33.0, all ten pairs and the held-out prompt matched. That run transferred 1,402,046,464 bytes and released them all. The original single-bank mode also passed its paired regression test.
+
 ## Version 0.10.0 results
 
 The Windows and Linux jobs in the [source build](https://github.com/andoma93/Ramo/actions/runs/52117094437) passed. Their archives matched the workflow digests. The source branch's macOS job was cancelled before it acquired a runner. The [tag workflow](https://github.com/andoma93/Ramo/actions/runs/52117447009) passed on all three platforms at the same commit, including the sandbox helper build. Both macOS packages, both portable archives, the SDK wheel, the checksum list and the signed feed were downloaded from the [release](https://github.com/andoma93/Ramo/releases/tag/v0.10.0) and compared with the originals. All five checksums and both Sparkle signatures verified. The Apple silicon build and automated tests also ran locally. A 0.9.0 development copy updated through the live feed on the M5. Installation paused during file replacement, then relaunched build 11. The installed app, agent, storage worker and expert executable matched the update archive byte for byte.

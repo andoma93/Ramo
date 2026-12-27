@@ -105,6 +105,15 @@ The provider runs attention, routing, experts and residual connections for the e
 
 **Use only public prompts.** Hidden states can reveal tokens, especially at the first layer. The provider holds the key and value cache during generation. The trial rejects any token mismatch. Different MLX builds can produce slightly different intermediate values even when the final tokens match.
 
+If a placement fails the token check, discard its timing. In a [four-layer trial](VALIDATION.md#complete-layers-on-one-mac), matching the provider's MLX build resolved a mismatch. In a fresh requester environment set up above, use an empty download folder to select the macOS 15 arm64 builds. No changes are needed on the lending Mac.
+
+```sh
+mkdir ramo-mlx-wheels
+ramo-mlx/bin/python -m pip download --only-binary=:all: --platform macosx_15_0_arm64 \
+  --no-deps mlx==0.33.0 mlx-metal==0.33.0 --dest ramo-mlx-wheels
+ramo-mlx/bin/python -m pip install --no-deps --force-reinstall ramo-mlx-wheels/*.whl
+```
+
 To compare links, run the trial again with the Thunderbolt Bridge selected on both Macs and a new report filename. Verify that the bridge is active first. Keep the checkpoint, prompts, placement and number of pairs unchanged. Compare each delegated median with the local median from its own session. Report startup cost separately from steady-state decode speed.
 
 ## Measurements
