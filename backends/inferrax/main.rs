@@ -1,4 +1,5 @@
 //! Optional, local-only Qwen3 MoE layer experiment using Inferrax's public API.
+mod packed;
 use inferrax::Checkpoint;
 use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ struct Options {
     cache_mib: usize,
     repeat: usize,
     emit: bool,
+    packed: bool,
 }
 
 impl Options {
@@ -34,6 +36,7 @@ impl Options {
             cache_mib: 64,
             repeat: 1,
             emit: false,
+            packed: false,
         };
         while let Some(flag) = args.next() {
             if !flags.insert(flag.clone()) {
@@ -53,6 +56,7 @@ impl Options {
                 "--repeat" => opt.repeat = value()?.parse().map_err(|_| "Invalid repeat count")?,
                 "--immutable" | "--allow-model" | "--allow-cpu" | "--allow-gpu" => (),
                 "--emit-output" => opt.emit = true,
+                "--pack-gates" => opt.packed = true,
                 _ => return Err("Unknown option. See README.md for usage.".into()),
             }
         }
@@ -70,6 +74,9 @@ impl Options {
         if opt.layer >= 48 || !(1..=256).contains(&opt.cache_mib) || !(1..=16).contains(&opt.repeat)
         {
             return Err("Expected layer 0..47, cache 1..256 MiB and repeat count 1..16".into());
+        }
+        if opt.packed && opt.cache_mib < 21 {
+            return Err("Packing requires at least 21 MiB for one complete top-eight set".into());
         }
         Ok(opt)
     }
@@ -125,7 +132,8 @@ impl Options {
             }
         }
         c.set_shared_cache_bytes(0);
-        c.set_expert_cache_bytes(self.cache_mib * MIB)?;
+        let packed = if self.packed { packed::BYTES } else { 0 };
+        c.set_expert_cache_bytes(self.cache_mib * MIB - packed)?;
         Ok(c)
     }
 }
@@ -235,18 +243,30 @@ fn swiglu(gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
     Ok(hidden)
 }
 
-fn evaluate(c: &Checkpoint, layer: usize, req: &Request) -> Result<(Route, Vec<f32>)> {
+fn evaluate(
+    c: &Checkpoint,
+    layer: usize,
+    req: &Request,
+    packed: Option<&mut packed::Gates>,
+) -> Result<(Route, Vec<f32>)> {
     let base = format!("model.layers.{layer}.mlp");
     let router = Route::from_logits(&c.linear(&format!("{base}.gate"), &req.hidden)?)?;
     let route = req.route.as_ref().unwrap_or(&router);
+    let batched = packed
+        .map(|gates| gates.project(route.ids, &req.hidden))
+        .transpose()?;
     let mut output = vec![0.0; WIDTH];
     for (&id, &score) in route.ids.iter().zip(&route.weights) {
         let project = |part: &str, input: &[f32]| {
             c.expert(&format!("{base}.switch_mlp.{part}_proj"), id, input)
         };
-        let gate = project("gate", &req.hidden)?;
-        let up = project("up", &req.hidden)?;
-        let hidden = swiglu(&gate, &up)?;
+        let hidden = if let Some(y) = &batched {
+            y.for_id(id)?
+        } else {
+            let gate = project("gate", &req.hidden)?;
+            let up = project("up", &req.hidden)?;
+            swiglu(&gate, &up)?
+        };
         let down = project("down", &hidden)?;
         if !finite(&down, WIDTH) {
             return Err("Invalid down projection".into());
@@ -308,6 +328,10 @@ fn run() -> Result<()> {
     let mut stdout = io::stdout().lock();
     let mut req = next_row(&mut stdin)?.ok_or("Expected at least one input row")?;
     let c = opt.open()?;
+    let mut packed = opt
+        .packed
+        .then(|| packed::Gates::open(&opt.model, opt.layer))
+        .transpose()?;
     for row in 0_u64.. {
         let mut first = None;
         for pass in 0..opt.repeat {
@@ -315,11 +339,16 @@ fn run() -> Result<()> {
             let before = stats()?;
             let waits = c.metal_waits();
             let start = Instant::now();
-            let (router, output) = evaluate(&c, opt.layer, &req)?;
+            let (router, output) = evaluate(&c, opt.layer, &req, packed.as_mut())?;
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             let waits = c.metal_waits() - waits;
             let after = stats()?;
-            if after.resident_bytes > opt.cache_mib * MIB || waits == 0 {
+            let packed_bytes = if opt.packed { packed::BYTES } else { 0 };
+            let resident = after.resident_bytes + packed_bytes;
+            let uploaded = packed.as_ref().is_some_and(|p| p.uploaded);
+            let replaced = packed.as_ref().is_some_and(|p| p.replaced);
+            let memory = c.memory_stats();
+            if resident > opt.cache_mib * MIB || waits == 0 {
                 return Err("Unexpected cache size or missing Metal dispatch".into());
             }
             if let Some((previous, values)) = &first {
@@ -329,12 +358,18 @@ fn run() -> Result<()> {
             }
             let mut report = json!({
                 "row":row,"pass":pass,"layer":opt.layer, "elapsed_ms":elapsed, "metal_waits":waits,
+                "packed":opt.packed,"packed_upload":uploaded,
+                "sync_points":waits + u64::from(opt.packed) + u64::from(uploaded),
+                "process_peak_bytes":memory.phys_footprint_peak_bytes,
+                "metal_allocated_bytes":memory.metal_allocated_bytes,
                 "mode":if req.route.is_some() {"fixed"} else {"routed"},
                 "router":router, "used":req.route.as_ref().unwrap_or(&router),
                 "cache":{
-                    "budget_mib":opt.cache_mib, "resident_bytes":after.resident_bytes,
-                    "hits":after.hits-before.hits, "misses":after.misses-before.misses,
-                    "bytes_read":after.bytes_read-before.bytes_read,"evictions":after.evictions-before.evictions
+                    "budget_mib":opt.cache_mib, "resident_bytes":resident, "packed_bytes":packed_bytes,
+                    "hits":after.hits-before.hits + usize::from(opt.packed && !uploaded)*packed::PLANES,
+                    "misses":after.misses-before.misses + usize::from(uploaded)*packed::PLANES,
+                    "bytes_read":after.bytes_read-before.bytes_read + usize::from(uploaded)*packed::BYTES,
+                    "evictions":after.evictions-before.evictions + usize::from(replaced)*packed::PLANES
                 }
             });
             if let Some(reference) = &req.reference {

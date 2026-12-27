@@ -28,7 +28,7 @@ class ContextLimit(ValueError):
     """Rejected before any prefill or remote evaluation."""
 
 
-def complete(model, context, prompt, limit, emit=None):
+def complete(model, context, prompt, limit, emit=None, *, timestamps=None):
     started = time.perf_counter()
     if isinstance(prompt, str):
         try:
@@ -43,6 +43,8 @@ def complete(model, context, prompt, limit, emit=None):
     first = last = None
     for token in model.tokens(prompt, limit):
         last = time.perf_counter()
+        if timestamps is not None:
+            timestamps.append(last)
         if first is None:
             first = last
         ids.append(token)

@@ -59,7 +59,9 @@ jobs:
           python-version: '3.13'
 
       - name: Test the Python SDK
-        run: python -B -m unittest discover -s sdk/tests -v
+        run: |
+          python -B -m unittest discover -s sdk/tests -v
+          python -B -m unittest discover -s examples -v
 
       - name: Test the agent with the release worker
         working-directory: agent

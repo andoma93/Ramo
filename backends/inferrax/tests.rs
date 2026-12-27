@@ -106,3 +106,17 @@ fn activation_and_comparison() {
     assert_eq!(report["relative_l2"], 0.0);
     assert_eq!(report["cosine"], 1.0);
 }
+
+#[test]
+fn reserve_gate_payload() {
+    assert_eq!(packed::BYTES, 14_155_776);
+    assert_eq!(
+        packed::BYTES,
+        inferrax::QuantFormat::Int4Affine
+            .layout(TOP * 2 * INNER, WIDTH)
+            .unwrap()
+            .total_bytes
+    );
+    assert!(args("--pack-gates --cache-mib 20").is_err());
+    assert!(args("--pack-gates --cache-mib 21").unwrap().packed);
+}

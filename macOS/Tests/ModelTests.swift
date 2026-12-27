@@ -950,6 +950,26 @@ struct ModelTests {
         let sync = LocalGeneration.parse(cached(stats), limit: 2, cache: synchronous)
         precondition(sync?.expertCache?.hits == 8 && sync?.expertCache?.misses == 3 &&
                      sync?.expertCache?.peakBytes == 32 * 1_048_576 && sync?.expertCache?.overlapBatches == 0)
+        precondition(sync?.hasCacheMeasurements == false)
+        func measured(_ reads: String, _ gap: String, count: Int = 2, cached: Bool = true) -> LocalGeneration? {
+            let fields = "\"generation_read_bytes\":\(reads),\"gap_p95_ms\":\(gap)"
+            let extra = cached ? ",\"expert_cache\":" + stats : ""
+            let line = "{\"text\":\"Answer\",\"count\":\(count),\"elapsed_ms\":132,\(fields)\(extra)}\n"
+            return LocalGeneration.parse(Data(line.utf8), limit: 2, cache: cached ? synchronous : nil)
+        }
+        let measuredRun = measured("4294967296", "87.25")
+        precondition(measuredRun?.generationReadBytes == 4_294_967_296 && measuredRun?.gapP95MS == 87.25)
+        precondition(measured("null", "null")?.hasCacheMeasurements == false)
+        precondition(measured("null", "0")?.gapP95MS == 0)
+        precondition(measured("0", "null", count: 1)?.generationReadBytes == 0)
+        precondition(measured("0", "1", count: 1) == nil)
+        precondition(measured("0", "1", cached: false) == nil)
+        for invalid in ["-1", "true", "\"1\"", "1.5", "9223372036854775808"] {
+            precondition(measured(invalid, "null") == nil)
+        }
+        for invalid in ["-0.1", "true", "\"NaN\"", "1e999"] {
+            precondition(measured("0", invalid) == nil)
+        }
         precondition(LocalGeneration.parse(cached(stats), limit: 2) == nil)
         let overlapped = cached(stats.replacingOccurrences(of: ":0}", with: ":2}"))
         precondition(LocalGeneration.parse(overlapped, limit: 2, cache: asynchronous)?.expertCache?.overlapBatches == 2)

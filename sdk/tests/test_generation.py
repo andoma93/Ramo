@@ -33,6 +33,8 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertNotIn("token_ids", result)
         self.assertNotIn("expert_cache", result)
+        self.assertNotIn("generation_read_bytes", result)
+        self.assertNotIn("gap_p95_ms", result)
         backend.expert_cache_stats.assert_not_called()
         self.assertIsNone(result["decode_tps"])
         self.assertIsNotNone(result["ttft_ms"])
@@ -59,8 +61,27 @@ class GenerationTest(unittest.TestCase):
                 backend.expert_cache_stats.assert_called_once_with()
                 backend.close.assert_called_once_with()
                 self.assertEqual(result["expert_cache"], stats)
+                self.assertNotIn("gap_p95_ms", result)
                 self.assertEqual(result["peak_bytes"], 120)
                 self.assertNotIn("offloaded", result)
+
+    @patch("ramo._desktop.load")
+    def test_cache_disk_reads_and_nearest_rank_exclude_first_token_latency(self, load):
+        backend = load.return_value
+        backend.encode.return_value = [1]
+        backend.tokens.return_value = list(range(21))
+        backend.decode.return_value = "answer"
+        backend.expert_cache_stats.return_value = dict(hits=1, misses=1, peak_bytes=10, overlap_batches=0)
+        path = Path(__file__).resolve().parent
+        request = dict(backend="mlx", path=str(path), prompt="hello", limit=21, stream=True, expert_cache_mib=512)
+        times = [0, *range(10, 29), 30, 34, 36]
+        for start, end, expected in ((7, 37, 30), (7, 7, 0), (None, None, None)):
+            samples = [dict(disk_read_bytes=value) for value in (start, end)]
+            with patch("ramo._desktop.snapshot", side_effect=samples), \
+                    patch("ramo._model_worker.time.perf_counter", side_effect=times):
+                result = generate(request)
+            self.assertEqual(result.get("generation_read_bytes"), expected)
+            self.assertEqual(result["gap_p95_ms"], 2000)
 
     @patch("ramo._desktop.load")
     def test_cache_requires_streamed_mlx_and_explicit_budget(self, load):

@@ -45,24 +45,30 @@ struct LocalGeneration: Decodable {
     let peakBytes: Int?
     let offloaded: Int?
     let expertCache: ExpertStats?
+    let generationReadBytes: Int?
+    let gapP95MS: Double?
+
+    var hasCacheMeasurements: Bool { generationReadBytes != nil || gapP95MS != nil }
 
     enum CodingKeys: String, CodingKey {
         case text, count, offloaded
         case ttftMS = "ttft_ms", decodeTPS = "decode_tps", elapsedMS = "elapsed_ms", peakBytes = "peak_bytes"
         case expertCache = "expert_cache"
+        case generationReadBytes = "generation_read_bytes", gapP95MS = "gap_p95_ms"
     }
 
     static func parse(_ line: Data, limit: Int, offload: Bool = false, cache: LocalExpertCache? = nil) -> LocalGeneration? {
         guard line.count <= 1_048_576, line.last == 10, !line.dropLast().contains(10),
               let result = try? JSONDecoder().decode(Self.self, from: line),
               (0...limit).contains(result.count), (result.peakBytes ?? 0) >= 0,
+              (result.generationReadBytes ?? 0) >= 0, result.gapP95MS == nil || result.count >= 2,
               offload ? (1...65_536).contains(result.offloaded ?? 0) : result.offloaded == nil,
-              [result.elapsedMS, result.ttftMS, result.decodeTPS].compactMap({ $0 }).allSatisfy({
+              [result.elapsedMS, result.ttftMS, result.decodeTPS, result.gapP95MS].compactMap({ $0 }).allSatisfy({
                   $0.isFinite && $0 >= 0
               }) else { return nil }
         if let cache {
             guard !offload, result.expertCache?.matches(cache) == true else { return nil }
-        } else if result.expertCache != nil {
+        } else if result.expertCache != nil || result.hasCacheMeasurements {
             return nil
         }
         return result
@@ -145,7 +151,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.14.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.15.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -237,7 +243,7 @@ final class LocalModelRunner: ObservableObject {
                 } else if offload {
                     self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
                 } else if cache != nil {
-                    self.error = "Expert cache run failed. Check Ramo SDK 0.14.0, the streamed Qwen3 MoE model and available memory."
+                    self.error = "Expert cache run failed. Check Ramo SDK 0.15.0, the streamed Qwen3 MoE model and available memory."
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -394,7 +400,7 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.14.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.15.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -473,7 +479,9 @@ struct LocalModelSheet: View {
                     } else {
                         Text("Enter a whole number from 32 to 65,536 MiB.").font(.callout).foregroundStyle(.orange)
                     }
-                    Text("The limit covers cached expert weights for this run. Other weights, GPU buffers and reads in progress use additional RAM.")
+                    Text("Only cached expert weights count toward this limit. Other weights, GPU buffers and reads in progress use extra RAM.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Each run starts a new process with an empty expert cache. Reuse a model in the Python SDK to keep the cache warm between prompts.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("By default, the first half of the expert banks stays in memory.")
@@ -565,7 +573,7 @@ struct LocalModelSheet: View {
                 Text(verbatim: result.text.isEmpty ? "The model returned no text." : result.text)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(12).frame(height: 200)
+            .padding(12).frame(height: result.hasCacheMeasurements ? 160 : 200)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             HStack {
                 metric("First token", result.ttftMS.map { String(format: "%.1f ms", $0) } ?? "—")
@@ -587,16 +595,23 @@ struct LocalModelSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("Expert cache · This run", systemImage: "memorychip")
                         .font(.system(.headline, design: .rounded)).foregroundStyle(.tint)
-                    HStack {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading),
+                                             count: result.hasCacheMeasurements ? 3 : 4), spacing: 8) {
                         metric("Hits", stats.hits.formatted())
-                        Spacer()
                         metric("Misses", stats.misses.formatted())
-                        Spacer()
-                        metric("Peak bytes", stats.peakBytes.formatted())
-                            .help("Maximum cached payload, excluding temporary working memory.")
-                        Spacer()
                         metric("Overlapped batches", stats.overlapBatches.formatted())
                             .help("Batches that overlapped expert loading with computation.")
+                        metric("Peak bytes", stats.peakBytes.formatted())
+                            .help("Maximum cached payload, excluding temporary working memory.")
+                        if let bytes = result.generationReadBytes {
+                            metric("Disk reads", bytes == 0 ? "0 B" : ByteCountFormatter.string(
+                                fromByteCount: Int64(bytes), countStyle: .file))
+                                .help("Disk reads attributed to the model process after loading through final synchronization, including prompt processing.")
+                        }
+                        if let gap = result.gapP95MS {
+                            metric("Token gap p95", String(format: "%.1f ms", gap))
+                                .help("95th percentile of the time between consecutive tokens. Excludes the wait for the first token.")
+                        }
                     }
                 }
                 .padding(12).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))

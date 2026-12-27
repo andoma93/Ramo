@@ -1,16 +1,16 @@
 # Local models and peer expert storage
 
-Ramo 0.14.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.15.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.14.0/ramo_sdk-0.14.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.15.0/ramo_sdk-0.15.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.14.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.15.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +18,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.14.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.14.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.15.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -49,6 +49,38 @@ To try asynchronous reads, add `--async-experts` or select **Load experts asynch
 
 If one token needs more experts than the pool can hold, Ramo remembers the last selection of IDs per layer. When an evicted ID recurs immediately on the next cached visit, the reader still reloads it and records a miss, then promotes it. This avoids cycling every slot before reuse in some small pools. With Qwen3-30B-A3B the 512 MiB Mac starting value fits 202 experts and a single token touches 384. A local eight-token check recorded 644 hits after this change and zero before. At 32 MiB there were still zero hits on this prompt. Increase the budget only if the Mac has room.
 
+### Measure decode stability
+
+See the [M5 measurements](STABILITY.md) for the effect of prompt changes, cache capacity and disk reads on the time between tokens.
+
+The global pool is opt-in. In 0.15.0 a cached request performs one single-token forward pass per requested output, stopping on EOS. The pinned MLX-LM generator can run an extra pass before returning a token. The cached path preserves its prefill chunking, final single-token input, log-probability normalization and greedy selection. The fixed-bank and peer paths still use the stock generator.
+
+On Apple silicon with Darwin 27 or later, the cache requests the exact selected expert rows in groups of up to 64 ranges per file through `F_RDADVISEV`. The kernel can start multiple reads before the first copy blocks. The reader always copies the original mapped bytes. If file hints are unavailable or fail, regular paging continues. The **Load experts asynchronously** checkbox controls a different choice, splitting the mixed GPU batch between hits and misses. These hints work with either checkbox setting.
+
+Use the Mac window for one request. It discards the pool on exit. For several requests, keep a single `LocalModel` open or [serve one model on loopback](sdk/API.md). This reuses only expert weights. Each request still gets a fresh attention cache. Larger pools leave less space for file-backed pages. If the Mac reports memory pressure, stop and choose a smaller budget.
+
+Run the [stability benchmark](examples/expert_stability.py) from a trusted source checkout on an Apple silicon Mac with the matching wheel installed. Set `MODEL_DIR` to the local Qwen3-30B-A3B 4-bit checkpoint. Choose a policy that fits. This example starts a separate worker for each policy.
+
+```sh
+for policy in fixed-10 sync-3240 async-3240; do
+  ramo-mlx/bin/python -I -B examples/expert_stability.py \
+    --model "$MODEL_DIR" --cpu --gpu --policy "$policy" \
+    --tokens 32 --repeats 4 --long-tokens 512 > "$policy.csv" || break
+done
+```
+
+For a control without read hints use `plain-3240` on 0.15.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
+
+The schedule includes first use in a fresh worker, immediate repeats, changes of subject, returns after intervening prompts, code, narrative and a final longer prompt. It does not flush the OS file cache. Compare `token_sha256` at each prompt and output length across runs. A mismatch invalidates a timing comparison. The script stops if a repeated input changes its generated IDs within a worker.
+
+Use the first CSV as a reference. Run this from the same directory as the benchmark command. The comparison rejects inconsistent schedules, pressure warnings at sample boundaries and different generated IDs. To inspect divergent outputs, add `--mark-mismatches` and omit rows with `comparable=0` from comparisons. When comparing two policies, keep the same matched steps on both sides. Use public file names as their stems become labels in the output.
+
+```sh
+python3 examples/compare_stability.py sync-3240.csv async-3240.csv fixed-10.csv > comparison.csv
+```
+
+Decode excludes time to first token. The 95th percentile uses nearest rank over consecutive token gaps. `late_gaps` counts gaps above 35.71 ms, the interval corresponding to 28 tokens/s. Generation time includes final synchronization. File reads are process counters reported by macOS, including read-ahead. They cannot identify physical NAND traffic. Gather time includes waiting for mapped data and copying it, and can overlap GPU work. The file-backed memory gauge covers the entire Mac. Missing values are left blank.
+
 ### Repeat the local comparison
 
 Use a checkout of Ramo and the [MLX Qwen3-30B-A3B 4-bit checkpoint](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit/tree/d388dead1515f5e085ef7a0431dd8fadf0886c57). In this layout an expert occupies 2,654,208 bytes. Ten fixed banks of 128 experts use exactly 3,240 MiB. The dynamic policies use the same 1,280 slots across 48 layers. Run one command at a time from the repository root.
@@ -63,6 +95,8 @@ Each command rotates three execution orders. Each policy starts a fresh worker p
 The [optional Rust and Metal prototype](backends/inferrax/README.md) separately evaluates a single feed-forward block with Inferrax primitives. It runs from source and cannot serve a model or a peer request.
 
 ### Results on one 24 GiB M5
+
+The following measurements used 0.14.0. See the [stability trial](#measure-decode-stability) for the updated worker and the longer workload.
 
 **A second series changed the conclusion.** On the [release wheel](VALIDATION.md#repeating-the-expert-cache-trial) asynchronous loading reached 12.33 tokens/s versus 12.27 with fixed banks. Synchronous loading reached 9.49. Median generation took longer in both pool modes. The following initial series shows how much the result varied.
 
@@ -108,7 +142,7 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.14.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+1. Install Ramo 0.15.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
 2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
 3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
 

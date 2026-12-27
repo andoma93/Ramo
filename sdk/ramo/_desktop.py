@@ -1,11 +1,13 @@
 """One local completion for the Mac sheet. No agent, network or lease commands."""
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
 
 from ._model_worker import complete, load
+from ._macos_io import delta, snapshot
 
 _FIELDS = {"backend", "path", "prompt", "limit", "stream", "gpu_layers", "expert_cache_mib", "async_experts"}
 
@@ -49,8 +51,17 @@ def generate(request):
         options.update(expert_cache_mib=budget, async_experts=asynchronous)
     model = load(request["backend"], path, 2048, request.get("stream", False), **options)
     try:
-        result = complete(model, 2048, request["prompt"], request["limit"])
+        times = [] if "expert_cache_mib" in options else None
+        if times is not None:
+            start = snapshot()
+        result = complete(model, 2048, request["prompt"], request["limit"], timestamps=times)
         if "expert_cache_mib" in options:
+            read_bytes = delta(start, snapshot())["disk_read_bytes"]
+            if read_bytes is not None:
+                result["generation_read_bytes"] = read_bytes
+            if len(times) > 1:
+                gaps = sorted((b - a) * 1000 for a, b in zip(times, times[1:]))
+                result["gap_p95_ms"] = gaps[math.ceil(0.95 * len(gaps)) - 1]
             result["expert_cache"] = _cache_stats(model, options["expert_cache_mib"], options["async_experts"])
         if "gpu_layers" in options:
             if type(model.offloaded) is not int or not 1 <= model.offloaded <= 65536:

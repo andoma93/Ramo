@@ -1,18 +1,20 @@
 """Offline MLX-LM inference, expert paging and optional Qwen3 delegation."""
 
 import json
-import mmap
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx_lm.generate import generate_step, generation_stream, wired_limit
+from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
+from mlx_lm.sample_utils import greedy_sampler
 from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
 from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
+from ._read_ahead import ReadAhead, map_weights
 from ._resident import GlobalExpertCache, validate_cache
 
 
@@ -37,14 +39,14 @@ class MLXBackend:
         self.model, config = load_model(path, lazy=stream, trust_remote_code=False)
         self.files = []
         self._pool = None
+        self._advice = ReadAhead() if expert_cache_mib else None
         self._control = None
         self._stage_control = None
         if stream:
             # Drop lazy expert tensors before evaluating resident weights.
             index = {}
             for file in path.glob("model*.safetensors"):
-                with file.open("rb") as source:
-                    data = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+                data = map_weights(file, self._advice)
                 self.files.append(data)
                 size = int.from_bytes(data[:8], "little")
                 if not 0 < size <= min(len(data) - 8, 100_000_000):
@@ -67,7 +69,7 @@ class MLXBackend:
                 args = (mlp.switch_mlp, mlp.num_experts, index, i)
                 if expert_cache_mib:
                     mlp.switch_mlp = _CachedExperts(*args, self._pool, expert_cache_mib * 1024**2,
-                                                    total, async_experts, round_size)
+                                                    total, async_experts, round_size, self._advice)
                     self._pool = mlp.switch_mlp.pool
                 else:
                     mlp.switch_mlp = _MappedExperts(*args)
@@ -93,13 +95,17 @@ class MLXBackend:
         if any(not 0 <= t < self.vocab for t in prompt):
             raise ValueError("Invalid prompt ID.")
         mx.reset_peak_memory()
-        # The stock generator makes a new KV cache. It may evaluate one extra
-        # token ahead. Its traffic and final synchronization count in elapsed_ms.
         with wired_limit(self.model, [generation_stream]):
-            for token, _ in generate_step(mx.array(prompt), self.model, max_tokens=limit):
-                if token in self.eos:
-                    break
-                yield int(token)
+            if self._pool:
+                # Routing forces a host synchronization at every streamed
+                # layer. Looking ahead here delays the current token and reads
+                # weights for a complete extra pass at the output limit.
+                yield from _cached_decode(self.model, prompt, limit, self.eos)
+            else:
+                for token, _ in generate_step(mx.array(prompt), self.model, max_tokens=limit):
+                    if token in self.eos:
+                        break
+                    yield int(token)
         if self.files:
             mx.clear_cache()
 
@@ -159,11 +165,41 @@ class MLXBackend:
 
     def close(self):
         if self._pool:
+            for block in self.model.model.layers:
+                bank = block.mlp.switch_mlp
+                if isinstance(bank, _CachedExperts):
+                    bank._drop()
             self._pool.close()
+            self._pool = None
         mx.synchronize(generation_stream)
         mx.synchronize()
+        if self._advice:
+            self._advice.close()
         for data in self.files:
             data.close()
+
+
+def _cached_decode(model, prompt, limit, eos):
+    """Greedy MLX-LM semantics with one forward pass per requested token."""
+    cache = make_prompt_cache(model)
+    tokens = mx.array(prompt)
+    # Match the pinned generator's chunking, final single-token input and
+    # log-probability rounding. Never retain attention state across requests.
+    with mx.stream(generation_stream):
+        for start in range(0, len(prompt) - 1, 2048):
+            stop = min(start + 2048, len(prompt) - 1)
+            model(tokens[None, start:stop], cache=cache)
+            mx.eval([entry.state for entry in cache])
+            mx.clear_cache()
+        current = tokens[-1:]
+    for _ in range(limit):
+        with mx.stream(generation_stream):
+            logits = model(current[None], cache=cache)[:, -1, :]
+            current = greedy_sampler(logits - mx.logsumexp(logits, keepdims=True))
+            token = current.item()
+        if token in eos:
+            break
+        yield token
 
 
 class _ExpertBank:
@@ -286,40 +322,54 @@ class _ExpertPool:
 class _CachedExperts(_MappedExperts):
     """Route directly into the pool, without repacking already resident weights."""
 
-    def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous, round_size=0):
+    def __init__(self, bank, count, index, layer, pool, capacity, total, asynchronous,
+                 round_size=0, advice=None):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
         self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size)
         if self.pool.layout != [f[3:6] for f in self.fields]:
             raise ValueError("All cached layers must use the same expert layout.")
+        self.advice = advice
+        self.spans = [(data, offset, table.shape[1])
+                      for (data, offset, _), table in zip(self.sources, self.pool.buffers)]
+        self._bind()
+
+    def _bind(self):
+        # All banks reference the same nine tables. Replacing a row never
+        # changes the table identity, so bind only at load and after bypass.
+        for (proj, key, *_), tensor in zip(self.fields, self.pool.tensors):
+            proj[key] = tensor
 
     def _read(self, fresh):
         # No MLX calls on the reader. These slots are disjoint from all hits.
-        for table, (data, offset, _) in zip(self.pool.buffers, self.sources):
-            n = table.shape[1]
+        if self.advice:
+            self.advice.submit(self.spans, fresh)
+        for table, (data, offset, n) in zip(self.pool.buffers, self.spans):
             for i, slot in fresh.items():
                 table[slot] = np.frombuffer(data, np.uint8, n, offset + i * n)
 
     def _run(self, x, mapping):
-        try:
-            for (proj, key, *_), tensor in zip(self.fields, self.pool.tensors):
-                proj[key] = tensor
-            return self.bank(x, mx.array(mapping, dtype=mx.uint32))
-        finally:
-            self._drop()
+        return self.bank(x, mx.array(mapping, dtype=mx.uint32))
 
     def __call__(self, x, indices):
-        slots = np.asarray(indices)
+        single = indices.size == indices.shape[-1]
+        if single:
+            route = indices.reshape(-1).tolist()
+            ids = list(dict.fromkeys(route))
+        else:
+            # Keep the first-seen admission order while avoiding a Python
+            # lookup per routing slot on long prompts.
+            slots = np.asarray(indices)
+            active, positions = np.unique(slots, return_index=True)
+            ids = active[positions.argsort()].tolist()
         self.pool.drain()
-        route = slots.reshape(-1).tolist()
-        ids = list(dict.fromkeys(route))
         if not ids or min(ids) < 0 or max(ids) >= self.count:
             raise ValueError("Invalid routed expert.")
         split = None
 
         def partial(records, positions):
             mapping = [records[route[i]] for i in positions]
-            return self._run(x, np.asarray(mapping, np.uint32).reshape(*slots.shape[:-1], -1))
+            return self._run(x, np.asarray(mapping, np.uint32).reshape(*indices.shape[:-1], -1))
 
         def dispatch(hits):
             nonlocal split
@@ -332,12 +382,19 @@ class _CachedExperts(_MappedExperts):
             split = result, hot, cold
 
         # Preserve SwitchGLU's sorted prefill. Only split a single routing row.
-        records = self.pool.cache.resolve(self.layer, ids, self._read,
-                                          dispatch if slots.size == slots.shape[-1] else None)
+        records = self.pool.cache.resolve(self.layer, ids, self._read, dispatch if single else None)
         if records is None:
-            return super().__call__(x, indices)
+            try:
+                return super().__call__(x, indices)
+            finally:
+                self._bind()
         if split is None:
-            mapping = np.asarray([records[i] for i in route], np.uint32).reshape(slots.shape)
+            if single:
+                mapping = np.asarray([records[i] for i in route], np.uint32).reshape(indices.shape)
+            else:
+                lookup = np.empty(self.count, dtype=np.uint32)
+                lookup[ids] = [records[i] for i in ids]
+                mapping = lookup[slots]
             output = self._run(x, mapping)
         else:
             result, hot, cold = split

@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.14.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.15.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -21,6 +21,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 - **Open Cluster.** See borrowed and shared capacity, allocated memory, active workloads and measured connections in the desktop app. [Read the dashboard](RESOURCES.md#read-the-cluster-dashboard).
 - **Cache individual experts.** On an Apple silicon Mac, [set one local MLX budget](MODELS.md#share-a-local-expert-cache-across-layers) for all Qwen3 MoE layers. Compare ordinary reads and asynchronous loading. Both options start off.
+- **Check for stalls.** The Mac local model screen can show disk reads and the time between generated tokens for cached runs. [Profile different prompts](MODELS.md#measure-decode-stability) and compare these with consecutive requests to the same worker.
 - **Choose a stage automatically.** Let Ramo [size a Qwen3 stage](MODELS.md#choose-a-stage-automatically) using available memory, grant limits and measured link latency before sending any weights.
 - **Connect a local application.** Run [`ramo serve`](sdk/API.md) to use chat or text completions with an OpenAI-compatible client. It runs locally by default. Peer delegation requires a separate decision at startup.
 - **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
@@ -40,7 +41,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.14.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.14.0/Ramo-0.14.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.15.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.15.0/Ramo-0.15.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -527,8 +528,12 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 ### Step 35 — Expand the local comparison
 
-- [ ] Measure long contexts, more prompt families, cold starts and memory pressure at several equal budgets. Include fully resident MLX where it fits.
-- [ ] Test more native layers and reduce CPU synchronization before attempting a full decoder comparison.
+On the 24 GiB M5, two mixed runs with a 6,000 MiB expert pool delivered **28.61 and 28.69 decode tokens/s** in aggregate. Individual replies ranged from 18.09 to 40.39. The 24 immediate repeats all cleared 28. Only two of 16 other short prompts did. [See the workload, latency and limits](STABILITY.md) before choosing a budget.
+
+- [x] Measure first use, repeats, prompt changes, code, prose and a longer prefill. Record process reads, token gaps and pressure. Compare fixed banks with a shared pool at equal weight capacity and sweep the pool budget separately.
+- [x] Avoid unused cached forward passes. Submit selected file ranges together on supported Macs. Verify output IDs before comparing speeds.
+- [x] Check [four native layers](backends/inferrax/README.md#compare-packed-gate-and-up-projections) and measure the cost of combining gate and up projections with and without route reuse.
+- [ ] Compare fully resident MLX on a host with enough headroom. The development M5 reached memory pressure with an 8 GiB pool.
 
 ### Step 36 — Evaluate placement on physical computers
 

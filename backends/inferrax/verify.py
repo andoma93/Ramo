@@ -18,7 +18,9 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def examples(directory):
+def examples(directory, depth=1):
+    """Yield per-layer reference rows with upstream activations from MLX only."""
+    from collections import deque
     import mlx.core as mx
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import load_model
@@ -35,36 +37,48 @@ def examples(directory):
             "Use the specified MLX checkpoint.")
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
     model, _ = load_model(directory, lazy=True, trust_remote_code=False)
-    layer, embed = model.model.layers[0], model.model.embed_tokens
-    del model  # Keep only first-layer and embedding references before evaluation.
-    requests = []
-    for prompt in PROMPTS:
-        tokens = tokenizer.encode(prompt).ids
-        embedded = embed(mx.array([tokens]))
-        mask = create_attention_mask(embedded, None)
-        residual = embedded + layer.self_attn(layer.input_layernorm(embedded), mask, None)
-        x = layer.post_attention_layernorm(residual)[:, -1:, :]
-        y = layer.mlp(x)
-        probabilities = mx.softmax(layer.mlp.gate(x), axis=-1, precise=True)
-        picked = mx.argpartition(probabilities, kth=-8, axis=-1)[..., -8:]
-        scores = mx.take_along_axis(probabilities, picked, axis=-1)
-        scores = scores / mx.sum(scores, axis=-1, keepdims=True)
-        mx.eval(x, y, picked, scores)
-        ids = picked.tolist()[0][0]
-        require(x.dtype == y.dtype == mx.bfloat16 and len(set(ids)) == 8, "Unexpected MLX layout.")
+    require(1 <= depth <= 4, "Limit the local check to the first four layers.")
+    layers = deque(model.model.layers[:depth])
+    states = [model.model.embed_tokens(mx.array([tokenizer.encode(prompt).ids])) for prompt in PROMPTS]
+    del model
+    mx.eval(*states)
+    batches = []
+    while layers:
+        layer = layers.popleft()
+        requests = []
+        for i, state in enumerate(states):
+            mask = create_attention_mask(state, None)
+            residual = state + layer.self_attn(layer.input_layernorm(state), mask, None)
+            normalized = layer.post_attention_layernorm(residual)
+            x = normalized[:, -1:, :]
+            y = layer.mlp(x)
+            probabilities = mx.softmax(layer.mlp.gate(x), axis=-1, precise=True)
+            picked = mx.argpartition(probabilities, kth=-8, axis=-1)[..., -8:]
+            scores = mx.take_along_axis(probabilities, picked, axis=-1)
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+            if layers:
+                # The next layer needs the whole causal sequence. Its input
+                # is never influenced by the experimental Rust implementation.
+                states[i] = residual + layer.mlp(normalized)
+            mx.eval(x, y, picked, scores, states[i])
+            ids = picked.tolist()[0][0]
+            require(x.dtype == y.dtype == mx.bfloat16 and len(set(ids)) == 8, "Unexpected MLX layout.")
 
-        def floats(array):
-            return array.astype(mx.float32).tolist()[0][0]
+            def floats(array):
+                return array.astype(mx.float32).tolist()[0][0]
 
-        base = dict(hidden=floats(x), reference=dict(ids=ids, output=floats(y)))
-        requests.extend([base, dict(base, route=dict(ids=ids, weights=floats(scores)))])
-    return requests
+            base = dict(hidden=floats(x), reference=dict(ids=ids, output=floats(y)))
+            requests.extend([base, dict(base, route=dict(ids=ids, weights=floats(scores)))])
+        batches.append(requests)
+        del layer
+        mx.clear_cache()
+    return batches
 
 
 def check(args):
     import numpy as np
 
-    requests = examples(args.model)
+    requests, = examples(args.model)
     data = "".join(json.dumps(item, allow_nan=False) + "\n" for item in requests)
     command = [args.binary.resolve(), "--model", args.model.resolve(), *PERMISSIONS,
                "--layer", "0", "--cache-mib", str(args.cache_mib), "--repeat", "2", "--emit-output"]

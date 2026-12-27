@@ -79,6 +79,8 @@ class ExpertPoolTest(unittest.TestCase):
             stats = pair[1].pool.cache.stats()
             self.assertEqual(stats["bypassed"], 8 if slots == 4 else 0)
             self.assertEqual(stats["overlap_batches"], 0)
+            reference, actual = self.run_route(pair, [[3, 5, 6, 2]])
+            self.assertTrue(self.mx.array_equal(reference, actual).item())
 
     def test_bad_route_cannot_read_next_tensor(self):
         pair = self.bank(0, None, 4, False)
