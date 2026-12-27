@@ -67,6 +67,12 @@ All 22 completions produced the same eight IDs. Model load took 2.25 s. Uploadin
 
 Moving the bank reduced measured MLX peak by 324 MiB and cut median decode speed by 72%. Total host memory also includes the provider's 324 MiB allocation. Shipping selected weights in the decode loop is expensive even on one host. This experiment provides no evidence of a speedup over resident inference or another distributed runtime.
 
+### First generation and repeated use
+
+A separate 32-token local check with the same prompt and streaming option gave 4.0 tokens/s in the Mac window, with 3.10 s to the first token. The app closes the worker after each run. Three requests in one fresh SDK session returned the same 32 IDs as one another. The first reached 5.64 tokens/s and the next two reached 21.19 and 22.36 tokens/s. First-token delays were 3.17 s, 447 ms and 276 ms. No KV state was reused. The OS file cache was uncontrolled. These observations illustrate startup variability and do not isolate its causes.
+
+### Reproduce the storage test
+
 The [opt-in integration test](agent/trained_test.go) checks the selected endpoints using temporary fingerprints, compares every output ID, and verifies allocation and release on both sides. To reproduce it, export `RAMO_SDK_PYTHON` for the installed MLX environment's interpreter, `RAMO_TEST_QWEN` for the checkpoint folder and `RAMO_SDK_AGENT` and `RAMO_WORKER` for the two executables in the installed app. Use absolute paths. Set `RAMO_TEST_LINK` to a trusted local interface ID from `ramo info`. This test advertises one temporary provider on that interface.
 
 ```sh
