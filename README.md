@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.16.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.17.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -42,7 +42,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.16.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.16.0/Ramo-0.16.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, download the [0.17.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.17.0/Ramo-0.17.0-arm64.dmg) or [build from source](#build-on-a-mac).
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. Follow the [desktop demo](#desktop-demo). To stop all access, use **Stop all & disconnect** or quit. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
@@ -544,6 +544,15 @@ With a different prompt on each request, the 24 GiB M5 delivered **24.69 decode 
 - [x] Respect the local memory ceiling and resize between requests as headroom changes.
 - [x] Profile routing waits, file reads, CPU time and Metal synchronization. Check identical outputs across policies on 12 distinct prompts.
 - [ ] Sustain 35 decode tokens/s on every prompt. Keep the [changing-prompt benchmark](SWITCHING.md) separate from warm repeats.
+
+### Step 35.2 — Measure local Metal decode with changing prompts
+
+The [experimental decoder](METAL.md) supports the full 4-bit Qwen3-30B-A3B checkpoint on Apple silicon. It starts off. Enable **Experimental Metal decode** in the Mac expert cache controls or add `--experimental-metal` to a local cached MLX command.
+
+- [x] Select eight experts on Metal and verify groups of hot layers with one host check. Recompute from the first miss and restore subsequent attention positions.
+- [x] Hint selected file ranges using the next router or recent activity, with a per-token budget and per-request history.
+- [x] Fuse the quantized gate, up and SwiGLU operations. Check BF16 outputs against MLX and compare greedy token IDs on changed and held-out prompts.
+- [ ] Reach at least 35 decode tokens/s on **every** changing prompt, including first use.
 
 ### Step 36 — Evaluate placement on physical computers
 

@@ -17,14 +17,17 @@ struct LocalExpertCache: Equatable {
     let asynchronous: Bool
     let adaptive: Bool
     let keepLoaded: Bool
+    let experimentalMetal: Bool
 
-    init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false) {
+    init?(_ text: String, asynchronous: Bool, adaptive: Bool = false, keepLoaded: Bool = false,
+          experimentalMetal: Bool = false) {
         guard text.utf8.count <= 5, text.utf8.allSatisfy({ (48...57).contains($0) }),
               let value = Int(text), (32...65_536).contains(value) else { return nil }
         mib = value
         self.asynchronous = asynchronous
         self.adaptive = adaptive
         self.keepLoaded = keepLoaded
+        self.experimentalMetal = experimentalMetal
     }
 }
 
@@ -97,12 +100,14 @@ final class LocalModelRunner: ObservableObject {
         let expertCacheMiB: Int?
         let asyncExperts: Bool?
         let adaptiveCache: Bool?
+        let experimentalMetal: Bool?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
             case gpuLayers = "gpu_layers"
             case expertCacheMiB = "expert_cache_mib", asyncExperts = "async_experts"
             case adaptiveCache = "adaptive_cache"
+            case experimentalMetal = "experimental_metal"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -120,6 +125,7 @@ final class LocalModelRunner: ObservableObject {
             self.expertCacheMiB = cache?.mib
             self.asyncExperts = cache?.asynchronous
             self.adaptiveCache = cache?.adaptive == true ? true : nil
+            self.experimentalMetal = cache?.experimentalMetal == true ? true : nil
         }
 
         var frame: Data? {
@@ -187,7 +193,7 @@ final class LocalModelRunner: ObservableObject {
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.16.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.17.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -235,7 +241,7 @@ final class LocalModelRunner: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.child === task else { return }
                     self.finish()
-                    self.error = "The session ended. Check Ramo SDK 0.16.0, available memory and the prompt length."
+                    self.error = "The session ended. Check Ramo SDK 0.17.0, available memory and the prompt length."
                 }
             }
         }
@@ -333,7 +339,7 @@ final class LocalModelRunner: ObservableObject {
                 } else if offload {
                     self.error = "GPU generation failed. Check Metal support in llama.cpp, available memory and the model."
                 } else if cache != nil {
-                    self.error = "Expert cache run failed. Check Ramo SDK 0.16.0, the streamed Qwen3 MoE model and available memory."
+                    self.error = "Expert cache run failed. Check Ramo SDK 0.17.0, the streamed Qwen3 MoE model and available memory."
                 } else {
                     self.error = "Generation failed. Check the installed Ramo SDK, backend, model and prompt length."
                 }
@@ -410,12 +416,14 @@ struct LocalModelSheet: View {
     @State private var cacheBudget = "512"
     @State private var asyncExperts = false
     @State private var adaptiveCache = false
+    @State private var experimentalMetal = false
     @State private var keepLoaded = false
     @State private var selectionError: String?
 
     private var cache: LocalExpertCache? {
         guard backend == .mlx, stream, cacheEnabled else { return nil }
-        return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache, keepLoaded: keepLoaded)
+        return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache,
+                                keepLoaded: keepLoaded, experimentalMetal: experimentalMetal)
     }
 
     private var available: Bool {
@@ -521,14 +529,19 @@ struct LocalModelSheet: View {
         }
         .onChange(of: stream) { _, enabled in if !enabled { cacheEnabled = false } }
         .onChange(of: cacheEnabled) { _, enabled in
-            if !enabled { asyncExperts = false; adaptiveCache = false; keepLoaded = false }
+            if !enabled {
+                asyncExperts = false
+                adaptiveCache = false
+                experimentalMetal = false
+                keepLoaded = false
+            }
         }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.16.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.17.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -599,6 +612,9 @@ struct LocalModelSheet: View {
                 Text(adaptiveCache ? "Adaptive · Up to \(cacheBudget) MiB" : "Expert cache · \(cacheBudget) MiB")
                     .foregroundStyle(.secondary).fixedSize()
             }
+            if experimentalMetal {
+                Label("Experimental Metal decode", systemImage: "cpu").foregroundStyle(.secondary)
+            }
             promptEditor
             Text("Each prompt starts with a fresh context. Unload the model to change the environment or cache settings.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -633,6 +649,12 @@ struct LocalModelSheet: View {
                             .help("Try to read missing experts while computing with cached weights.")
                         Toggle("Adaptive cache", isOn: $adaptiveCache)
                             .help("Let Ramo choose a cache size within your limit.")
+                    }
+                    HStack {
+                        Toggle("Experimental Metal decode", isOn: $experimentalMetal)
+                            .help("Try the optimized Metal kernels for single-token decoding. Performance varies by model and cache size.")
+                        Spacer()
+                        Text("Qwen3-30B-A3B · 4-bit only").font(.caption).foregroundStyle(.secondary)
                     }
                     if adaptiveCache {
                         Text("Ramo can use a smaller cache within your limit. The result shows the active size.")
@@ -709,6 +731,7 @@ struct LocalModelSheet: View {
         cacheBudget = "512"
         asyncExperts = false
         adaptiveCache = false
+        experimentalMetal = false
         keepLoaded = false
         selectionError = nil
         runner.clear()
@@ -744,7 +767,13 @@ struct LocalModelSheet: View {
 
     private func output(_ result: LocalGeneration) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Output · \(result.count) tokens").font(.headline)
+            HStack {
+                Text("Output · \(result.count) tokens").font(.headline)
+                Spacer()
+                if experimentalMetal {
+                    Text("Experimental Metal decode").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             ScrollView {
                 Text(verbatim: result.text.isEmpty ? "The model returned no text." : result.text)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)

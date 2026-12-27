@@ -102,12 +102,30 @@ class DesktopSessionTests(unittest.TestCase):
         self.assertEqual(self.run_main(frame(request), "--other"), 1)
         self.load.assert_called_once()
 
+    def test_experimental_metal_is_opt_in_for_the_entire_session(self):
+        on = dict(REQUEST, experimental_metal=True)
+        self.assertEqual(self.run_main(frame(on)), 0)
+        self.load.assert_called_once_with("mlx", MODEL, 2048, True, expert_cache_mib=64,
+                                          async_experts=True, experimental_metal=True)
+        self.assertNotIn("experimental_metal", self.channel.records()[0])
+        for first, changed in ((on, REQUEST), (REQUEST, on)):
+            self.load.reset_mock()
+            self.channel = Output()
+            self.assertEqual(self.run_main(frame(first) * 2 + frame(changed), "--session"), 1)
+            self.load.assert_called_once()
+            self.assertEqual(self.model.tokens.call_count, 2)
+            self.model.close.assert_called_once()
+            self.assertEqual(len(self.channel.records()), 2)
+
     def test_session_requires_cached_local_mlx(self):
         base = dict(backend="mlx", path=str(MODEL), prompt="sample", limit=1)
         for request in (base, dict(base, stream=True), dict(base, backend="llama"),
                         dict(base, stream=True, adaptive_cache=True), dict(REQUEST, stream=False),
                         dict(REQUEST, expert_cache_mib=True), dict(REQUEST, lease="peer"),
-                        dict(REQUEST, adaptive_cache=1), dict(REQUEST, adaptive_cache="true")):
+                        dict(REQUEST, adaptive_cache=1), dict(REQUEST, adaptive_cache="true"),
+                        dict(base, stream=True, experimental_metal=True),
+                        dict(REQUEST, experimental_metal=False), dict(REQUEST, experimental_metal=1),
+                        dict(REQUEST, experimental_metal="true"), dict(REQUEST, experimental_metal=None)):
             with self.subTest(request=request):
                 self.assertEqual(self.run_main(frame(request), "--session"), 1)
         self.load.assert_not_called()

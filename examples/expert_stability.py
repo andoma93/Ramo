@@ -33,6 +33,29 @@ CHANGES = PROMPTS + (
     "Translate into French: The wooden gate opens onto a small garden.",
     "Give three steps for tracing a slow database query. First,",
 )
+HELD_OUT = (
+    "An architect designing a quiet reading room should consider",
+    "In italiano, la differenza tra un vulcano attivo e uno spento è",
+    "A train leaves at noon and travels 90 kilometers at 60 kilometers per hour. It arrives at",
+    "Complete this Rust function.\nfn sum_even(values: &[i32]) -> i32 {\n",
+    "The lighthouse sent its last signal before dawn. Three miles away,",
+    "Provide three ways a small shop can reduce packaging waste. First,",
+    "Translate into Spanish: My grandmother always keeps a notebook in her kitchen.",
+    "Name two differences between a violin and a cello. The first is",
+    "A table orders has columns id, city and amount. Write a query for total sales per city.\nSELECT",
+    "In chess, a knight on the edge of the board can",
+    "Explain to a child how a rainbow forms. A rainbow appears when",
+    "Here is an example of a Python generator for Fibonacci numbers.\n\ndef fibonacci():\n",
+)
+
+
+def decode_stats(model):
+    values = dict(route_groups=0, route_hits=0, route_retries=0, prefetch_hints=0, prefetch_matches=0)
+    for key in ("_router", "_predictor"):
+        component = getattr(model, key, None)
+        if component is not None:
+            values.update(component.stats())
+    return values
 
 
 def schedule(repeats, long_tokens):
@@ -123,8 +146,15 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--policy", required=True,
                         help="fixed-N, sync-MiB, async-MiB, plain-MiB, adaptive-MiB, adaptive_async-MiB or resident")
-    parser.add_argument("--changes", action="store_true",
+    schedule_options = parser.add_mutually_exclusive_group()
+    schedule_options.add_argument("--changes", action="store_true",
                         help="Use 12 distinct prompts once each, replacing the repeat and long schedule")
+    schedule_options.add_argument("--held-out", action="store_true", help="Use the second set of 12 prompts")
+    parser.add_argument("--device-routing", action="store_true")
+    parser.add_argument("--predictive-prefetch", action="store_true")
+    parser.add_argument("--fused-experts", action="store_true")
+    parser.add_argument("--experimental-metal", action="store_true", help="Enable all three decode experiments")
+    parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
     parser.add_argument("--cpu", action="store_true", required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
     parser.add_argument("--tokens", type=int, default=32)
@@ -135,6 +165,13 @@ def main():
             not 0 <= args.long_tokens <= 2048 - args.tokens):
         parser.error("Use 2–128 tokens, 1–20 repeats and at most 2048 tokens of total context.")
     kwargs = options(args.policy)
+    config = dict(device=args.device_routing or args.experimental_metal,
+                  prefetch=args.predictive_prefetch or args.experimental_metal,
+                  fused=args.fused_experts or args.experimental_metal)
+    if any(config.values()) and not kwargs.get("expert_cache_mib"):
+        parser.error("Decode experiments require a global cache.")
+    if any(config.values()):
+        args.decode_counters = True
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       TOKENIZERS_PARALLELISM="false", HF_HUB_DISABLE_TELEMETRY="1")
     from ramo._mlx import MLXBackend, _CachedExperts, _MappedExperts
@@ -148,28 +185,37 @@ def main():
     _MappedExperts._select = timed(_MappedExperts._select, timer)
     start = time.monotonic_ns()
     model = MLXBackend(args.model.resolve(), 2048, **kwargs)
-    load_ms = round((time.monotonic_ns() - start) / 1e6, 3)
     try:
+        if any(config.values()):
+            model.experimental_decode(**config)
+        load_ms = round((time.monotonic_ns() - start) / 1e6, 3)
         if args.policy.startswith("plain-"):
             model._advice.enabled = False
-        inputs = [model.encode(p) for p in (CHANGES if args.changes else PROMPTS)]
-        if args.long_tokens and not args.changes:
+        prompts = HELD_OUT if args.held_out else CHANGES if args.changes else PROMPTS
+        inputs = [model.encode(p) for p in prompts]
+        if args.long_tokens and not (args.changes or args.held_out):
             text = "".join(f"Entry {i}. {PARAGRAPH}" for i in range(100))
             inputs.append(model.encode(text)[:args.long_tokens])
         reference = {}
         rows = []
         release = version("ramo-sdk")
-        plan = ([("switch" if i else "first", i) for i in range(len(inputs))] if args.changes
+        plan = ([("switch" if i else "first", i) for i in range(len(inputs))] if args.changes or args.held_out
                 else schedule(args.repeats, args.long_tokens))
         for step, (case, index) in enumerate(plan):
             if snapshot()["pressure_level"] != 1:
                 raise SystemExit("Stopped under memory pressure.")
+            before = decode_stats(model) if args.decode_counters else None
             result = measure(model, inputs[index], args.tokens, timer)
             if result["token_sha256"] != reference.setdefault(index, result["token_sha256"]):
                 raise SystemExit("Repeated prompt changed output. Discard these results.")
             row = dict(sdk=release, policy=args.policy, step=step, case=case, prompt=index,
                        load_ms=load_ms, active_mib=getattr(model, "active_cache_mib",
                                                          kwargs.get("expert_cache_mib", "")), **result)
+            if args.held_out:
+                row["case"] = "held_" + case
+            if before is not None:
+                row.update({name: int(value) for name, value in config.items()})
+                row.update({key: value - before[key] for key, value in decode_stats(model).items()})
             rows.append(row)
     finally:
         model.close()

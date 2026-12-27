@@ -927,7 +927,7 @@ struct ModelTests {
         precondition(mlx["gpu_layers"] == nil && mlx["stream"] as? Bool == true)
         for request in [cpu, gpu, mlx] {
             precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil &&
-                         request["adaptive_cache"] == nil)
+                         request["adaptive_cache"] == nil && request["experimental_metal"] == nil)
         }
         for invalid in ["", "31", "65537", "0", "33.0", " 32", "+32", "1e2", "32 MiB"] {
             precondition(LocalExpertCache(invalid, asynchronous: true) == nil)
@@ -942,8 +942,20 @@ struct ModelTests {
             let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
             precondition(request["stream"] as? Bool == true && request["gpu_layers"] == nil &&
                          request["resident_layers"] == nil && request["expert_cache_mib"] as? Int == cache.mib &&
-                         request["async_experts"] as? Bool == cache.asynchronous && request["adaptive_cache"] == nil)
+                         request["async_experts"] as? Bool == cache.asynchronous &&
+                         request["adaptive_cache"] == nil && request["experimental_metal"] == nil)
             precondition(LocalGeneration.parse(frame, limit: 2, cache: cache) == nil)
+        }
+        for keep in [false, true] {
+            let config = LocalExpertCache("64", asynchronous: false, adaptive: keep, keepLoaded: keep,
+                                          experimentalMetal: true)!
+            let request = try fields(input(.mlx, metal: true, stream: true, cache: config)!)
+            precondition(request["experimental_metal"] as? Bool == true && request["gpu_layers"] == nil)
+            precondition((request["adaptive_cache"] as? Bool) == (keep ? true : nil))
+            precondition(input(.mlx, metal: true, cache: config) == nil)
+            precondition(input(.mlx, stream: true, cache: config) == nil)
+            precondition(input(.mlx, cpu: false, metal: true, stream: true, cache: config) == nil)
+            precondition(input(.llama, metal: true, stream: true, cache: config) == nil)
         }
         func cached(_ stats: String) -> Data {
             Data((reply.dropLast() + ",\"expert_cache\":" + stats + "}\n").utf8)
@@ -954,7 +966,7 @@ struct ModelTests {
         for config in [adaptive, persistent] {
             let request = try fields(input(.mlx, metal: true, stream: true, cache: config)!)
             precondition(request["adaptive_cache"] as? Bool == true && request["request_index"] == nil &&
-                         request["session"] == nil)
+                         request["session"] == nil && request["experimental_metal"] == nil)
             precondition(input(.mlx, cpu: false, metal: true, stream: true, cache: config) == nil)
             precondition(input(.mlx, stream: true, cache: config) == nil)
             precondition(input(.llama, metal: true, cache: config) == nil)
@@ -1043,8 +1055,11 @@ struct ModelTests {
                   let prompt = request["prompt"] as? String, let limit = request["limit"] as? Int else { exit(1) }
             if prompt == "wait" { sleep(8); exit(1) }
             if prompt == "exit" { exit(1) }
+            let experimental = request["experimental_metal"] as? Bool == true
+            guard experimental || request["experimental_metal"] == nil else { exit(1) }
+            let suffix = experimental ? "|experimental" : ""
             var reply: [String: Any] = [
-                "text": "\(getpid())|\(prompt)|\(limit)", "count": 1, "elapsed_ms": 10,
+                "text": "\(getpid())|\(prompt)|\(limit)\(suffix)", "count": 1, "elapsed_ms": 10,
                 "expert_cache": ["hits": index - 1, "misses": 1, "peak_bytes": 100, "overlap_batches": 0]
             ]
             if keep { reply["request_index"] = prompt == "stale" ? 1 : index }
@@ -1076,10 +1091,11 @@ struct ModelTests {
         let runner = LocalModelRunner(isActive: { foreground })
         defer { runner.cancel() }
 
-        func launch(_ runner: LocalModelRunner, keep: Bool = true, adaptive: Bool = true) {
+        func launch(_ runner: LocalModelRunner, keep: Bool = true, adaptive: Bool = true, experimental: Bool = false) {
             runner.start(model: model, environment: folder, backend: .mlx, checkpoint: folder,
                          prompt: "first", limit: 2, allowCPU: true, allowMetal: true, stream: true,
-                         cache: LocalExpertCache("64", asynchronous: false, adaptive: adaptive, keepLoaded: keep))
+                         cache: LocalExpertCache("64", asynchronous: false, adaptive: adaptive, keepLoaded: keep,
+                                                 experimentalMetal: experimental))
         }
         func wait(_ done: () -> Bool) async throws {
             for _ in 0..<300 {
@@ -1099,12 +1115,13 @@ struct ModelTests {
         launch(runner, keep: false)
         try await wait { !runner.running }
         precondition(!runner.loaded && model.idle && runner.result?.requestIndex == nil &&
-                     runner.result?.activeCacheMiB == 32)
+                     runner.result?.activeCacheMiB == 32 && runner.result?.text.hasSuffix("|first|2") == true)
         try await stopped(pid(runner))
-        launch(runner)
+        launch(runner, experimental: true)
         try await wait { !runner.running }
         precondition(runner.loaded && model.localRunActive && !model.idle &&
-                     runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == 32)
+                     runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == 32 &&
+                     runner.result?.text.hasSuffix("|first|2|experimental") == true)
         let first = pid(runner)
         runner.clear()
         foreground = false
@@ -1116,7 +1133,7 @@ struct ModelTests {
         runner.generateAgain(prompt: "busy", limit: 4)
         try await wait { !runner.running }
         precondition(runner.loaded && runner.result?.requestIndex == 2 && runner.result?.expertCache?.hits == 1 &&
-                     runner.result?.text == "\(first)|next\nline|4")
+                     runner.result?.text == "\(first)|next\nline|4|experimental")
         runner.cancel()
         runner.generateAgain(prompt: "ended", limit: 4)
         precondition(!runner.running && !runner.loaded && model.idle)

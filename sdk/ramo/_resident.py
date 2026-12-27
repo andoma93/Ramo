@@ -33,6 +33,28 @@ class GlobalExpertCache:
         self._previous = {} if self.slots < round_size else None
         self._hits = self._misses = self._evictions = self._bypassed = self._overlap = self._peak = 0
         self._closed = False
+        self.slot_map = None
+
+    def enable_lookup(self, layers, experts):
+        """Track resident indices for speculative, read-only Metal dispatch."""
+        self.slot_map = [[0] * experts for _ in range(layers)]
+        for queue in (self._cold, self._hot):
+            for (layer, expert), slot in queue.items():
+                self.slot_map[layer][expert] = slot
+
+    def confirm_hits(self, layer, ids):
+        """Commit a GPU route only if every slot belonged to its routed expert."""
+        if self._closed or self.slot_map is None:
+            raise RuntimeError("No active Metal lookup.")
+        if any((layer, i) not in self._cold and (layer, i) not in self._hot for i in ids):
+            return False
+        unique = dict.fromkeys(ids)
+        for i in unique:
+            self._touch((layer, i))
+        self._hits += len(unique)
+        if self._previous is not None:
+            self._previous[layer] = set(unique)
+        return True
 
     def stats(self):
         return dict(capacity_bytes=self.capacity, resident_bytes=(len(self._hot) + len(self._cold)) * self.size,
@@ -69,6 +91,8 @@ class GlobalExpertCache:
                 if key is None:
                     break
                 self._free.append(queue.pop(key))
+                if self.slot_map is not None:
+                    self.slot_map[key[0]][key[1]] = 0
                 self._evictions += 1
         self._peak = max(self._peak, (self.slots - len(self._free) + needed) * self.size)
 
@@ -114,6 +138,8 @@ class GlobalExpertCache:
         previous = self._previous.get(layer, ()) if self._previous is not None else ()
         for i, slot in fresh.items():
             records[i] = slot
+            if self.slot_map is not None:
+                self.slot_map[layer][i] = slot
             if i in previous:
                 # This still counts as a miss and requires a complete read.
                 self._protect((layer, i), slot)
@@ -125,6 +151,7 @@ class GlobalExpertCache:
 
     def close(self):
         self._closed = True
+        self.slot_map = None
         if self._reader is not None:
             self._reader.shutdown(wait=True)
         self._cold.clear()

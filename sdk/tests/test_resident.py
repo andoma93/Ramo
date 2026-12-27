@@ -210,8 +210,28 @@ class LocalCacheProtocolTests(unittest.TestCase):
             load = json.loads(child.stdin.getvalue())
             self.assertNotIn("expert_cache_mib", load)
             self.assertNotIn("async_experts", load)
+            self.assertNotIn("experimental_metal", load)
         with self.assertRaises(Unavailable):
             model.expert_cache_stats()
+
+    def test_experimental_metal_requires_cached_local_mlx_and_explicit_consent(self):
+        for invalid in (dict(cpu=False), dict(gpu=False), dict(stream=False), dict(resident_layers=1),
+                        dict(expert_cache_mib=0), dict(experimental_metal=1), dict(experimental_metal="true"),
+                        dict(experimental_metal=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.mlx(**(dict(experimental_metal=True) | invalid))
+        with self.assertRaises(ValueError):
+            LocalModel("llama", __file__, cpu=True, gpu=True, gpu_layers=-1, experimental_metal=True)
+        self.launch.assert_not_called()
+        child = self.script(frame(done=counters()))
+        with self.mlx(experimental_metal=True) as model:
+            self.assertEqual(model.expert_cache_stats(), counters())
+            load, stats = map(json.loads, child.stdin.getvalue().splitlines())
+            self.assertIs(load["experimental_metal"], True)
+            self.assertEqual(stats, dict(op="expert_cache_stats"))
+            with self.assertRaisesRegex(RamoError, "local expert caching"), model.remote_experts(
+                    Mock(), layer=0, share_weights=True, share_activations=True):
+                self.fail("Experimental decoding cannot delegate experts.")
 
     def test_cache_configuration_and_reports_remain_on_the_owner_thread(self):
         for size, asynchronous in ((32, False), (65536, True)):

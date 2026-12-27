@@ -6,14 +6,63 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ramo import Generation
 from ramo.__main__ import main
 from ramo._desktop import generate
-from ramo._model_worker import complete
+from ramo._model_worker import complete, load, run
+
+
+class ExperimentalWorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(__file__).resolve().parent
+        self.backend = Mock()
+        self.model = self.backend.return_value
+        self.model.offloaded = 0
+        fake = patch.dict(sys.modules, {"ramo._mlx": SimpleNamespace(MLXBackend=self.backend)})
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_worker_validates_the_cache_before_load(self):
+        for options in (dict(expert_cache_mib=0), dict(experimental_metal=1), dict(resident_layers=1)):
+            with self.assertRaises(ValueError):
+                load("mlx", self.path, 2048, True,
+                     **(dict(expert_cache_mib=32, experimental_metal=True) | options))
+        with self.assertRaises(ValueError):
+            load("mlx", self.path, 2048, False, expert_cache_mib=32, experimental_metal=True)
+        self.backend.assert_not_called()
+        self.assertIs(load("mlx", self.path, 2048, True, expert_cache_mib=32), self.model)
+        self.model.experimental_decode.assert_not_called()
+
+    def test_setup_failure_closes_without_falling_back(self):
+        self.model.experimental_decode.side_effect = ValueError("unavailable")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            load("mlx", self.path, 2048, True, expert_cache_mib=32, experimental_metal=True)
+        self.model.close.assert_called_once_with()
+        self.backend.assert_called_once()
+
+    def test_worker_configures_once_and_blocks_reconfiguration_and_peer_operations(self):
+        start = dict(op="load", backend="mlx", path=str(self.path), context=2048, stream=True,
+                     expert_cache_mib=32, experimental_metal=True)
+        self.model.expert_cache_stats.return_value = {"hits": 2}
+        for change in (dict(op="generate", experimental_metal=False, prompt=[1], limit=2),
+                       dict(op="remote", layer=0), dict(op="stage", layer=0, layers=1), dict(op="attach", layer=0)):
+            self.backend.reset_mock()
+            channel = io.BytesIO()
+            requests = [start, dict(op="expert_cache_stats"), change]
+            run(channel, io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in requests)))
+            opened, stats, denied = map(json.loads, channel.getvalue().splitlines())
+            self.assertIs(opened["done"], True)
+            self.assertEqual(stats, {"done": {"hits": 2}})
+            self.assertIn("error", denied)
+            self.model.experimental_decode.assert_called_once_with(device=True, prefetch=True, fused=True)
+            self.model.close.assert_called_once_with()
+            for operation in (self.model.remote, self.model.attach, self.model.stage, self.model.tokens):
+                operation.assert_not_called()
 
 
 class GenerationTest(unittest.TestCase):

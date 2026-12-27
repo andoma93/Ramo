@@ -289,13 +289,18 @@ def configure_streaming(parser):
                         help="Overlap expert loading and computation with a positive --expert-cache-mib budget")
     parser.add_argument("--adaptive-cache", action="store_true",
                         help="Adjust local MLX memory between prompts, up to --expert-cache-mib")
+    parser.add_argument("--experimental-metal", action="store_true",
+                        help="Enable experimental Metal decoding for local cached MLX at startup")
 
 
 def local_cache_options(args, *, sharing):
     """Keep local streaming independent from the peer storage cache."""
     size = args.expert_cache_mib
     adaptive = getattr(args, "adaptive_cache", False)
+    experimental = getattr(args, "experimental_metal", False)
     if size == 0:
+        if experimental:
+            raise ValueError("--experimental-metal requires a positive --expert-cache-mib budget.")
         if adaptive:
             raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")
         if args.async_experts:
@@ -310,6 +315,8 @@ def local_cache_options(args, *, sharing):
     options = dict(expert_cache_mib=size, async_experts=args.async_experts)
     if adaptive:
         options["adaptive_cache"] = True
+    if experimental:
+        options["experimental_metal"] = True
     return options
 
 

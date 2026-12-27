@@ -11,8 +11,8 @@ from pathlib import Path
 from ._model_worker import complete, load
 from ._macos_io import delta, snapshot
 
-_FIELDS = {"backend", "path", "prompt", "limit", "stream", "gpu_layers", "expert_cache_mib", "async_experts",
-           "adaptive_cache"}
+_CACHE_FIELDS = {"expert_cache_mib", "async_experts", "adaptive_cache", "experimental_metal"}
+_FIELDS = {"backend", "path", "prompt", "limit", "stream", "gpu_layers"} | _CACHE_FIELDS
 _MAX_REQUEST = 65536
 _MAX_REPLY = 1048576
 _IDLE_SECONDS = 150
@@ -47,7 +47,7 @@ def _settings(request):
     if not path.is_absolute():
         raise ValueError("Expected a local model.")
     options = dict(gpu_layers=-1) if "gpu_layers" in request else {}
-    if "expert_cache_mib" in request or "async_experts" in request or "adaptive_cache" in request:
+    if _CACHE_FIELDS.intersection(request):
         budget = request.get("expert_cache_mib")
         asynchronous = request.get("async_experts", False)
         if (request["backend"] != "mlx" or request.get("stream") is not True
@@ -55,10 +55,11 @@ def _settings(request):
                 or type(asynchronous) is not bool):
             raise ValueError("Expert caching requires streamed MLX and a 32–65536 MiB budget.")
         options.update(expert_cache_mib=budget, async_experts=asynchronous)
-        if "adaptive_cache" in request:
-            if request["adaptive_cache"] is not True:
-                raise ValueError("Explicitly enable adaptive caching or omit it.")
-            options["adaptive_cache"] = True
+        for flag in ("adaptive_cache", "experimental_metal"):
+            if flag in request:
+                if request[flag] is not True:
+                    raise ValueError(f"Explicitly enable {flag} or omit it.")
+                options[flag] = True
     return path, options
 
 

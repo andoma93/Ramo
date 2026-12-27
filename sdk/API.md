@@ -22,6 +22,8 @@ For streamed Qwen3 MoE on this Mac, replace `--resident-layers 10` with `--exper
 
 With a positive local expert cache, the operator can also set `--adaptive-cache`. The worker applies its [memory policy](../MODELS.md#adapt-the-cache-to-available-memory) between requests. The configured ceiling remains unchanged. Read `active_bytes` and `resizes` inside `expert_cache` to track the active allocation. The API client cannot change these settings.
 
+For cached local 4-bit Qwen3-30B-A3B, the operator can enable [experimental Metal decode](../METAL.md) with `--experimental-metal` when starting the server. HTTP requests cannot enable it or switch modes.
+
 | Client setting | Value |
 | --- | --- |
 | Base URL | `http://127.0.0.1:8080/v1` |

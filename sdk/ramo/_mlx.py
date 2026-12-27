@@ -45,6 +45,7 @@ class MLXBackend:
         self.model, config = load_model(path, lazy=stream, trust_remote_code=False)
         self.files = []
         self._pool = None
+        self._router = self._predictor = None
         self._advice = ReadAhead() if expert_cache_mib else None
         self._control = None
         self._stage_control = None
@@ -94,6 +95,37 @@ class MLXBackend:
     def peak_bytes(self):
         return mx.get_peak_memory()
 
+    def experimental_decode(self, *, device=False, prefetch=False, fused=False):
+        """Set up optional paths once, before the first local request."""
+        if (not self._pool or self._pool.cache.stats()["resident_bytes"] or self._router
+                or self._predictor or any(type(v) is not bool for v in (device, prefetch, fused))):
+            raise ValueError("Select decode experiments on a fresh expert pool.")
+        blocks = self.model.model.layers
+        args = self.model.args
+        if (self.model.model_type != "qwen3_moe" or args.hidden_size != 2048
+                or args.moe_intermediate_size != 768 or args.tie_word_embeddings
+                or args.num_experts != 128 or args.num_experts_per_tok != 8
+                or self.model.model.pipeline_size != 1 or len(blocks) != 48):
+            raise ValueError("Expected the local 4-bit Qwen3 30B MoE decoder.")
+        banks = [block.mlp.switch_mlp for block in blocks]
+        if device:
+            from ._gpu_route import DeviceRouter
+            self._router = DeviceRouter(blocks)
+            self._pool.cache.enable_lookup(len(banks), 128)
+        if prefetch:
+            from ._predict import Predictor
+            self._predictor = Predictor()
+            spans = [bank.spans for bank in banks]
+            for bank in banks:
+                bank.predictor = self._predictor
+                bank.layers = spans
+        if fused:
+            for bank in banks:
+                bank.fused = True
+                bank._bind()
+                if bank.kernel is None:
+                    raise ValueError("Unsupported Metal expert layout.")
+
     def expert_cache_stats(self):
         if not self._pool:
             return {}
@@ -125,6 +157,8 @@ class MLXBackend:
             bank.pool = replacement
             bank._bind()
         self._pool = replacement
+        if getattr(self, "_router", None):
+            replacement.cache.enable_lookup(len(banks), 128)
         self.active_cache_mib = target
 
     def tokens(self, prompt, limit):
@@ -135,13 +169,23 @@ class MLXBackend:
         mx.reset_peak_memory()
         with wired_limit(self.model, [generation_stream]):
             if self._pool:
-                # Routing forces a host synchronization at every streamed
-                # layer. Looking ahead here delays the current token and reads
+                # The standard router waits at every streamed layer.
+                # Generating one token ahead delays the current token and reads
                 # weights for a complete extra pass at the output limit.
-                for token in _cached_decode(self.model, prompt, limit, self.eos):
-                    if self._budget:
-                        check_pressure(snapshot()["pressure_level"])
-                    yield token
+                if self._router:
+                    self._router.reset()
+                if self._predictor:
+                    self._predictor.reset()
+                try:
+                    for token in _cached_decode(self.model, prompt, limit, self.eos, self._router):
+                        if self._budget:
+                            check_pressure(snapshot()["pressure_level"])
+                        yield token
+                finally:
+                    if self._predictor:
+                        self._predictor.reset()
+                    if self._router:
+                        self._router.reset()
             else:
                 for token, _ in generate_step(mx.array(prompt), self.model, max_tokens=limit):
                     if token in self.eos:
@@ -226,7 +270,7 @@ class MLXBackend:
             data.close()
 
 
-def _cached_decode(model, prompt, limit, eos):
+def _cached_decode(model, prompt, limit, eos, router=None):
     """Greedy MLX-LM semantics with one forward pass per requested token."""
     cache = make_prompt_cache(model)
     tokens = mx.array(prompt)
@@ -241,7 +285,9 @@ def _cached_decode(model, prompt, limit, eos):
         current = tokens[-1:]
     for _ in range(limit):
         with mx.stream(generation_stream):
-            logits = model(current[None], cache=cache)[:, -1, :]
+            outputs = router(model, current[None], cache) if router else model(current[None], cache=cache)
+            logits = outputs[:, -1, :]
+            del outputs
             current = greedy_sampler(logits - mx.logsumexp(logits, keepdims=True))
             token = current.item()
         if token in eos:
@@ -374,6 +420,8 @@ class _CachedExperts(_MappedExperts):
                  round_size=0, advice=None, adaptive=False):
         super().__init__(bank, count, index, layer)
         self.layer, self.count = layer, count
+        self.fused = False
+        self.kernel = self.predictor = None
         self.pool = pool or _ExpertPool(self, capacity, total, asynchronous, round_size, adaptive)
         if self.pool.layout != [f[3:6] for f in self.fields]:
             raise ValueError("All cached layers must use the same expert layout.")
@@ -387,6 +435,13 @@ class _CachedExperts(_MappedExperts):
         # changes the table identity, so bind only at load and after bypass.
         for (proj, key, *_), tensor in zip(self.fields, self.pool.tensors):
             proj[key] = tensor
+        if self.fused:
+            from ._metal_moe import bind_experts
+            self.kernel = bind_experts(self.bank)
+
+    def _drop(self):
+        self.kernel = None
+        super()._drop()
 
     def _read(self, fresh):
         # No MLX calls on the reader. These slots are disjoint from all hits.
@@ -397,7 +452,18 @@ class _CachedExperts(_MappedExperts):
                 table[slot] = np.frombuffer(data, np.uint8, n, offset + i * n)
 
     def _run(self, x, mapping):
+        if self.kernel is not None:
+            answer = self.kernel(x, mapping)
+            if answer is not None:
+                return answer
         return self.bank(x, mx.array(mapping, dtype=mx.uint32))
+
+    def _device_run(self, x, slots):
+        if self.kernel is not None:
+            answer = self.kernel(x, slots)
+            if answer is not None:
+                return answer
+        return self.bank(x, slots)
 
     def __call__(self, x, indices):
         single = indices.size == indices.shape[-1]
@@ -430,6 +496,8 @@ class _CachedExperts(_MappedExperts):
             split = result, hot, cold
 
         # Preserve SwitchGLU's sorted prefill. Only split a single routing row.
+        if single and self.predictor is not None:
+            self.predictor.observe(self.layer, ids, self.pool.cache, self.advice, self.layers)
         records = self.pool.cache.resolve(self.layer, ids, self._read, dispatch if single else None)
         if records is None:
             try:

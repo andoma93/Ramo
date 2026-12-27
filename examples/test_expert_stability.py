@@ -4,15 +4,25 @@ import unittest
 from unittest.mock import patch
 
 from compare_stability import combine
-from expert_stability import CHANGES, measure, options, percentile, schedule
+from expert_stability import CHANGES, HELD_OUT, decode_stats, measure, options, percentile, schedule
 
 
 class StabilityTests(unittest.TestCase):
     def test_distinct_prompt_workload_and_policy(self):
         self.assertEqual(len(CHANGES), 12)
         self.assertEqual(len(set(CHANGES)), len(CHANGES))
+        self.assertEqual(len(HELD_OUT), 12)
+        self.assertEqual(len(set(CHANGES + HELD_OUT)), 24)
         self.assertEqual(options("adaptive-6000"),
                          dict(stream=True, expert_cache_mib=6000, async_experts=False, adaptive_cache=True))
+
+    def test_decode_counters_include_controls(self):
+        from types import SimpleNamespace
+        self.assertEqual(sum(decode_stats(object()).values()), 0)
+        model = SimpleNamespace(_router=SimpleNamespace(stats=lambda: dict(route_groups=2)),
+                                _predictor=SimpleNamespace(stats=lambda: dict(prefetch_hints=1)))
+        self.assertEqual(decode_stats(model), dict(route_groups=2, route_hits=0, route_retries=0,
+                                                  prefetch_hints=1, prefetch_matches=0))
 
     def test_schedule(self):
         steps = list(schedule(4, 512))

@@ -104,6 +104,8 @@ class GenerateCLI(unittest.TestCase):
             stream + ["--expert-cache-mib", "65537"], cached + ["--resident-layers", "1"],
             cached + ["--backend", "llama"], cached + SHARE, cached + REMOTE,
             cached + ["--cache-mib", "32"], cached + ["--prefetch", "1"],
+            stream + ["--experimental-metal"], ["--experimental-metal", "--expert-cache-mib", "32"],
+            cached + ["--experimental-metal"] + SHARE, cached + ["--experimental-metal"] + REMOTE,
         ):
             with self.subTest(options=options):
                 self.run_cli(options, status=1)
@@ -121,6 +123,16 @@ class GenerateCLI(unittest.TestCase):
             self.assertNotIn("expert_cache_mib", self.LocalModel.call_args.kwargs)
             self.assertNotIn("async_experts", self.LocalModel.call_args.kwargs)
         self.model.expert_cache_stats.assert_not_called()
+        self.Client.assert_not_called()
+
+    def test_experimental_metal_is_a_local_startup_flag(self):
+        cache = ["--stream-experts", "--expert-cache-mib", "32"]
+        self.model.expert_cache_stats.return_value = dict(hits=1, misses=1)
+        self.run_cli(cache, "prompt")
+        self.assertNotIn("experimental_metal", self.LocalModel.call_args.kwargs)
+        self.run_cli(cache + ["--experimental-metal", "--adaptive-cache"], "prompt")
+        self.assertIs(self.LocalModel.call_args.kwargs["experimental_metal"], True)
+        self.assertIs(self.LocalModel.call_args.kwargs["adaptive_cache"], True)
         self.Client.assert_not_called()
 
     def test_streamed_local_cache_reports_cumulative_counters_per_run(self):
