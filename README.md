@@ -571,10 +571,20 @@ On the 24 GiB M5 with a 6,000 MiB cache, adaptive mode reached **24.26 decode to
 
 Use the [local expert guide](STORAGE.md) to compare the new options. All three are opt-in. The Mac app starts with **Standard MLX**. The matching SDK and local model stay in your own environment.
 
+On one 24 GiB M5, combining three mapped layers and native execution raised decode throughput from **24.20 to 25.62 tokens/s** across 36 short replies with 24 different prompts. The same setup reached **28.70** across 12 longer replies compared with 28.42 on standard. Just one of the 48 combined responses reached 35. Each mixed-precision variant changed 23 of 24 complete short replies. See the [timings, quality checks and limitations](STORAGE.md#m5-measurements).
+
 - [x] Share read-only mapped weights with MLX on a bounded number of layers. Reserve their full size inside the cache ceiling.
 - [x] Calibrate the most frequently selected experts on separate inputs, keep those at 4 bits and compare 3-bit and 2-bit files on the rest. Measure output fidelity separately from speed.
 - [x] Move streamed row copies and single-position expert operations into an optional C++ extension using MLX Metal.
 - [ ] Sustain 35 decode tokens/s on every changed prompt with the original output.
+
+### Step 35.5 — Reduce stalls when topics change
+
+The [cache experiment](STORAGE.md#follow-up-cache-experiment) improved the slowest reply in a small run but left aggregate throughput unchanged. Test these ideas independently before changing the default.
+
+- [ ] Keep space for one round of new selections when a layer repeatedly evicts its own recent rows. Test multiple active budgets and both topic sets.
+- [ ] Reduce contention between prefill and decode. Compare per-layer admission against the global split, counting useful reuse, copies and process reads.
+- [ ] Benchmark a local layout that stores one expert's nine fields together. Include conversion cost, loading time and worst-case latency. Require matching token digests and report the fraction of changed prompts reaching 35 tokens/s.
 
 ### Step 36 — Evaluate placement on physical computers
 
