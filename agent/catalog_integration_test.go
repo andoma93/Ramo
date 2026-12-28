@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -147,8 +148,30 @@ func TestCatalogPythonLoopback(t *testing.T) {
 	a, b, id := loopbackCatalog(t, model)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 	defer cancel()
+	// Reproduce two desktops whose model stores are already verified.
+	// Measure this separately. The grant remains empty until Python loads it.
+	var verifiedNS int64
+	if os.Getenv("RAMO_TEST_PREVERIFY") == "1" {
+		if os.Getenv("RAMO_TEST_REQUESTER_ROOT") == "" {
+			t.Fatal("Preverification needs two independent offline stores.")
+		}
+		start := time.Now()
+		for {
+			local, _ := a.catalog.prepare(ctx, model.id)
+			peer, _ := b.catalog.prepare(ctx, model.id)
+			if local == 2 && peer == 2 {
+				break
+			}
+			if local == 0 || peer == 0 || time.Since(start) >= 90*time.Second {
+				t.Fatal("Offline preverification failed.")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		verifiedNS = time.Since(start).Nanoseconds()
+	}
 	cmd := exec.CommandContext(ctx, python, "-I", "-B", "-u", script)
 	cmd.Env = append(os.Environ(), "RAMO_TEST_CLUSTER_ID="+id, "RAMO_TEST_CLUSTER_MODEL="+model.id,
+		"RAMO_TEST_PREVERIFIED_NS="+strconv.FormatInt(verifiedNS, 10),
 		"RAMO_TEST_CLUSTER_REVISION="+model.asset().Revision,
 		"HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "TOKENIZERS_PARALLELISM=false")
 	cmd.Stderr = os.Stderr

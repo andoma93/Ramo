@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.26.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Manual desktop preview 0.28.0 · protocol v3.** Run the [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) on one Mac with the app alone. This tag updates the desktop and native helpers. The older SDK in this tag cannot use the cluster checkpoint protocol. The new benchmark does not need the SDK. Automatic updates remain on 0.26.0. Use a trusted LAN and public test data for sharing.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 

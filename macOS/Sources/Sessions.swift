@@ -723,6 +723,7 @@ struct DevicesSheet: View {
         case trust(DeviceInfo)
         case sdk(String)
         case cluster(ClusterModel, ClusterModelAction, String)
+        case benchmark(String)
     }
     @State private var review: Review?
     @State private var reviewFailed = false
@@ -740,6 +741,8 @@ struct DevicesSheet: View {
             case .trust(let device): trustReview(device)
             case .sdk(let fingerprint): sdkReview(fingerprint)
             case .cluster(let item, let action, let fingerprint): clusterReview(item, action, fingerprint)
+            case .benchmark(let fingerprint):
+                WholeBenchmarkPane(model: model, fingerprint: fingerprint) { review = nil }
             case nil:
                 if showingModels { clusterModels } else { devices }
             }
@@ -843,6 +846,11 @@ struct DevicesSheet: View {
                 } else if item.state == "removing" {
                     ProgressView().controlSize(.small)
                 } else if item.enabled {
+                    if WholeBenchmark.eligible(item) {
+                        Button("Benchmark…") { review = .benchmark(fingerprint) }
+                            .disabled(model.localRunActive || model.configuring || model.hasSessions ||
+                                      model.snapshot?.connecting == true)
+                    }
                     if item.state != "ready" {
                         Button("Import…") {
                             let panel = LocalModelRunner.selectionPanel(environment: false, folder: true)

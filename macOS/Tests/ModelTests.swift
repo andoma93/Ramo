@@ -1821,6 +1821,10 @@ struct ModelTests {
     }
 
     @MainActor static func main() async throws {
+        if CommandLine.arguments[0].hasSuffix("ramo-agent"), CommandLine.arguments.count > 1 {
+            try fakeWholeBenchmark()
+            return
+        }
         if CommandLine.arguments[0].hasSuffix("ramo-agent") { fakeProcess(); return }
         if CommandLine.arguments.count > 1 { try fakeLocalWorker(); return }
         try discoveryTests()
@@ -1834,6 +1838,7 @@ struct ModelTests {
         try accessTests()
         try sdkAccessTests()
         try clusterModelTests()
+        try await wholeBenchmarkTests()
         try trustTests()
         reconnectTests()
         try dashboardTests()

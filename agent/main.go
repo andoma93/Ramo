@@ -476,6 +476,8 @@ func main() {
 	workerPath := filepath.Join(filepath.Dir(path), name)
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "--benchmark-qwen":
+			os.Exit(wholeCommand(path, os.Args[2:], os.Stdout, os.Stderr))
 		case "--sdk":
 			if len(os.Args) != 2 {
 				os.Exit(2)

@@ -1,10 +1,16 @@
-// One local expert bank or one contiguous Qwen3 decoder stage. Fixed layouts only.
+// One local bank, one decoder stage or the bounded offline Qwen benchmark.
 #include <mlx/mlx.h>
+#include "Checkpoint.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
+#include <dispatch/dispatch.h>
+#include <list>
+#include <mach/mach.h>
+#include <poll.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -289,9 +295,11 @@ class Provider {
         require(remaining || (offset == 0 && tensors.size() == expected));
     }
 
-    mx::array apply(const mx::array& input, const mx::array& indices, const mx::array& scores,
-                    std::size_t base = 0) const {
-        const auto [experts, width, inner, top] = *layout;
+public:
+    static mx::array apply(const std::vector<mx::array>& tensors, Layout layout,
+                           const mx::array& input, const mx::array& indices,
+                           const mx::array& scores, std::size_t base = 0) {
+        const auto [experts, width, inner, top] = layout;
         const int rows = indices.shape(1);
         const bool sorted = indices.size() >= 64;
         auto ids = indices;
@@ -320,9 +328,12 @@ class Provider {
         return mx::contiguous(mx::astype(result, mx::bfloat16));
     }
 
-    mx::array decode(const mx::array& x, std::size_t layer, int pos) {
-        const auto base = layer * layerFields;
-        auto& cache = caches[layer];
+    struct Route {
+        mx::array residual, hidden, indices, scores;
+    };
+
+    static Route route(const std::vector<mx::array>& tensors, std::size_t base,
+                       KVCache& cache, const mx::array& x, int pos) {
         const int rows = x.shape(1);
         auto norm = [&](const mx::array& input, Field index) {
             return mx::fast::rms_norm(input, tensors[base + index], 1e-6f);
@@ -358,8 +369,15 @@ class Provider {
         auto indices = mx::slice(partition, {0, 0, qwen.experts - qwen.top}, {1, rows, qwen.experts});
         auto scores = mx::take_along_axis(probabilities, indices, -1);
         scores = mx::divide(scores, mx::sum(scores, -1, true));
-        auto mixed = apply(hidden, indices, mx::expand_dims(scores, -1), base + expertBank);
-        return mx::add(h, mixed);
+        return {h, hidden, indices, mx::expand_dims(scores, -1)};
+    }
+
+private:
+    mx::array decode(const mx::array& x, std::size_t layer, int pos) {
+        const auto base = layer * layerFields;
+        auto r = route(tensors, base, caches[layer], x, pos);
+        auto mixed = apply(tensors, *layout, r.hidden, r.indices, r.scores, base + expertBank);
+        return mx::add(r.residual, mixed);
     }
 
     static Bytes encode(mx::array result, int rows, int width) {
@@ -433,7 +451,7 @@ class Provider {
         auto scores = body.subspan(2 + n + slots);
         finite(input);
         validateRoutes(*layout, rows, ids, scores);
-        auto result = apply(bf16(input, {1, rows, width}),
+        auto result = apply(tensors, *layout, bf16(input, {1, rows, width}),
                             mx::array(ids.data(), {1, rows, top}, mx::uint32),
                             bf16(scores, {1, rows, top, 1}));
         return encode(result, rows, width);
@@ -513,15 +531,18 @@ void run(int channel) {
         send(channel, reply);
     }
 }
+#include "Whole.hpp"
 } // namespace
 
-int main(int argc, char**) {
-    if (argc != 1) return 1;
+int main(int argc, char** argv) {
+    const bool whole = argc == 2 && std::strcmp(argv[1], "--whole-qwen") == 0;
+    if (!whole && argc != 1) return 1;
     // Keep diagnostics from native libraries out of the protocol stream.
     const int channel = ::dup(STDOUT_FILENO);
     if (channel < 0 || ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
     try {
-        run(channel);
+        if (whole) runWhole(channel);
+        else run(channel);
         return 0;
     } catch (...) {
         // EOF revokes this single grant. Do not log model inputs or paths.

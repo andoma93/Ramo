@@ -43,7 +43,8 @@ cp "$stage/mlx/lib/mlx.metallib" "$contents/Resources/"
 ln -s ../Resources/mlx.metallib "$contents/Frameworks/mlx.metallib"
 xcrun clang++ -std=c++20 -DNDEBUG -O2 -Wall -Wextra -Werror -arch arm64 \
     -mmacosx-version-min=15.0 -ffile-prefix-map="$PWD"=. -isystem "$stage/mlx/include" \
-    macOS/ExpertWorker/main.cpp -L"$stage/mlx/lib" -lmlx \
+    macOS/ExpertWorker/main.cpp macOS/ExpertWorker/Checkpoint.mm -framework Foundation \
+    -L"$stage/mlx/lib" -lmlx \
     -Wl,-rpath,@executable_path/../Frameworks -o "$contents/MacOS/ramo-expert"
 codesign --force --sign - --timestamp=none "$contents/Frameworks/libmlx.dylib"
 codesign --force --sign - --timestamp=none --entitlements macOS/ExpertWorker/Worker.entitlements "$helper"
