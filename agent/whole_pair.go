@@ -15,70 +15,21 @@ import (
 // No prompt, user text, model location or generation option crosses the link.
 const wholeOp byte = 13
 
-type wholePermit struct {
-	pin   string
-	until time.Time
-	used  byte
-}
-
-type wholeView struct {
-	Fingerprint string `json:"fingerprint"`
-	Seconds     int    `json:"seconds"`
-	Orders      int    `json:"orders"`
-}
-
-func (a *agent) wholeViewLocked() *wholeView {
-	p := a.whole
-	if p == nil || !time.Now().Before(p.until) {
-		return nil
-	}
-	return &wholeView{p.pin, max(1, int(time.Until(p.until).Seconds())), 2 - int(p.used&1) - int(p.used>>1)}
-}
-
-func (a *agent) stopWholeLocked() {
-	p := a.whole
-	a.whole = nil
-	if p != nil {
-		a.notice = "Public benchmark permission ended."
-		a.changed()
-	}
-	if p != nil && a.in != nil && a.in.whole == p {
-		a.endLocked(a.in, "Public benchmark stopped.")
+// A public order uses the existing trusted catalog lease. Only the owner
+// can stop a job from the desktop, and a stale click cannot stop its successor.
+func (a *agent) stopWholeLocked(c command) {
+	s := a.in
+	if a.caller == "desktop" && a.me.path != "" && c.Fingerprint == a.me.fingerprint &&
+		s != nil && s.whole && c.Id == s.Id {
+		a.endLocked(s, "Public benchmark stopped.")
 	}
 }
 
-func (a *agent) wholeAllowedLocked() bool {
-	p := a.whole
-	return p != nil && time.Now().Before(p.until) && a.caller == "desktop" &&
-		a.offer && len(a.enabled) != 0 && a.limit >= wholeBudgetMiB && a.trustsLocked(p.pin) &&
-		a.catalog.allowed(qwenModel)
-}
-
-func (a *agent) changeWholeLocked(c command) {
-	if a.caller != "desktop" || a.me.path == "" || c.Fingerprint != a.me.fingerprint {
-		return
-	}
-	if c.Op == "stopWholeBenchmark" {
-		a.stopWholeLocked()
-		return
-	}
-	if a.whole != nil || c.Op != "armWholeBenchmark" || !validID(c.TargetFingerprint, 64) ||
-		c.TargetFingerprint == a.me.fingerprint || !a.settingsReadyLocked() || !a.offer ||
-		len(a.enabled) == 0 || a.in != nil || len(a.out) != 0 || a.connecting != nil ||
-		!a.trustsLocked(c.TargetFingerprint) || !validExpertHelper(a.expert) ||
-		!a.canReserveLocked(wholeBudgetMiB, "catalog") ||
-		a.hardware.AvailableMiB < wholeBudgetMiB+wholeReserveMiB(a.hardware.TotalMiB) {
-		a.notice = "Check your sharing limit, available memory, active network and trusted computer."
-		return
-	}
-	for _, m := range a.catalog.view() {
-		if m.ID == qwenModel && m.Enabled && m.State == "ready" {
-			a.whole = &wholePermit{pin: c.TargetFingerprint, until: time.Now().Add(10 * time.Minute)}
-			a.notice = ""
-			return
-		}
-	}
-	a.notice = "Enable and verify the Qwen checkpoint first."
+func (a *agent) wholeAllowedLocked(s *session) bool {
+	return s != nil && a.caller == "desktop" && s.State == "active" && s.Caller == "sdk" &&
+		s.Workload == "catalog" && s.catalogApproved && s.Mib == wholeBudgetMiB &&
+		s.Trusted && s.Unlimited && s.Automatic && a.authorizedLocked(s) &&
+		a.trustsLocked(s.Fingerprint) && a.catalog.allowed(qwenModel)
 }
 
 // Phases 0 through 4 mean start, three distinct groups and final release.
@@ -108,24 +59,21 @@ func (bank expertBank) planWhole(body []byte) (expertBank, int, error) {
 	return bank, 1 + 4*8 + 128*4, nil
 }
 
-func (a *agent) claimWhole(s *session, order byte) (*engine, time.Time, bool) {
+func (a *agent) claimWhole(s *session, order byte) (*engine, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if order > 1 || !a.wholeAllowedLocked() || s.Fingerprint != a.whole.pin || s.Caller != "sdk" ||
-		s.Workload != "catalog" || s.Mib != wholeBudgetMiB || !s.Trusted || !s.Unlimited ||
-		!a.authorizedLocked(s) || s.compute == nil || s.whole != nil || s.bank != (expertBank{}) ||
-		a.whole.used&(1<<order) != 0 {
-		return nil, time.Time{}, false
+	if order > 1 || !a.wholeAllowedLocked(s) || s.compute == nil || s.whole || s.bank != (expertBank{}) ||
+		a.pressureSamples != 0 || len(a.out) != 0 || a.connecting != nil {
+		return nil, false
 	}
-	a.whole.used |= 1 << order
-	s.whole = a.whole
+	s.whole = true
 	// An approved catalog lease starts with an empty expert helper. Reap
 	// it before starting the whole worker so their memory never overlaps.
 	old := s.compute
 	s.compute = nil
 	s.WorkerRSSBytes = 0
 	a.changed()
-	return old, a.whole.until, true
+	return old, true
 }
 
 func wholeMetrics(fields ...uint64) []byte {
@@ -197,8 +145,7 @@ func (s *session) wholeFailureCode(reason int) byte {
 func (a *agent) finishWholeFailure(s *session, notice string, reason int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if reason != 0 && s.whole != nil && s.whole == a.whole && s.whole.pin == s.Fingerprint &&
-		a.wholeAllowedLocked() && a.authorizedLocked(s) {
+	if reason != 0 && s.whole && a.wholeAllowedLocked(s) {
 		s.wholeFailure = s.wholeFailureCode(reason)
 	}
 	a.endLocked(s, notice)
@@ -277,11 +224,11 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	if err != nil || order > 1 {
 		return
 	}
-	old, until, ok := a.claimWhole(s, order)
+	old, ok := a.claimWhole(s, order)
 	if !ok {
 		return
 	}
-	ctx, stop := context.WithDeadline(s.ctx, until)
+	ctx, stop := context.WithCancel(s.ctx)
 	defer stop()
 	// Reap the worker before ending the grant. Keep the existing reason
 	// if the control channel has already cancelled this session.
@@ -302,7 +249,23 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	case <-ctx.Done():
 		return
 	}
-	path, err := a.catalog.verified(ctx, qwenModel)
+	// The job is bounded by the worker's own lifetime and idle limits.
+	// Recheck capacity after reaping the empty helper, before touching disk.
+	a.mu.Lock()
+	allowed := a.wholeAllowedLocked(s)
+	room := allowed && a.canReserveLocked(wholeBudgetMiB, "catalog") &&
+		a.hardware.AvailableMiB >= wholeBudgetMiB+wholeReserveMiB(a.hardware.TotalMiB)
+	a.mu.Unlock()
+	if !allowed {
+		return
+	}
+	if !room {
+		notice = wholeFailureNotice(order, 0, errWholeCapacity)
+		return
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, wholeIdle)
+	path, err := a.catalog.verifiedWhole(verifyCtx)
+	cancelVerify()
 	if err != nil {
 		notice = wholeFailureNotice(order, -1, err)
 		return
@@ -348,12 +311,12 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 			}
 		}
 		a.mu.Lock()
-		allowed := a.wholeAllowedLocked() && s.whole == a.whole && a.authorizedLocked(s)
+		allowed := a.wholeAllowedLocked(s)
 		a.mu.Unlock()
 		if !allowed || ctx.Err() != nil || len(reply) != expected || !a.commitExpert(s, bank) {
 			return
 		}
-		c.SetWriteDeadline(minTime(until, time.Now().Add(timeout)))
+		c.SetWriteDeadline(time.Now().Add(timeout))
 		if writeExpert(c, reply) != nil {
 			return
 		}

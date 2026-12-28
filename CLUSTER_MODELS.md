@@ -1,4 +1,4 @@
-# Cluster models · 0.31.0 desktop preview
+# Cluster models · 0.32.0 desktop preview
 
 Two Macs can keep the same verified checkpoint on disk and exchange a list of expert coordinates. A provider reads the selected rows into its local Metal worker. The requester runs the other routes, keeps attention and the KV cache local, and restores router order before applying the original weights and reduction.
 
@@ -20,6 +20,9 @@ The [embedded catalog](agent/modelstore/manifest.json) pins repositories, revisi
 1. Build the [Mac app](README.md#mac-app) from this source on Apple silicon with macOS 15 or later. Run only one copy per computer. Follow [the pairing instructions](sdk/README.md#use-one-computer-identity). On the provider, trust the requester, select the network and enable **Offer memory** with at least 384 MiB. On the requester enable **Browse nearby** and **SDK & benchmarks**. Select one link with only the intended provider visible for this example.
 2. On each Mac open **Cluster models…** and enable **one** model. Review the size and access before confirming. This grants permission for that exact revision to the integrated SDK and trusted computers. It persists across launches. Computer trust alone cannot enable a download.
 3. If you have the exact checkpoint, choose **Import…** and select its local folder. This makes an independent, verified private copy. The source remains untouched. Use regular files without links. A failed import has no network fallback. Otherwise use **Prepare now** or let the first catalog request start preparation on both computers. Leave room for missing files plus 5 GiB free.
+
+On a Mac offering at least 4,096 MiB, enabling and preparing Qwen3 also lets trusted computers start the [paired public benchmark](macOS/PAIRED_BENCHMARK.md) without a separate approval. This applies to existing trusted computers after upgrading to 0.32.0.
+
 ### Privacy and limits
 
 - Each Mac contacts Hugging Face and its CDN directly for missing or damaged assets. This reveals the requested repository and the requesting IP to those services. Only model data is fetched. Once prepared, the model works offline over the local link. There is no Ramo download or inference server.

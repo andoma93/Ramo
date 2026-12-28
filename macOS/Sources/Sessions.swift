@@ -181,9 +181,9 @@ private struct TrustScope: View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Automatic access to enabled Ramo workloads", systemImage: "checkmark.shield")
                 .fontWeight(.semibold).foregroundStyle(.tint)
-            Text("Trust covers the app and any SDK tools or benchmarks using this fingerprint on the requester’s account.")
-            Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
-            Text("Each cluster model requires separate permission. Trusted computers can read memory diagnostics if you enable them in Sharing limit.")
+            Text("The app and SDK tools using this fingerprint can run public benchmarks automatically, including Qwen3 when enabled.")
+            Text("Trust includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
+            Text("You choose which cluster models to enable. Trusted computers can read memory diagnostics and request signed updates if you enable those features.")
             Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
             Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
         }
@@ -645,7 +645,7 @@ struct SessionCard: View {
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 Label(Workload.catalog.title, systemImage: "cpu").fontWeight(.medium)
-                Text(pending ? "Decline this request. Cluster models require prior trust and separate permission on this Mac." :
+                Text(pending ? "Decline this request. Cluster models require a trusted computer and an enabled model." :
                     "CPU and Metal GPU · Verified model files on this Mac · Routed inputs can reveal prompt information.")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -856,7 +856,7 @@ struct DevicesSheet: View {
                     ProgressView().controlSize(.small)
                 } else if item.enabled {
                     if WholeBenchmark.eligible(item) {
-                        Button(model.providingBenchmark ? "Benchmark access…" : "Benchmark…") {
+                        Button("Benchmark…") {
                             review = .benchmark(fingerprint)
                         }
                         .disabled(!model.providingBenchmark && (model.localRunActive || model.configuring ||
@@ -896,7 +896,7 @@ struct DevicesSheet: View {
             if model.providingBenchmark {
                 WholeBenchmarkStatus(model: model)
             } else {
-                Text("Choose which models this Mac can download and run. Computer trust alone does not grant model access.")
+                Text("Choose which models this Mac can download and run. Trusted computers can use enabled models and run public benchmarks automatically while Offer memory is on.")
             }
             if let snapshot = model.snapshot, let items = snapshot.clusterModels, !items.isEmpty {
                 ForEach(items) { item in clusterRow(item, fingerprint: snapshot.fingerprint) }

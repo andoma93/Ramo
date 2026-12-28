@@ -36,7 +36,6 @@ type agent struct {
 
 	diagnosticsEnabled bool
 
-	whole           *wholePermit
 	catalog         *clusterCache
 	hardware        hardware.Profile
 	pressureSamples int
@@ -71,7 +70,7 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
-	whole           *wholePermit
+	whole           bool
 	wholeSent       bool
 	wholePending    byte // Requester is waiting for this public group.
 	wholeFailure    byte // Provider sets this just before cancelling the grant.
@@ -137,13 +136,8 @@ func (a *agent) endLocked(s *session, reason string) {
 		return
 	}
 	if s == a.in {
-		if s.whole != nil && s.whole == a.whole {
-			if s.wholeSent {
-				reason = "Public benchmark order completed. Memory released."
-			}
-			if a.whole.used == 3 || !s.wholeSent {
-				a.whole = nil
-			}
+		if s.whole && s.wholeSent {
+			reason = "Public benchmark order completed. Memory released."
 		}
 		a.in = nil
 	} else {
@@ -200,7 +194,6 @@ func (a *agent) snapshot() screen {
 	v.ConfigID = a.configID
 	if a.caller == "desktop" {
 		v.ClusterModels = a.catalog.view()
-		v.WholeBenchmark = a.wholeViewLocked()
 	}
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
@@ -269,7 +262,7 @@ func (a *agent) snapshot() screen {
 			return nil
 		}
 		u := s.sessionView
-		u.WholeJob = s.whole != nil
+		u.WholeJob = s.whole
 		if u.State != "active" && u.State != "testing" && u.State != "offer" {
 			u.Unlimited = false
 		}
@@ -300,8 +293,13 @@ func (a *agent) tick() {
 	if a.diagnosticsEnabled && !a.diagnosticsAllowed() {
 		a.diagnosticsEnabled = false
 	}
-	if a.whole != nil && (!a.wholeAllowedLocked() || a.pressureSamples != 0) {
-		a.stopWholeLocked()
+	if s := a.in; s != nil && s.whole {
+		switch {
+		case !a.wholeAllowedLocked(s):
+			a.endLocked(s, "Public benchmark access ended.")
+		case a.pressureSamples != 0:
+			a.endLocked(s, wholeFailureNotice(s.bank.wholeOrder, int(s.bank.wholePhase), errWholeCapacity))
+		}
 	}
 	if a.in != nil && (a.in.Automatic || a.in.Trusted) && !a.me.current() {
 		a.disableAccessLocked("Saved decisions changed. Automatic access stopped. Reopen Ramo to review.")
@@ -329,7 +327,7 @@ func (a *agent) action(c command) {
 	defer a.checkRemoteUpdateLocked()
 	if a.remoteRestartReadyLocked() {
 		switch c.Op {
-		case "request", "manual", "armWholeBenchmark", "prepareClusterModel", "importClusterModel", "removeClusterModel":
+		case "request", "manual", "prepareClusterModel", "importClusterModel", "removeClusterModel":
 			a.notice = "Ramo is preparing to restart. Try again after the update."
 			return
 		}
@@ -344,8 +342,8 @@ func (a *agent) action(c command) {
 	case "setDiagnostics":
 		a.setDiagnosticsLocked(c)
 		return
-	case "armWholeBenchmark", "stopWholeBenchmark":
-		a.changeWholeLocked(c)
+	case "stopWholeBenchmark":
+		a.stopWholeLocked(c)
 		return
 	case "setClusterModel", "prepareClusterModel", "importClusterModel", "cancelClusterModel", "removeClusterModel":
 		a.changeCatalogLocked(c)
@@ -394,9 +392,6 @@ func (a *agent) action(c command) {
 	case "forget", "block", "revokeAccess":
 		if !validID(c.Fingerprint, 64) {
 			return
-		}
-		if a.whole != nil && a.whole.pin == c.Fingerprint {
-			a.stopWholeLocked()
 		}
 		for _, s := range append([]*session{a.in}, a.out...) {
 			if s != nil && s.Fingerprint == c.Fingerprint && (s == a.in || c.Op != "revokeAccess") {

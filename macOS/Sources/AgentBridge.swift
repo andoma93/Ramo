@@ -367,18 +367,6 @@ enum ClusterModelAction {
     }
 }
 
-struct WholeBenchmarkPermit: Decodable, Equatable {
-    let fingerprint: String
-    let seconds, orders: Int
-
-    var status: String {
-        guard (1...600).contains(seconds), (0...2).contains(orders) else { return "Check benchmark access" }
-        let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
-        if orders == 0 { return "Final order running · \(time) left" }
-        return "\(orders == 1 ? "1 order" : "2 orders") available · \(time) left"
-    }
-}
-
 struct RemoteUpdateRequest: Decodable, Equatable {
     let id, fingerprint, state: String
 }
@@ -409,11 +397,10 @@ struct Snapshot: Decodable {
     var remoteUpdatesEnabled: Bool?
     var remoteUpdate: RemoteUpdateRequest?
     var clusterModels: [ClusterModel]?
-    var wholeBenchmark: WholeBenchmarkPermit?
 
     var idle: Bool {
         !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty &&
-        clusterModels?.contains(where: \.busy) != true && wholeBenchmark == nil && remoteUpdate == nil
+        clusterModels?.contains(where: \.busy) != true && remoteUpdate == nil
     }
 }
 
@@ -450,7 +437,6 @@ struct AgentCommand: Encodable {
     var catalogID: String?
     var modelEnabled: Bool?
     var importFolder: String?
-    var targetFingerprint: String?
 }
 
 @MainActor

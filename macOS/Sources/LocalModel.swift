@@ -409,7 +409,7 @@ final class LocalModelRunner: ObservableObject {
     }
 
     static func available(_ model: DiscoveryModel) -> Bool {
-        model.ready && !model.configuring && !model.hasSessions && !model.providingBenchmark && model.snapshot?.connecting != true &&
+        model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true &&
             model.snapshot?.budget?.pauseReason != "pressure"
     }
 
@@ -483,7 +483,7 @@ final class LocalModelRunner: ObservableObject {
         // Observe resets directly. SwiftUI can coalesce a reset and the next idle snapshot.
         model.$snapshot.dropFirst().sink { [weak self] value in
             if value == nil || value?.incoming != nil || value?.outgoings.isEmpty != true ||
-                value?.connecting == true || value?.wholeBenchmark != nil || value?.budget?.pauseReason == "pressure" {
+                value?.connecting == true || value?.budget?.pauseReason == "pressure" {
                 self?.cancel()
             }
         }.store(in: &monitors)

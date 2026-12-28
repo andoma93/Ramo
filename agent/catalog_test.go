@@ -95,6 +95,37 @@ func awaitCatalog(t *testing.T, a *agent, id, state string) clusterModel {
 	}
 }
 
+func TestWholePairInstalledModel(t *testing.T) {
+	owner := policyOwner(t)
+	a, files := catalogDesktop(t, owner)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if path, err := a.catalog.verifiedWhole(ctx); path != "" || err == nil || files.verifications != 0 {
+		t.Fatal("A disabled model reached the store.")
+	}
+	a.action(catalogToggle(owner, qwenModel, true))
+	if path, err := a.catalog.verified(ctx, qwenModel); path != "" || err == nil || files.verifications != 0 {
+		t.Fatal("An ordinary request accepted an idle cache.")
+	}
+	files.verifyErr = os.ErrNotExist
+	if path, err := a.catalog.verifiedWhole(ctx); path != "" || err == nil || files.verifications != 1 || len(files.attempts) != 0 {
+		t.Fatal("A missing checkpoint must fail offline.")
+	}
+	awaitCatalog(t, a, qwenModel, "idle")
+	files.verifyErr = nil
+	if path, err := a.catalog.verifiedWhole(ctx); path != qwenModel || err != nil || files.verifications != 2 {
+		t.Fatal("A locally restored checkpoint did not verify.")
+	}
+	if item := awaitCatalog(t, a, qwenModel, "ready"); item.Done != item.Bytes {
+		t.Fatal("Missing verified model size.")
+	}
+	files.verifyErr = os.ErrNotExist
+	if path, err := a.catalog.verifiedWhole(ctx); path != "" || err == nil || files.verifications != 3 || len(files.attempts) != 0 {
+		t.Fatal("A new order must recheck the files.")
+	}
+	awaitCatalog(t, a, qwenModel, "failed")
+}
+
 func TestCatalogLocalPermission(t *testing.T) {
 	owner := policyOwner(t)
 	a, _ := catalogDesktop(t, owner)

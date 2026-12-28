@@ -156,29 +156,47 @@ func (c *clusterCache) prepare(ctx context.Context, id string) (byte, string) {
 	return 0, ""
 }
 func (c *clusterCache) verified(ctx context.Context, id string) (string, error) {
+	return c.verifyInstalled(ctx, id, false)
+}
+
+// After restart an enabled model starts idle. A trusted public order may
+// verify the installed checkpoint directly, without initiating a download.
+func (c *clusterCache) verifiedWhole(ctx context.Context) (string, error) {
+	return c.verifyInstalled(ctx, qwenModel, true)
+}
+
+func (c *clusterCache) verifyInstalled(ctx context.Context, id string, allowIdle bool) (string, error) {
 	if c == nil {
 		return "", errWorkload
 	}
 	c.mu.Lock()
 	s := c.slots[id]
-	if s == nil || !s.Enabled || s.State != "ready" {
+	if s == nil || !s.Enabled || (s.State != "ready" && !(allowIdle && s.State == "idle")) {
 		c.mu.Unlock()
 		return "", errWorkload
 	}
-	expected := s.path
+	state, expected := s.State, s.path
 	c.mu.Unlock()
 	dir, err := c.store.Prepare(ctx, id, false, nil)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil || dir != expected || ctx.Err() != nil || !s.Enabled || s.State != "ready" {
-		if (err != nil || dir != expected) && ctx.Err() == nil && s.State == "ready" && s.path == expected {
+	if ctx.Err() != nil || !s.Enabled || s.State != state || s.path != expected {
+		return "", errUnavailable
+	}
+	if err != nil || dir == "" || (state == "ready" && dir != expected) {
+		if state == "ready" {
 			s.State, s.path, s.Done = "failed", "", 0
 			c.changed()
 		}
 		return "", errUnavailable
 	}
+	if state == "idle" {
+		s.State, s.path, s.Done = "ready", dir, s.Bytes
+		c.changed()
+	}
 	return dir, nil
 }
+
 func (c *clusterCache) change(cmd command) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -252,7 +270,6 @@ func (a *agent) changeCatalogLocked(cmd command) {
 	ok := a.catalog.change(cmd)
 	a.notice = ""
 	if disabling || cmd.Op == "cancelClusterModel" {
-		a.stopWholeLocked()
 		if a.in != nil && a.in.Workload == "catalog" {
 			a.endLocked(a.in, "Cluster model access stopped.")
 		}

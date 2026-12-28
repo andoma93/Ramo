@@ -237,7 +237,10 @@ func TestRemoteUpdateCancellation(t *testing.T) {
 		"expired":         func(t *testing.T, p updatePair) { p.provider.remoteUpdate.deadline = time.Now() },
 		"access error":    func(t *testing.T, p updatePair) { p.provider.accessError = "pending" },
 		"busy": func(t *testing.T, p updatePair) {
-			p.provider.whole = &wholePermit{pin: p.sender.me.fingerprint, until: time.Now().Add(time.Minute)}
+			s := p.provider.newSession(p.sender.me.fingerprint, p.r.link, wholeBudgetMiB, 60)
+			t.Cleanup(s.cancel)
+			s.Workload, s.State, s.whole = "catalog", "active", true
+			p.provider.in = s
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

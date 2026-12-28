@@ -8,7 +8,7 @@ Install **Ramo 0.31.0 or later on both Macs** before the first request. Use **Ch
 2. On the provider, turn on **Offer memory**. Open **Ramo → Settings… → Trusted computers** and enable **Allow signed updates and relaunch**. This switch is off by default. It persists across launches and applies to all trusted computers on enabled networks.
 3. On the requester, enable **Browse nearby** and **Fingerprint & devices → SDK & benchmarks**. Programs running under your account can then use the paired computer identity. The requester can leave **Offer memory** off.
 
-No memory grant, diagnostics, model download or benchmark permission is required. To stop remote update requests for everyone, turn off the provider switch. To remove one computer's broader access, choose **Revoke trust** in **Fingerprint & devices**.
+Update requests work independently of memory grants, diagnostics and cluster models. To stop remote update requests for everyone, turn off the provider switch. To remove one computer's broader access, choose **Revoke trust** in **Fingerprint & devices**.
 
 ## Send one request
 
@@ -41,6 +41,6 @@ A missing confirmation leaves the outcome unknown. Check the provider before ret
 
 The provider selects the latest eligible signed release. The requester cannot supply a URL, executable, version or shell command. The request leaves automatic update preferences unchanged. Only Ramo relaunches, and only when an eligible update is available. macOS may still require local authorization.
 
-Keep the provider idle through installation. Pending or active sessions, connected SDK clients, a public benchmark permit or model preparation can block the update. The provider rechecks trust, permission, the offering link and activity before committing to relaunch.
+Keep the provider idle through installation. Pending or active sessions, connected SDK clients and model preparation can block the update. A running paired benchmark is an active session. From 0.32.0, stopping the job frees the session and leaves computer trust intact. The provider rechecks trust, permission, the offering link and activity before committing to relaunch.
 
 After relaunch, refresh **Nearby** or run `client.discover(3)` again. Discard the old target. The new `target.app_version` is an unverified discovery hint. Confirm the installed version in **About Ramo** on the provider before relying on it.

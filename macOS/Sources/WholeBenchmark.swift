@@ -109,7 +109,7 @@ final class WholeBenchmark: ObservableObject {
     }
 
     static func permitted(_ snapshot: Snapshot?, fingerprint: String) -> Bool {
-        guard let snapshot, snapshot.persistent, snapshot.fingerprint == fingerprint, snapshot.wholeBenchmark == nil,
+        guard let snapshot, snapshot.persistent, snapshot.fingerprint == fingerprint,
               snapshot.incoming == nil, snapshot.outgoings.isEmpty, snapshot.connecting != true,
               snapshot.budget?.pauseReason != "pressure", let items = snapshot.clusterModels,
               !items.contains(where: \.busy) else { return false }
@@ -118,7 +118,7 @@ final class WholeBenchmark: ObservableObject {
     }
 
     static func issue(_ model: DiscoveryModel, fingerprint: String) -> String? {
-        if model.providingBenchmark { return "End peer benchmark access before starting a local run." }
+        if model.providingBenchmark { return "A trusted computer is running the benchmark. Wait for it to finish or stop the run." }
         if model.pressure || model.snapshot?.budget?.pauseReason == "pressure" {
             return "macOS reports memory pressure. Wait for normal pressure before running this benchmark."
         }
@@ -241,7 +241,6 @@ struct WholeBenchmarkPane: View {
     let back: () -> Void
     @StateObject private var runner = WholeBenchmark()
     @State private var copied = false
-    @State private var provide = false
 
     private func seconds(_ ns: Int) -> String {
         (Double(ns) / 1e9).formatted(.number.precision(.fractionLength(2))) + " s"
@@ -279,15 +278,10 @@ struct WholeBenchmarkPane: View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Qwen3 benchmark", systemImage: "speedometer")
                 .font(.system(.title2, design: .rounded).bold())
-            if !runner.running && runner.report == nil && !model.providingBenchmark {
-                Picker("Benchmark mode", selection: $provide) {
-                    Text("Run locally").tag(false)
-                    Text("Allow a peer").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden()
-            }
-            if model.providingBenchmark || provide {
-                WholeBenchmarkProvider(model: model, fingerprint: fingerprint)
+            if model.providingBenchmark {
+                WholeBenchmarkStatus(model: model)
+                Text("Stopping this run keeps trust in place. To prevent future requests, turn off Offer memory or revoke trust in Fingerprint & devices.")
+                    .foregroundStyle(.secondary)
             } else if let report = runner.report {
                 Label("24 of 24 replies matched · \(seconds(report.totalNs)) total", systemImage: "checkmark.circle.fill")
                     .fontWeight(.medium).foregroundStyle(.green)
@@ -303,8 +297,21 @@ struct WholeBenchmarkPane: View {
                         ProgressView().controlSize(.small)
                         Text(runner.stopping ? "Releasing memory…" : "Verifying files and running both orders…")
                     }
-                } else if let issue = runner.error ?? WholeBenchmark.issue(model, fingerprint: fingerprint) {
-                    Text(issue).foregroundStyle(.orange)
+                } else {
+                    let localIssue = runner.error ?? WholeBenchmark.issue(model, fingerprint: fingerprint)
+                    if let issue = localIssue {
+                        Text(issue).foregroundStyle(.orange)
+                    }
+                    Divider()
+                    Label("Trusted computers", systemImage: "checkmark.shield").fontWeight(.semibold)
+                    Text("With Offer memory on, trusted computers can run these public groups automatically within a 4,096 MiB budget. They receive verified replies, timings, memory statistics and the first mismatched prompt number if a group fails.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if let issue = model.benchmarkIssue(fingerprint: fingerprint), issue != localIssue {
+                        Text(issue).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let notice = model.snapshot?.notice, notice.hasPrefix("Qwen3 ") || notice.hasPrefix("The Qwen3 ") {
+                        Text(verbatim: notice).textSelection(.enabled).font(.callout)
+                    }
                 }
             }
             Divider()
@@ -316,7 +323,7 @@ struct WholeBenchmarkPane: View {
                 } else {
                     Button("Back to models", action: back).keyboardShortcut(.cancelAction)
                     Spacer()
-                    if !provide && !model.providingBenchmark {
+                    if !model.providingBenchmark {
                         if let json = runner.report?.sanitizedJSON {
                             Button(copied ? "Copied" : "Copy report JSON") {
                                 NSPasteboard.general.clearContents()
@@ -332,7 +339,6 @@ struct WholeBenchmarkPane: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { if model.providingBenchmark { provide = true } }
         .onDisappear { runner.cancel() }
     }
 }
@@ -342,98 +348,22 @@ struct WholeBenchmarkStatus: View {
     @ObservedObject var model: DiscoveryModel
 
     var body: some View {
-        if let snapshot = model.snapshot {
+        if let snapshot = model.snapshot, let session = snapshot.incoming, session.wholeJob == true {
             HStack(spacing: 10) {
-                Image(systemName: "desktopcomputer")
-                    .foregroundStyle(Color.accentColor)
+                Image(systemName: "speedometer").foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    if let permit = snapshot.wholeBenchmark {
-                        Text("Qwen3 benchmark · \(permit.fingerprint.prefix(8))…")
-                            .fontWeight(.semibold)
-                        Text(permit.orders == 2 ? "Ready · \(permit.status)" : permit.status)
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    } else {
-                        Text("Waiting for benchmark approval…")
-                    }
+                    Text("Qwen3 benchmark running").fontWeight(.semibold)
+                    Text("Trusted computer · \(session.fingerprint.prefix(8))…")
+                        .monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                Button("Revoke", role: .destructive) {
-                    model.stopWholeBenchmark(fingerprint: snapshot.fingerprint)
+                Button("Stop benchmark", role: .destructive) {
+                    model.stopWholeBenchmark(fingerprint: snapshot.fingerprint, id: session.id)
                 }
                 .buttonStyle(.bordered)
-                .accessibilityLabel("Revoke Qwen3 benchmark access")
+                .help("Stop this run and keep the computer trusted.")
             }
             .font(.callout)
-        }
-    }
-}
-
-@MainActor
-private struct WholeBenchmarkProvider: View {
-    @ObservedObject var model: DiscoveryModel
-    let fingerprint: String
-    @State private var selected = ""
-    @State private var approvedKey: String?
-    @State private var failed = false
-
-    private var issue: String? { model.benchmarkIssue(fingerprint: fingerprint) }
-    private var approved: Bool { !selected.isEmpty && selected == approvedKey }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if model.providingBenchmark {
-                WholeBenchmarkStatus(model: model)
-                if let permit = model.snapshot?.wholeBenchmark {
-                    Fingerprint(title: "Approved requester", value: permit.fingerprint)
-                    Text("Access stays active when you close this sheet. Revoke here or in the main window.")
-                }
-            } else {
-                Picker("Trusted requester", selection: $selected) {
-                    Text("Choose a fingerprint").tag("")
-                    ForEach(model.benchmarkRequesters, id: \.self) { key in
-                        Text(verbatim: "\(key.prefix(16))…\(key.suffix(12))").tag(key)
-                    }
-                }
-                if !selected.isEmpty { Fingerprint(title: "Check against the requesting Mac", value: selected) }
-            }
-            Text("Only published benchmark IDs are accepted. This Mac runs Qwen3 on CPU and Metal with up to 4,096 MiB. Each of two orders has three groups of four public prompts.")
-            Text("The peer receives verified public replies, timings, peak memory, reserve, headroom and KV cache size. It can identify a worker or memory stop and the first mismatched public prompt.")
-                .foregroundStyle(.secondary)
-            if !model.providingBenchmark {
-                Text("Allow before the peer connects. Access ends after 10 minutes, both orders, revocation or disabling the model or offer. Existing trust stays unchanged.")
-                    .foregroundStyle(.secondary)
-                if let issue {
-                    Text(issue).foregroundStyle(.orange)
-                } else if failed {
-                    Text("Check the selected requester and keep this sheet in front to approve.").foregroundStyle(.orange)
-                }
-                if let notice = model.snapshot?.notice, notice.hasPrefix("Qwen3 ") || notice.hasPrefix("The Qwen3 ") {
-                    Text(verbatim: notice).fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled).foregroundStyle(.secondary)
-                } else if issue == nil && !failed && !model.notice.isEmpty {
-                    Text(verbatim: model.notice).lineLimit(2).foregroundStyle(.secondary)
-                }
-                Toggle("I approve only these public groups for this requester.",
-                       isOn: Binding(get: { approved }, set: { approvedKey = $0 ? selected : nil }))
-                    .toggleStyle(.checkbox)
-                    .disabled(issue != nil || !model.benchmarkRequesters.contains(selected))
-                HStack {
-                    Spacer()
-                    Button("Allow for 10 minutes") {
-                        failed = !model.armWholeBenchmark(fingerprint: fingerprint, targetFingerprint: selected,
-                                                          approved: approved)
-                        approvedKey = nil
-                        if !failed { selected = "" }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(issue != nil || !approved || !model.benchmarkRequesters.contains(selected))
-                }
-            }
-        }
-        .onChange(of: selected) { _, _ in approvedKey = nil; failed = false }
-        .onChange(of: issue) { _, reason in if reason != nil { approvedKey = nil } }
-        .onChange(of: model.benchmarkRequesters) { _, keys in
-            if !keys.contains(selected) { selected = ""; approvedKey = nil }
         }
     }
 }

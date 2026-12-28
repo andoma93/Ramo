@@ -112,8 +112,8 @@ func TestDiagnosticsLoopback(t *testing.T) {
 	if s := a.snapshot(); s.DiagnosticsEnabled != nil || s.Outgoing != nil || s.Connecting {
 		t.Fatal("diagnostics created a session or exposed provider settings")
 	}
-	if s := b.snapshot(); s.Incoming != nil || s.WholeBenchmark != nil || len(s.Ended) != 0 {
-		t.Fatal("diagnostics requested a grant, permit or worker")
+	if s := b.snapshot(); s.Incoming != nil || len(s.Ended) != 0 {
+		t.Fatal("diagnostics requested a grant or worker")
 	}
 	b.mu.Lock()
 	b.pressureSamples, b.limit = 1, 4082

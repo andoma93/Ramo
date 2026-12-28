@@ -122,21 +122,8 @@ func loopbackCatalogGrant(t *testing.T, model modelShape, whole bool) (*agent, *
 		b.limit = wholeBudgetMiB
 		b.mu.Unlock()
 		req.Mib = wholeBudgetMiB
-		start := time.Now()
-		for {
-			status, _ := b.catalog.prepare(t.Context(), qwenModel)
-			if status == 2 {
-				break
-			}
-			if status == 0 || time.Since(start) > 90*time.Second {
-				t.Fatal("Offline provider preflight failed.")
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		b.action(command{Op: "armWholeBenchmark", Fingerprint: owner.fingerprint, TargetFingerprint: user.fingerprint})
-		if v := b.snapshot().WholeBenchmark; v == nil || v.Orders != 2 {
-			t.Fatal("Check provider memory and explicit public job approval.")
-		}
+		// Leave the enabled model idle, as it would be on relaunch.
+		// Opening a trusted order must verify the installed files offline.
 	}
 	a.mu.Lock()
 	a.startReviewLocked([]route{r}, req)

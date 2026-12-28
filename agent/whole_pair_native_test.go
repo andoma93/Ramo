@@ -73,8 +73,8 @@ func TestWholePairNativeRoundTrip(t *testing.T) {
 				u64 := binary.BigEndian.Uint64
 				switch phase {
 				case 0:
-					if permit := b.snapshot().WholeBenchmark; permit == nil || permit.Orders != 1 {
-						t.Fatal("Expected one consumed benchmark order.")
+					if in := b.snapshot().Incoming; in == nil || !in.WholeJob || !in.Automatic || !in.Trusted {
+						t.Fatal("Missing automatic trusted benchmark on the provider.")
 					}
 				case 4:
 					report.wholeStats = wholeStats{
@@ -119,9 +119,8 @@ func TestWholePairNativeRoundTrip(t *testing.T) {
 			if a.snapshot().Outgoing != nil || report.Matched != 12 {
 				t.Fatal("Incomplete loopback order or grant release.")
 			}
-			b.action(command{Op: "stopWholeBenchmark", Fingerprint: b.me.fingerprint})
-			if b.snapshot().WholeBenchmark != nil {
-				t.Fatal("Unused order permission survived withdrawal.")
+			if v := b.snapshot(); len(v.Known) != 1 || v.Known[0].Access == nil || !v.Known[0].Access.Trusted {
+				t.Fatal("Releasing a benchmark lost the saved trust decision.")
 			}
 			report.Released = true
 			data, err := json.Marshal(report)

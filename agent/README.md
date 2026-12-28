@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.31.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.32.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.31.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.32.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -255,7 +255,7 @@ Operation 12 takes the model and revision header used by operation 9 followed by
 
 Since 0.31.0 an authorized provider can report why an active public group was rejected. The authenticated `closed` packet carries the grant ID and a fixed `qwenFailure` code. Each group has six codes, one for each of the four mismatched public lanes, one for worker failure and one for the memory guard. The requester checks the grant, order and outstanding group and renders its own message. No error strings or rejected answers cross the network. A lost control connection can still leave the reason unknown.
 
-Version 0.29.0 adds operation 13 for a single verified Qwen revision. Both peers need a trusted integrated SDK catalog session, the enabled model and a 4,096 MiB grant. The [provider](../macOS/PAIRED_BENCHMARK.md) must also select the trusted requester in the foreground and explicitly allow two public orders. This permission is volatile, separate from the saved computer trust and valid for at most ten minutes.
+Operation 13 runs the [paired public benchmark](../macOS/PAIRED_BENCHMARK.md) for a single verified Qwen revision. From 0.32.0 the provider authorizes each order using its existing computer trust, including after relaunch. It requires a trusted, open-ended 4,096 MiB catalog grant from the integrated SDK, an active offer on the selected link and the enabled local model. The provider rechecks access and memory on each run. After an interruption or completion the requester can start either order in a fresh grant without a new approval.
 
 The fixed 24-byte body contains operation 13, model 1, the 20-byte revision, one byte for the order (0 or 1) and one for the phase. Each order needs a fresh grant. Phase 0 opens an empty bank, reserves the budget and verifies the local files. Phases 1 through 3 each run the next four bundled prompts in the same process. Phase 4 releases the budget. The sequence accepts no additional data, retries, arbitrary input or changes of order. Both agents validate the sequence.
 

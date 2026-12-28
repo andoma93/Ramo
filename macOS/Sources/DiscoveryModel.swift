@@ -9,7 +9,6 @@ final class DiscoveryModel: ObservableObject {
     @Published private(set) var pressure = false
     @Published private(set) var idle = false
     @Published private(set) var localRunActive = false
-    @Published private(set) var wholeBenchmarkPending = false
     @Published private(set) var review = 0
     @Published var notificationWarning = false
     @Published private var message = ""
@@ -109,16 +108,14 @@ final class DiscoveryModel: ObservableObject {
     var savedPermissions: [DeviceInfo] { snapshot?.known.filter { !$0.blocked && $0.access != nil } ?? [] }
     var trustedComputers: [DeviceInfo] { savedPermissions.filter(\.trusted) }
 
-    var providingBenchmark: Bool { wholeBenchmarkPending || snapshot?.wholeBenchmark != nil }
+    var providingBenchmark: Bool { snapshot?.incoming?.wholeJob == true }
 
     private static func validFingerprint(_ value: String) -> Bool {
         value.utf8.count == 64 && value.uppercased() == value && value.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     // A remembered workload and a nearby advertisement are not trust grants.
-    // An ambiguous or stale identity must never become the default choice.
-    var benchmarkRequesters: [String] { trustedRequesters }
-
+    // Ignore ambiguous, malformed and local identities in trust checks.
     private var trustedRequesters: [String] {
         guard let snapshot else { return [] }
         let byKey = Dictionary(grouping: snapshot.known, by: { $0.fingerprint.lowercased() })
@@ -131,30 +128,22 @@ final class DiscoveryModel: ObservableObject {
     func benchmarkIssue(fingerprint: String) -> String? {
         guard ready, let snapshot, Self.validFingerprint(fingerprint), snapshot.fingerprint == fingerprint,
               remembersSettings else { return "Check this Mac’s identity and saved access settings." }
-        if providingBenchmark { return "Waiting for the benchmark permission to end." }
         if let issue = WholeBenchmark.issue(self, fingerprint: fingerprint) { return issue }
         guard snapshot.offer, enabled.contains(where: { $0.port > 0 }) else {
-            return "Select a network and turn on Offer memory before allowing a peer."
+            return "Select a network and turn on Offer memory for trusted computers."
         }
         if let issue = budget.benchmarkIssue(savedLimitMiB: snapshot.limit) { return issue }
-        guard !benchmarkRequesters.isEmpty else { return "No trusted requester is available. Review Fingerprint & devices." }
+        guard !trustedRequesters.isEmpty else { return "No trusted computers. Review Fingerprint & devices." }
         return nil
     }
 
     @discardableResult
-    func armWholeBenchmark(fingerprint: String, targetFingerprint: String, approved: Bool) -> Bool {
-        guard approved, benchmarkIssue(fingerprint: fingerprint) == nil,
-              benchmarkRequesters.contains(targetFingerprint), canApproveFromSheet() else { return false }
-        wholeBenchmarkPending = true
-        send(AgentCommand(op: "armWholeBenchmark", fingerprint: fingerprint, targetFingerprint: targetFingerprint))
-        return true
-    }
-
-    @discardableResult
-    func stopWholeBenchmark(fingerprint: String) -> Bool {
-        // Revocation also works while configuration, trust or capacity is changing.
-        guard ready, providingBenchmark, snapshot?.fingerprint == fingerprint else { return false }
-        send(AgentCommand(op: "stopWholeBenchmark", fingerprint: fingerprint))
+    func stopWholeBenchmark(fingerprint: String, id: String) -> Bool {
+        // Stop only the displayed run. A new job can arrive under the same trust.
+        guard ready, providingBenchmark, snapshot?.fingerprint == fingerprint, snapshot?.incoming?.id == id else {
+            return false
+        }
+        send(AgentCommand(op: "stopWholeBenchmark", id: id, fingerprint: fingerprint))
         return true
     }
 
@@ -224,7 +213,7 @@ final class DiscoveryModel: ObservableObject {
     // Offering a selected route is required for a peer request. Normal automatic
     // updates keep their stricter idle rule with discovery turned off.
     func allowsUpdate(_ request: RemoteUpdateRequest, owner: String) -> Bool {
-        guard ready, remembersSettings, !configuring, !localRunActive, !providingBenchmark, !hasSessions,
+        guard ready, remembersSettings, !configuring, !localRunActive, !hasSessions,
               let snapshot, snapshot.fingerprint == owner, Self.validFingerprint(owner),
               snapshot.remoteUpdate == request, snapshot.remoteUpdatesEnabled == true,
               snapshot.offer, !enabled.isEmpty, snapshot.connecting != true,
@@ -342,7 +331,6 @@ final class DiscoveryModel: ObservableObject {
         events?.stop()
         events = nil
         agent.stop()
-        wholeBenchmarkPending = false
         desired = nil
         configID = 0
         requested = nil
@@ -369,7 +357,6 @@ final class DiscoveryModel: ObservableObject {
         lastSnapshotTime = ProcessInfo.processInfo.systemUptime
         let previous = snapshot
         snapshot = next
-        if wholeBenchmarkPending { wholeBenchmarkPending = false }
         if configuring { desired = nil }
         idle = next.idle && !localRunActive
         if previous?.incoming?.id != next.incoming?.id || (previous?.outgoings ?? []).map(\.id) != next.outgoings.map(\.id) {
@@ -403,7 +390,6 @@ final class DiscoveryModel: ObservableObject {
         guard started else { return }
         wifiTest = false
         resetting = true
-        wholeBenchmarkPending = false
         desired = nil
         configID += 1
         requested = nil
