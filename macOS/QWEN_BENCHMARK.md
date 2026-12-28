@@ -1,11 +1,11 @@
 # Offline Qwen benchmark for Apple silicon
 
-This manual 0.28.0 preview measures how quickly one Mac can complete the background work of a two-computer experiment. It does not measure a second computer or a network. You do not need Python, a developer account, a cable, a trusted peer or an active memory offer.
+This 0.28.0 preview measures how quickly one Mac can complete the background work of a two-computer experiment. It does not measure a second computer or a network. You do not need Python, a developer account, a cable, a trusted peer or an active memory offer.
 
 ## Run on a Mac
 
 1. Use an Apple silicon Mac with Metal and macOS 15 or later. Connect power. For a comparison run, charge the battery to at least 50%, turn off Low Power Mode and finish other model jobs.
-2. Quit the old Ramo app and open the manual preview. It is ad hoc signed and has no Apple notarization. Automatic updates still offer 0.26.0.
+2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.28.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.28.0). The app is ad hoc signed and has no Apple notarization. The earlier manual 0.28.0 preview already contains the same build.
 3. Open **Cluster models** and review the permission for **Qwen3 30B A3B · 4-bit**. Model permission also covers the normal cluster features, including preparation by approved callers. You can leave sharing and SDK access off for this local benchmark.
 4. Choose **Import** for the exact local checkpoint, or **Prepare now** for a download of about 16 GiB. Keep an extra 5 GiB free. If you already have this revision, verify it again. Wait until it is ready.
 5. Choose **Benchmark…** and **Run 24 public prompts**. Keep the panel open. Cancel to stop. If the run reports insufficient memory, wait until the system has enough headroom. The memory-sharing slider does not control this local job.

@@ -2,6 +2,8 @@
 
 Only the maintainer signs and publishes official builds. A normal build needs no private key.
 
+Publish every Mac release, including a preview, through the signed Sparkle update feed by default. Use a manual-only release only when the maintainer explicitly requests that exception for that version. Publishing a DMG on GitHub alone does not deliver an update. Leave each user's automatic check, download and restart preferences unchanged.
+
 ## Before publishing
 
 - Build on Apple silicon. Keep the bundle identifier stable. Increase both the short version and the integer build number in [Info.plist](Info.plist). Sparkle compares build numbers. Match `appVersion` in [discovery.go](../agent/discovery.go) and the [SDK version](../sdk/pyproject.toml) to the short version.

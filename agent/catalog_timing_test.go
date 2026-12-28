@@ -59,7 +59,7 @@ func TestCatalogTimedExchange(t *testing.T) {
 			if err := writeExpert(out, reply); err != nil {
 				t.Fatal(err)
 			}
-			worker := &engine{in: catalogSink{in}, out: io.NopCloser(out), cancel: func() {}}
+			worker := &engine{in: catalogSink{in}, out: io.NopCloser(timedFixtureReader{out}), cancel: func() {}}
 			done := make(chan error, 1)
 			go func() {
 				defer server.Close()
@@ -103,3 +103,16 @@ func TestCatalogTimedExchange(t *testing.T) {
 type catalogSink struct{ io.Writer }
 
 func (catalogSink) Close() error { return nil }
+
+// An in-memory worker can return in the same clock tick on Windows. Real
+// inference takes time. Keep the positive and nested duration checks intact.
+type timedFixtureReader struct{ io.Reader }
+
+func (r timedFixtureReader) Read(p []byte) (int, error) {
+	start := time.Now()
+	n, err := r.Reader.Read(p)
+	for n > 0 && time.Since(start) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	return n, err
+}

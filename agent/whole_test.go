@@ -65,7 +65,7 @@ func TestWholeQwenExchange(t *testing.T) {
 	}
 	var sent bytes.Buffer
 	ready := make(chan struct{})
-	results, _, err := wholeExchange(&sent, bytes.NewReader(append([]byte{1}, reply...)),
+	results, _, err := wholeExchange(&sent, timedFixtureReader{bytes.NewReader(append([]byte{1}, reply...))},
 		[]wholeGroup{g}, time.Now(), ready)
 	if err != nil || !bytes.Equal(sent.Bytes(), want) || len(results) != 1 ||
 		!reflect.DeepEqual(results[0].Tokens, [][]uint32{{5, 6}, {7, 8}}) {
@@ -90,7 +90,7 @@ func TestWholeQwenExchange(t *testing.T) {
 		bad := bytes.Clone(reply)
 		mutate(bad)
 		all := append(append([]byte{1}, reply...), bad...)
-		results, _, err := wholeExchange(io.Discard, bytes.NewReader(all), []wholeGroup{g, g}, time.Now(), make(chan struct{}))
+		results, _, err := wholeExchange(io.Discard, timedFixtureReader{bytes.NewReader(all)}, []wholeGroup{g, g}, time.Now(), make(chan struct{}))
 		if err == nil || results != nil {
 			t.Fatal("accepted a partial or malformed generation")
 		}
