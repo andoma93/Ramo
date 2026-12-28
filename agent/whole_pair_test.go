@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -227,5 +229,27 @@ func TestWholePairNativeDisconnect(t *testing.T) {
 			}
 			t.Logf("Closed %s after %s", cause, time.Since(start))
 		})
+	}
+}
+
+func TestWholeFailureNotices(t *testing.T) {
+	private := errors.New("private output")
+	for _, trial := range []struct {
+		phase int
+		cause error
+		want  string
+	}{
+		{-1, private, "checkpoint verification"},
+		{0, private, "could not start"},
+		{0, errWholeCapacity, "memory"},
+		{1, errWholeMismatch, "order 2, group 1 differed"},
+		{2, errWholeCapacity, "memory"},
+		{3, private, "stopped during order 2, group 3"},
+		{4, private, "final release"},
+	} {
+		notice := wholeFailureNotice(1, trial.phase, trial.cause)
+		if !strings.Contains(notice, trial.want) || strings.Contains(notice, private.Error()) {
+			t.Fatal("Unexpected local notice", notice)
+		}
 	}
 }

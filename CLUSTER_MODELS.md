@@ -1,4 +1,4 @@
-# Cluster models · 0.30.0 desktop preview
+# Cluster models · 0.30.1 desktop preview
 
 Two Macs can keep the same verified checkpoint on disk and exchange a list of expert coordinates. A provider reads the selected rows into its local Metal worker. The requester runs the other routes, keeps attention and the KV cache local, and restores router order before applying the original weights and reduction.
 

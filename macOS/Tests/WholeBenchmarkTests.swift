@@ -45,6 +45,17 @@ extension ModelTests {
         precondition(WholeBenchmarkReport.parse(Data(repeating: 32, count: 16_385) + data) == nil)
         let capacity = Data("insufficient memory for the native Qwen worker\n".utf8)
         precondition(WholeBenchmark.diagnostic(capacity) == WholeBenchmark.memoryIssue)
+        let mismatch = "native Qwen output did not match the public reference"
+        precondition(WholeBenchmark.diagnostic(Data("\(mismatch)\n".utf8)).hasPrefix("The generated tokens"))
+        for order in 0..<2 {
+            for group in 0..<3 {
+                let message = Data("\(mismatch) at order \(order) group \(group)\n".utf8)
+                precondition(WholeBenchmark.diagnostic(message).hasPrefix("Order \(order + 1), group \(group + 1) "))
+            }
+        }
+        for suffix in ["at order 2 group 0", "at order 0 group 3", "at order 0 group 0 extra"] {
+            precondition(WholeBenchmark.diagnostic(Data("\(mismatch) \(suffix)\n".utf8)) == WholeBenchmark.failure)
+        }
         precondition(WholeBenchmark.diagnostic(Data("unexpected diagnostic".utf8)) == WholeBenchmark.failure)
 
         let agent = FakeAgent()

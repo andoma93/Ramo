@@ -1,10 +1,10 @@
 # Running the paired Qwen benchmark
 
-Ramo 0.30.0 can run three groups of four complete requests for one trusted requester on Apple silicon. The provider needs only Ramo, the verified model and enough free memory. The requester needs the matching development runner. The desktop release does not launch a paired test automatically.
+Ramo 0.30.1 can run three groups of four complete requests for one trusted requester on Apple silicon. The provider needs only Ramo, the verified model and enough free memory. The requester needs the matching development runner. The desktop release does not launch a paired test automatically.
 
 ## Before the test
 
-1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.30.0. Select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
+1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.30.1. Select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
 2. On each Mac open **Cluster models**. Enable **Qwen3 30B A3B · 4-bit** only after reviewing model access. Use **Prepare now** or **Import**, then wait for verification. An existing copy of the exact revision can be verified again. No model weights move between Macs.
 3. On the provider run the [offline benchmark](QWEN_BENCHMARK.md) first. It requires no network permission. Keep the report to check whether the provider can finish the groups quickly enough.
 4. Check the requester's full fingerprint in **Fingerprint & devices** on both Macs. This experiment requires the provider to already trust that computer. Trust has a broader scope and persists independently. Skip the test if that grant is inappropriate.
@@ -37,3 +37,10 @@ The permission is temporary and limited to one run in each of two orders. It end
 ## Reading the result
 
 Each order runs 27 requests with 32 output tokens each. The requester keeps 15 and the provider runs 12. Compare the time to the first complete answer, last answer and final release against all 27 running locally in the same order. Aggregate throughput counts all 864 tokens in the session. It does not measure how fast one conversation decodes. A local simulation cannot establish a speedup on two computers.
+
+
+## If a public group stops
+
+On the provider, look for a local notice in Ramo. From 0.30.1, checkpoint verification, worker startup, memory protection and generation failures have distinct notices. A reference mismatch identifies the order and group using one-based numbers, as in the offline benchmark. The worker discards incorrect replies. The requester receives no private error details. A generic disconnection alone does not establish a mismatch or a memory problem.
+
+If an approved order is interrupted, the remaining temporary permission ends. Confirm memory headroom again and grant a new comparison only when ready. Persistent computer trust is unchanged.

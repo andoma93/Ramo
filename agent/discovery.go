@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const appVersion = "0.30.0"
+const appVersion = "0.30.1"
 
 // Bound every field from DNS-SD before it reaches the desktop or SDK. Only
 // the protocol number affects eligibility. TLS still checks the actual peer.

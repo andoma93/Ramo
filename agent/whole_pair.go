@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"time"
@@ -172,6 +174,25 @@ func readWholeCommands(ctx context.Context, c net.Conn, in *bufio.Reader, out ch
 	}
 }
 
+// Only show fixed messages on the provider. Never send process output,
+// paths, or partial results to the requester.
+func wholeFailureNotice(order byte, phase int, cause error) string {
+	switch {
+	case errors.Is(cause, errWholeCapacity):
+		return "Qwen3 stopped to protect local memory. Check the host reserve and memory pressure."
+	case phase < 0:
+		return "Qwen3 checkpoint verification failed. Prepare the model again."
+	case phase == 0:
+		return "The Qwen3 worker could not start. Check the verified files and bundled Metal helper."
+	case phase > 3:
+		return "The Qwen3 worker stopped before final release was confirmed."
+	case errors.Is(cause, errWholeMismatch):
+		return fmt.Sprintf("Qwen3 order %d, group %d differed from the public references. No result was sent for this group.", order+1, phase)
+	default:
+		return fmt.Sprintf("The Qwen3 worker stopped during order %d, group %d. Check the local benchmark.", order+1, phase)
+	}
+}
+
 func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte) {
 	if len(body) != cacheHeader+2 || body[23] != 0 {
 		return
@@ -187,6 +208,14 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	}
 	ctx, stop := context.WithDeadline(s.ctx, until)
 	defer stop()
+	// Reap the worker before ending the grant. Keep the existing reason
+	// if the control channel has already cancelled this session.
+	var notice string
+	defer func() {
+		if notice != "" && ctx.Err() == nil {
+			a.end(s, notice)
+		}
+	}()
 	cancel := context.AfterFunc(ctx, func() { c.Close() })
 	defer cancel()
 	next := make(chan []byte)
@@ -199,10 +228,12 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	}
 	path, err := a.catalog.verified(ctx, qwenModel)
 	if err != nil {
+		notice = wholeFailureNotice(order, -1, err)
 		return
 	}
 	worker, err := openWholeWorker(ctx, filepath.Dir(path), a.expert)
 	if err != nil {
+		notice = wholeFailureNotice(order, 0, err)
 		return
 	}
 	defer worker.Close()
@@ -217,6 +248,7 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 		case 4:
 			stats, err := worker.Close()
 			if err != nil {
+				notice = wholeFailureNotice(order, phase, err)
 				return
 			}
 			reply = wholeMetrics(uint64(stats.VerifyNs), uint64(stats.SetupNs), uint64(stats.CloseNs),
@@ -225,10 +257,12 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 			f := orders[order][phase-1]
 			result, err := worker.Run(f.wholeGroup)
 			if err != nil {
+				notice = wholeFailureNotice(order, phase, err)
 				return
 			}
 			reply, err = wholeAnswer(f, result)
 			if err != nil {
+				notice = wholeFailureNotice(order, phase, errWholeMismatch)
 				return
 			}
 		}

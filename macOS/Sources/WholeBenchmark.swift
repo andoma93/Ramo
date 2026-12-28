@@ -208,8 +208,15 @@ final class WholeBenchmark: ObservableObject {
 
     static func diagnostic(_ data: Data?) -> String {
         if data == Data("insufficient memory for the native Qwen worker\n".utf8) { return memoryIssue }
-        if data == Data("native Qwen output did not match the public reference\n".utf8) {
+        let mismatch = "native Qwen output did not match the public reference"
+        if data == Data("\(mismatch)\n".utf8) {
             return "The generated tokens differed from the public references. No result was saved."
+        }
+        // The helper uses zero-based coordinates. Never display arbitrary process output.
+        for order in 0..<2 {
+            for group in 0..<3 where data == Data("\(mismatch) at order \(order) group \(group)\n".utf8) {
+                return "Order \(order + 1), group \(group + 1) produced different tokens from the public references. No result was saved."
+            }
         }
         return failure
     }
