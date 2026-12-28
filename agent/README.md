@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.29.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.30.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.29.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.30.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -102,6 +102,8 @@ Legacy pairing files grant no automatic access. Older agents reject the versione
 If saving fails, `accessError` stays visible and automatic approval pauses. The desktop still shows the previous decisions. A revocation stops the incoming session immediately. When `retryAccess` is true, use **Retry saving** before quitting. This retries outstanding removals and blocks only. Pending changes are held in memory, so a restart can bring back earlier permissions if saving never succeeds.
 
 ### Provider memory budget
+
+From 0.30.0 a provider can opt in to [trusted memory diagnostics](../macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory). The separate `capacitySnapshot` request is scoped to the current discovery run and selected link over mutually authenticated TLS. It requires the provider's saved opt-in, an active offer and existing trust in that requester. The desktop SDK checks the paired provider certificate. It never uses a manual endpoint or falls back to asking for a grant. Older or unavailable providers yield no reading. The only fields in the snapshot are `availableMiB`, `reserveMiB`, `maximumMiB`, `limitMiB` and `pressure`. They are absent from discovery and normal profile replies.
 
 The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The current maximum is the remaining available memory after this reserve, capped at 65,536 MiB (64 GiB) per grant. The low and recommended values are 40% and 70% of that maximum, rounded down to whole MiB. The initial agent limit is the recommendation clamped to 1–1,024 MiB. Owners must explicitly raise it to share more. An initial limit of 1 MiB cannot override a zero budget.
 

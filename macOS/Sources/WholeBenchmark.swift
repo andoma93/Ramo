@@ -38,7 +38,7 @@ struct WholeBenchmarkReport: Codable {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard data.count <= maxBytes, let value = try? decoder.decode(Self.self, from: data),
               value.model == modelID, value.revision == revisionID,
-              value.processBudgetMib == 4096, value.cacheMib == 2048, value.matched == 24,
+              value.processBudgetMib == MemoryBudget.benchmarkMiB, value.cacheMib == 2048, value.matched == 24,
               value.orders.count == 2, let clean = value.sanitizedJSON,
               let original = try? JSONSerialization.jsonObject(with: data) as? NSDictionary,
               let expected = try? JSONSerialization.jsonObject(with: Data(clean.utf8)) as? NSDictionary,
@@ -60,6 +60,29 @@ struct WholeBenchmarkReport: Codable {
             guard sum <= item.sessionNs else { return nil }
         }
         return value
+    }
+}
+
+extension MemoryBudget {
+    static let benchmarkMiB = 4096
+
+    // The local worker protects at least 2 GiB, even on a small computer
+    // whose ordinary sharing reserve is lower.
+    var benchmarkMemoryIssue: String? {
+        guard availableMiB > 0, availableMiB <= totalMiB,
+              pauseReason?.isEmpty != false || pauseReason == "reserve" else { return pauseAdvice }
+        let reserve = max(2048, totalMiB / 8)
+        let room = min(ceiling, availableMiB - reserve)
+        guard room < Self.benchmarkMiB else { return nil }
+        let missing = Self.benchmarkMiB - room
+        return "Live memory is \(missing.formatted()) MiB short. Keep \(reserve.formatted()) MiB in reserve."
+    }
+
+    func benchmarkIssue(savedLimitMiB: Int) -> String? {
+        let missing = Self.benchmarkMiB - max(0, savedLimitMiB)
+        guard missing > 0 else { return benchmarkMemoryIssue }
+        let limit = "Saved limit is \(missing.formatted()) MiB short. Set Sharing limit to at least 4,096 MiB and save."
+        return [limit, benchmarkMemoryIssue].compactMap { $0 }.joined(separator: " ")
     }
 }
 
@@ -96,7 +119,9 @@ final class WholeBenchmark: ObservableObject {
 
     static func issue(_ model: DiscoveryModel, fingerprint: String) -> String? {
         if model.providingBenchmark { return "End peer benchmark access before starting a local run." }
-        if model.pressure || model.snapshot?.budget?.pauseReason == "pressure" { return memoryIssue }
+        if model.pressure || model.snapshot?.budget?.pauseReason == "pressure" {
+            return "macOS reports memory pressure. Wait for normal pressure before running this benchmark."
+        }
         guard model.ready, !model.configuring, !model.localRunActive, permitted(model.snapshot, fingerprint: fingerprint)
         else { return "Keep Qwen3 enabled and verified. Finish any active sessions or model transfers first." }
         return model.expertIssue

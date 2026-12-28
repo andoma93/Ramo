@@ -2,7 +2,7 @@
 
 from .client import (
     CHUNK, MIB, MODEL, BenchmarkReport, Block, Client, Declined, Grants, Lease, LeaseEnded, Link,
-    Hardware, LinkMetric, ProtocolError, RamoError, ScheduleJob, ScheduleReport, ScheduleWorker,
+    CapacitySnapshot, Hardware, LinkMetric, ProtocolError, RamoError, ScheduleJob, ScheduleReport, ScheduleWorker,
     Target, Terms, Unavailable,
 )
 
@@ -16,6 +16,6 @@ __all__ = [
     "Placement", "choose_stage", "plan_stage",
     "ExpertStorage", "Generation", "LocalModel", "RemoteExperts", "RemoteStage",
     "CHUNK", "MIB", "MODEL", "BenchmarkReport", "Block", "Client", "Declined", "Grants", "Lease",
-    "Hardware", "LeaseEnded", "Link", "LinkMetric", "ProtocolError", "RamoError", "ScheduleJob",
+    "CapacitySnapshot", "Hardware", "LeaseEnded", "Link", "LinkMetric", "ProtocolError", "RamoError", "ScheduleJob",
     "ScheduleReport", "ScheduleWorker", "Target", "Terms", "Unavailable",
 ]

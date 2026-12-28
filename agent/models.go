@@ -3,6 +3,8 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	DiagnosticsEnabled *bool `json:"diagnosticsEnabled,omitempty"`
+
 	TargetFingerprint string   `json:"targetFingerprint,omitempty"`
 	ImportFolder      string   `json:"importFolder,omitempty"` // Local desktop input only.
 	CatalogID         string   `json:"catalogID,omitempty"`
@@ -36,6 +38,8 @@ type command struct {
 	Fingerprint       string   `json:"fingerprint"`
 }
 type screen struct {
+	DiagnosticsEnabled *bool `json:"diagnosticsEnabled,omitempty"`
+
 	WholeBenchmark    *wholeView        `json:"wholeBenchmark,omitempty"`
 	ClusterModels     []clusterModel    `json:"clusterModels,omitempty"`
 	SDKEnabled        *bool             `json:"sdkEnabled,omitempty"`
@@ -118,6 +122,8 @@ type sessionView struct {
 	Result             string        `json:"result"`
 }
 type packet struct {
+	Capacity *capacitySnapshot `json:"capacity,omitempty"`
+
 	Caller    string        `json:"caller,omitempty"`
 	TrustV1   bool          `json:"trustV1,omitempty"`
 	Trusted   bool          `json:"trusted,omitempty"`

@@ -150,6 +150,29 @@ extension ModelTests {
         let malformed = DeviceInfo(fingerprint: "bad", blocked: false, access: trusted)
         let smallHost = MemoryBudget(availableMiB: 5632, totalMiB: 8192, lowMiB: 1800,
                                      recommendedMiB: 3200, maximumMiB: 4608, reserveMiB: 1024)
+        // A 14 MiB slider miss and a drop in available RAM need different remedies.
+        let enough = MemoryBudget(availableMiB: 6187, totalMiB: 16384, lowMiB: 1648,
+                                  recommendedMiB: 2884, maximumMiB: 4120, reserveMiB: 2048)
+        update(snapshot([peer], limit: 4082, room: enough))
+        precondition(model.benchmarkIssue(fingerprint: ourKey)?.contains("Saved limit is 14 MiB short") == true)
+        precondition(enough.benchmarkMemoryIssue == nil && !allow(peerKey))
+        update(snapshot([peer], limit: 4096, room: enough))
+        precondition(model.benchmarkIssue(fingerprint: ourKey) == nil)
+        let short = MemoryBudget(availableMiB: 6143, totalMiB: 16384, lowMiB: 1638,
+                                 recommendedMiB: 2866, maximumMiB: 4095, reserveMiB: 2048)
+        update(snapshot([peer], room: short))
+        precondition(model.benchmarkIssue(fingerprint: ourKey)?.contains("Live memory is 1 MiB short") == true)
+        precondition(!allow(peerKey))
+        let both = short.benchmarkIssue(savedLimitMiB: 4082)
+        precondition(both?.contains("14 MiB short") == true && both?.contains("1 MiB short") == true)
+        precondition(smallHost.benchmarkMemoryIssue?.contains("512 MiB short") == true)
+        precondition(MemoryBudget.unavailable.benchmarkMemoryIssue != nil)
+        var paused = enough
+        paused.pauseReason = "pressure"
+        precondition(paused.benchmarkMemoryIssue == paused.pauseAdvice)
+        for unit in [MemoryUnit.mib, MemoryUnit.gib] {
+            precondition(unit.parse(unit.format(MemoryBudget.benchmarkMiB)) == 4096)
+        }
         for value in [snapshot([second]), snapshot([peer, duplicate]), snapshot([untrusted]), snapshot([blocked]),
                       snapshot([peer], room: smallHost),
                       snapshot([selfEntry, malformed, duplicate]), snapshot([peer], offer: false), snapshot([peer], limit: 4095),

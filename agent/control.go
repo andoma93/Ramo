@@ -108,6 +108,12 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		return
 	}
 	switch p.Op {
+	case "capacitySnapshot":
+		response := a.capacityReplyLocked(p, pin)
+		a.mu.Unlock()
+		if response != nil && ctx.Err() == nil {
+			send(c, *response)
+		}
 	case "identify":
 		answer := packet{Op: "identity", Run: a.run}
 		if p.Id == trustCapability {

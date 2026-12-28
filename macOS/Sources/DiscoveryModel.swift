@@ -129,9 +129,7 @@ final class DiscoveryModel: ObservableObject {
         guard snapshot.offer, enabled.contains(where: { $0.port > 0 }) else {
             return "Select a network and turn on Offer memory before allowing a peer."
         }
-        guard snapshot.limit >= 4096 else { return "Set Sharing limit to at least 4,096 MiB." }
-        guard budget.ceiling >= 4096, budget.availableMiB >= 4096 + max(2048, budget.totalMiB / 8)
-        else { return "This Mac needs 4,096 MiB available beyond the benchmark reserve." }
+        if let issue = budget.benchmarkIssue(savedLimitMiB: snapshot.limit) { return issue }
         guard !benchmarkRequesters.isEmpty else { return "No trusted requester is available. Review Fingerprint & devices." }
         return nil
     }
@@ -181,6 +179,22 @@ final class DiscoveryModel: ObservableObject {
     func setSDK(_ enabled: Bool, fingerprint: String) -> Bool {
         guard canSetSDK(enabled, fingerprint: fingerprint), !enabled || canApproveFromSheet() else { return false }
         send(AgentCommand(op: "setSDK", fingerprint: fingerprint, sdkEnabled: enabled))
+        return true
+    }
+
+    func canSetDiagnostics(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent, let current = snapshot.diagnosticsEnabled,
+              current != enabled, snapshot.fingerprint == fingerprint, Self.validFingerprint(fingerprint) else {
+            return false
+        }
+        // Revocation remains available if a preference write fails.
+        return !enabled || (remembersSettings && !configuring)
+    }
+
+    @discardableResult
+    func setDiagnostics(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard canSetDiagnostics(enabled, fingerprint: fingerprint), !enabled || canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "setDiagnostics", fingerprint: fingerprint, diagnosticsEnabled: enabled))
         return true
     }
 

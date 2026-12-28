@@ -27,6 +27,7 @@ type query struct {
 	Tokens    []int    `json:"tokens,omitempty"`
 }
 type reply struct {
+	Capacity    *capacitySnapshot `json:"capacity,omitempty"`
 	ModelPath   string            `json:"modelPath,omitempty"`
 	ModelStatus byte              `json:"modelStatus,omitempty"`
 	Schedule    *scheduleReport   `json:"schedule,omitempty"`
@@ -112,15 +113,17 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
+	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.DiagnosticsEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
 		return errWorkload
 	}
 	switch c.Op {
 	case "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
-		"setSDK", "trust", "restore":
+		"setSDK", "setDiagnostics", "trust", "restore":
 		return errWorkload
 	}
 	switch c.Op {
+	case "capacitySnapshot":
+		return a.readCapacity(ctx, c, r)
 	case "snapshot":
 		// Pool admissions require a fresh sample even between heartbeat ticks.
 		available := hardware.AvailableMiB()

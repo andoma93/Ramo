@@ -183,7 +183,7 @@ private struct TrustScope: View {
                 .fontWeight(.semibold).foregroundStyle(.tint)
             Text("Trust covers the app and any SDK tools or benchmarks using this fingerprint on the requester’s account.")
             Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
-            Text("Cluster models also require separate permission for each model on this Mac.")
+            Text("Each cluster model requires separate permission. Trusted computers can read memory diagnostics if you enable them in Sharing limit.")
             Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
             Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
         }
@@ -1071,6 +1071,8 @@ struct QuotaSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String
     @State private var unit: MemoryUnit
+    @State private var diagnosticsFailed = false
+    @State private var diagnosticsRequested = false
 
     init(model: DiscoveryModel) {
         self.model = model
@@ -1104,19 +1106,8 @@ struct QuotaSheet: View {
         .accessibilityElement(children: .combine)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("Sharing limit").font(.system(.title2, design: .rounded).bold())
-                Spacer()
-                RiskLabel(budget: budget, amount: amount)
-            }
-            HStack(spacing: 10) {
-                statistic("Available now", budget.availableMiB)
-                statistic("Host reserve", budget.reserveMiB)
-                statistic("Live maximum", budget.ceiling)
-            }
-            .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+    private var limitControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
                     TextField("Limit", text: $draft).frame(width: 116).monospacedDigit()
@@ -1150,6 +1141,17 @@ struct QuotaSheet: View {
                     Text(budget.ceiling > 0 ? Hardware.memory(budget.ceiling) : "Paused")
                 }
                 .font(.callout).monospacedDigit()
+                if model.snapshot?.clusterModels?.contains(where: { $0.id == WholeBenchmarkReport.modelID }) == true {
+                    Button("Use 4,096 MiB for the Qwen3 benchmark") {
+                        guard model.ready, budget.benchmarkMemoryIssue == nil else { return }
+                        draft = unit.format(MemoryBudget.benchmarkMiB)
+                    }
+                    .disabled(!model.ready || budget.benchmarkMemoryIssue != nil)
+                    .help(budget.benchmarkMemoryIssue ?? "Sets the draft only. Choose Save limit to apply it to all workloads.")
+                    if let issue = budget.benchmarkMemoryIssue, budget.ceiling > 0 {
+                        Text(issue).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(advice).fontWeight(.medium)
@@ -1158,6 +1160,62 @@ struct QuotaSheet: View {
                 if model.hasSessions { Text("Changing this limit ends all sessions.").foregroundStyle(.orange) }
             }
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var diagnostics: some View {
+        let fingerprint = model.snapshot?.fingerprint ?? ""
+        let enabled = model.snapshot?.diagnosticsEnabled == true
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle("Share memory diagnostics", isOn: Binding(get: { enabled }, set: { next in
+                diagnosticsRequested = true
+                diagnosticsFailed = !model.setDiagnostics(next, fingerprint: fingerprint)
+            }))
+            .toggleStyle(.switch).controlSize(.small).fontWeight(.medium)
+            .disabled(!model.canSetDiagnostics(!enabled, fingerprint: fingerprint))
+            if model.snapshot?.diagnosticsEnabled == nil {
+                Text("Requires a saved identity and a compatible Ramo agent.")
+            } else {
+                Text("While offering memory, only trusted computers on selected networks can request available memory, host reserve, live maximum, pressure status and the saved limit, even before a grant. Discovery never includes these readings.")
+                Text("This switch saves immediately and persists across restarts.").fontWeight(.medium)
+                if diagnosticsFailed {
+                    Text("Keep this sheet in front and try again.").foregroundStyle(.orange)
+                } else if let error = model.accessError {
+                    Text(verbatim: error).foregroundStyle(.orange)
+                } else if diagnosticsRequested, !model.notice.isEmpty {
+                    Text(verbatim: model.notice).foregroundStyle(.primary)
+                }
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Sharing limit").font(.system(.title2, design: .rounded).bold())
+                Spacer()
+                RiskLabel(budget: budget, amount: amount)
+            }
+            HStack(spacing: 10) {
+                statistic("Available now", budget.availableMiB)
+                statistic("Host reserve", budget.reserveMiB)
+                statistic("Live maximum", budget.ceiling)
+                statistic("Saved limit", model.snapshot?.limit ?? 0)
+            }
+            .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    limitControls
+                    diagnostics
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
+            }
+            .frame(height: min(390, max(180, (NSScreen.main?.visibleFrame.height ?? 700) - 300)))
+            .scrollBounceBehavior(.basedOnSize)
             Divider()
             HStack {
                 Spacer()
@@ -1170,7 +1228,7 @@ struct QuotaSheet: View {
                 .buttonStyle(.borderedProminent).disabled(!valid)
             }
         }
-        .padding(24).frame(width: 490)
+        .padding(24).frame(width: 520)
     }
 }
 

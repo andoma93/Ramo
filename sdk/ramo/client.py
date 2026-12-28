@@ -34,6 +34,14 @@ class Hardware(TypedDict, total=False):
     gpu: str
 
 
+class CapacitySnapshot(TypedDict):
+    availableMiB: int
+    reserveMiB: int
+    maximumMiB: int
+    limitMiB: int
+    pressure: bool
+
+
 class LinkMetric(TypedDict):
     link: str
     rttMs: float
@@ -459,6 +467,37 @@ class Client:
                             compatible=p.get("compatible") is True)
                      for p in self._screen["peers"] or []
                      if p["available"] and (include_incompatible or p.get("compatible") is True))
+
+    def capacity_snapshot(self, target: Target, *, link: str, fingerprint: str) -> CapacitySnapshot:
+        """Read one opted-in provider's current memory limits without requesting a grant.
+
+        Use a discovered target and a previously verified provider fingerprint.
+        This measurement is advisory. Admission always checks live capacity again.
+        """
+        self._check()
+        if (not self._persistent or not self._reconnect or self._screen.get("sdkComputer") is not True
+                or self._screen.get("supportsReconnect") is not True or self._requesting):
+            raise Unavailable("Use the paired desktop SDK with reconnect enabled.")
+        if (not isinstance(target, Target) or target._scope is not self._scope or not target._peer
+                or target.compatible is not True or not link or link not in target.links
+                or link not in self._selected):
+            raise ValueError("Select a discovered compatible provider on an enabled link.")
+        pin = _identity(fingerprint).upper()
+        if pin == self.fingerprint.upper():
+            raise ValueError("Use the paired provider's fingerprint.")
+        response = self._send("capacitySnapshot", peer=target._peer, link=link, fingerprint=pin)
+        data = response.get("capacity")
+        if data is None:
+            raise Unavailable("No capacity reading. Check both versions and the provider's diagnostics setting.")
+        fields = {"availableMiB", "reserveMiB", "maximumMiB", "limitMiB"}
+        if (not isinstance(data, dict) or set(data) != fields | {"pressure"} or type(data["pressure"]) is not bool
+                or any(type(data[k]) is not int or not 0 <= data[k] <= 1 << 30 for k in fields)
+                or not 512 <= data["reserveMiB"] <= 1 << 27 or not 1 <= data["limitMiB"] <= MAX_GRANT_MIB):
+            raise ProtocolError("Invalid capacity snapshot.")
+        expected = min(MAX_GRANT_MIB, max(0, data["availableMiB"] - data["reserveMiB"]))
+        if data["maximumMiB"] != (0 if data["pressure"] else expected):
+            raise ProtocolError("Inconsistent capacity snapshot.")
+        return data.copy()
 
     def manual(self, link, address, port):
         self._check()

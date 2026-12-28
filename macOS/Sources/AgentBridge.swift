@@ -399,6 +399,9 @@ struct Snapshot: Decodable {
     // alone does not mean that the agent is accepting requests.
     var sdkEnabled: Bool?
     var sdkActive: Bool?
+    // Missing on older agents and temporary identities. Only the agent's
+    // explicit true value can turn on diagnostics in the interface.
+    var diagnosticsEnabled: Bool?
     var clusterModels: [ClusterModel]?
     var wholeBenchmark: WholeBenchmarkPermit?
 
@@ -436,6 +439,7 @@ struct AgentCommand: Encodable {
     var configID: Int?
     var saveSettings: Bool?
     var sdkEnabled: Bool?
+    var diagnosticsEnabled: Bool?
     var catalogID: String?
     var modelEnabled: Bool?
     var importFolder: String?

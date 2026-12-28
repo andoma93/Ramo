@@ -8,7 +8,8 @@ import (
 )
 
 // Keep the TLS schema separate from the local inventory. CPU/GPU names,
-// available memory and other activity never enter discovery or peer replies.
+// available memory and other activity never enter discovery or profile replies.
+// The optional capacity request has a separate consent check and schema.
 type peerHardware struct {
 	OS       string `json:"os"`
 	Arch     string `json:"arch"`

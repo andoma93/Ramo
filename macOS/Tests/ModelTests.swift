@@ -938,6 +938,57 @@ struct ModelTests {
         precondition(!model.setSDK(true, fingerprint: ourKey) && agent.commands.isEmpty)
     }
 
+    @MainActor static func diagnosticsAccessTests() throws {
+        let agent = FakeAgent()
+        var foreground = false
+        let model = DiscoveryModel(agent: agent, canApproveFromSheet: { foreground })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let raw = """
+        {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":true,"browse":false,"offer":false,
+         "links":[],"peers":[],"known":[],"limit":4082,"outgoings":[],"notice":""}
+        """
+        let old = try JSONDecoder().decode(Snapshot.self, from: Data(raw.utf8))
+        update(old)
+        precondition(model.snapshot?.diagnosticsEnabled == nil && !model.setDiagnostics(true, fingerprint: ourKey))
+        let wire = raw.dropLast() + ",\"diagnosticsEnabled\":false}"
+        var off = try JSONDecoder().decode(Snapshot.self, from: Data(wire.utf8))
+        update(off)
+        precondition(model.canSetDiagnostics(true, fingerprint: ourKey))
+        precondition(!model.setDiagnostics(true, fingerprint: ourKey))
+        foreground = true
+        precondition(!model.setDiagnostics(true, fingerprint: peerKey))
+        precondition(!model.setDiagnostics(false, fingerprint: ourKey))
+        off.retryAccess = true
+        update(off)
+        precondition(!model.setDiagnostics(true, fingerprint: ourKey))
+        off.retryAccess = false
+        update(off)
+        precondition(agent.commands.isEmpty && model.setDiagnostics(true, fingerprint: ourKey))
+
+        func checkCommand(_ enabled: Bool) throws {
+            let data = try JSONEncoder().encode(agent.take("setDiagnostics"))
+            let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(json.count == 3 && json["fingerprint"] as? String == ourKey &&
+                         json["diagnosticsEnabled"] as? Bool == enabled)
+        }
+        try checkCommand(true)
+        // Never optimistically enable diagnostics or change a quota or network.
+        precondition(model.snapshot?.diagnosticsEnabled == false && model.sharingLimit == 4082)
+        precondition(!model.browsing && !model.offering && model.enabled.isEmpty && !model.configuring)
+        var on = off
+        on.diagnosticsEnabled = true
+        on.accessError = "Saving changes paused"
+        update(on)
+        foreground = false
+        precondition(!model.setDiagnostics(true, fingerprint: ourKey))
+        precondition(!model.setDiagnostics(false, fingerprint: peerKey))
+        precondition(model.setDiagnostics(false, fingerprint: ourKey))
+        try checkCommand(false)
+        precondition(model.snapshot?.diagnosticsEnabled == true && agent.commands.isEmpty)
+    }
+
     @MainActor static func trustTests() throws {
         let agent = FakeAgent()
         var foregroundSheet = false
@@ -1837,6 +1888,7 @@ struct ModelTests {
         budgetTests()
         try accessTests()
         try sdkAccessTests()
+        try diagnosticsAccessTests()
         try clusterModelTests()
         try await wholeBenchmarkTests()
         try trustTests()

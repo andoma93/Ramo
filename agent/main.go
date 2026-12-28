@@ -27,6 +27,8 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	diagnosticsEnabled bool
+
 	whole           *wholePermit
 	catalog         *clusterCache
 	hardware        hardware.Profile
@@ -194,6 +196,8 @@ func (a *agent) snapshot() screen {
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
 	if a.caller == "desktop" && a.me.path != "" {
+		diagnostics := a.diagnosticsEnabled
+		v.DiagnosticsEnabled = &diagnostics
 		enabled := a.sdkEnabled
 		v.SDKEnabled, v.SDKActive = &enabled, a.bridge != nil
 	}
@@ -275,6 +279,9 @@ func (a *agent) tick() {
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.applyPressureLocked(available)
+	if a.diagnosticsEnabled && !a.diagnosticsAllowed() {
+		a.diagnosticsEnabled = false
+	}
 	if a.whole != nil && (!a.wholeAllowedLocked() || a.pressureSamples != 0) {
 		a.stopWholeLocked()
 	}
@@ -301,6 +308,9 @@ func (a *agent) action(c command) {
 	defer a.changed()
 	defer a.syncSDKLocked()
 	switch c.Op {
+	case "setDiagnostics":
+		a.setDiagnosticsLocked(c)
+		return
 	case "armWholeBenchmark", "stopWholeBenchmark":
 		a.changeWholeLocked(c)
 		return
@@ -530,6 +540,7 @@ func main() {
 	}
 	a.catalog = newClusterCache(a.me, a.changed)
 	a.sdkEnabled = a.sdkAllowed()
+	a.diagnosticsEnabled = a.diagnosticsAllowed()
 	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)
 }
