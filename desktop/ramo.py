@@ -160,7 +160,8 @@ def work_name(session):
 TRUST_SCOPE = ("While Offer memory is on, this computer can use all supported Ramo workloads "
                "without another prompt, including RAM, CPU and adaptive expert placement. "
                "This applies on every link you enable, up to your current limit and live memory budget. "
-               "It can request sessions with no time limit.")
+               "It can request sessions with no time limit. Trust covers the app and any SDK tools "
+               "using this fingerprint.")
 
 
 def trust_prompt(key, current=""):
@@ -180,7 +181,7 @@ def access_summary(access):
 
 
 def permission_prompt(session, command):
-    source = ("Ramo tools use a saved identity separate from the desktop app.\n\n"
+    source = ("An SDK tool sent this request. Older tools may use a different fingerprint.\n\n"
               if session.get("caller") == "sdk" else "")
     if command.get("trust"):
         duration = ("No time limit" if session.get("requestedUnlimited")
@@ -414,7 +415,7 @@ class SessionPane:
         elif session.get("automatic"):
             detail += " · Approved by saved permission"
         if self.incoming:
-            detail += {"temporary": " · Temporary identity", "sdk": " · Saved tools identity (separate from app)",
+            detail += {"temporary": " · Temporary identity", "sdk": " · SDK request",
                        "desktop": " · Saved app identity"}.get(session.get("caller"), "")
         line(self.page, detail, "Quiet.TLabel", wraplength=480)
         self.status = line(self.page)
@@ -460,6 +461,13 @@ class SessionPane:
                     self.app.send(cmd)
             self.app.try_action(send)
 
+        if compute and not self.incoming and state == "active":
+            options = row(self.page)
+            ttk.Label(options, text="Benchmark repetitions").pack(side="left")
+            if key not in self.app.repetitions:
+                self.app.repetitions[key] = tk.StringVar(value="3")
+            ttk.Combobox(options, state="readonly", width=4, values=tuple(range(1, 21)),
+                         textvariable=self.app.repetitions[key]).pack(side="left", padx=8)
         actions = row(self.page)
         if state == "pending":
             once = button(actions, "Allow once", lambda: approve("allow"), "Primary.TButton")
@@ -486,7 +494,8 @@ class SessionPane:
         elif state == "offer":
             button(actions, "Accept offer", lambda: approve("accept"), "Primary.TButton")
         elif state == "active" and not self.incoming:
-            button(actions, "Run benchmark" if compute else "Test memory", lambda: self.app.send({"op": "test", "id": key}), "Primary.TButton")
+            button(actions, "Run benchmark" if compute else "Test memory",
+                   lambda: self.app.try_action(lambda: self.app.run_test(key)), "Primary.TButton")
         close = "Stop sharing" if self.incoming else "Close session"
         if state in ("pending", "offer"):
             close = "Decline"
@@ -643,6 +652,7 @@ class Desktop:
         self.selection.pack(fill="x", pady=(0, 6))
         self.selection.bind("<<ComboboxSelected>>", self.show_provider)
         self.provider_ids = []
+        self.repetitions = {}
         detail = ttk.Frame(self.pages[2])
         detail.pack(fill="both", expand=True)
         self.outgoing = SessionPane(self, detail, False)
@@ -681,6 +691,12 @@ class Desktop:
         button(manual, "Request", lambda: self.try_action(lambda: self.request(True)))
 
         people = self.pages[3]
+        sdk = row(people)
+        self.sdk = button(sdk, "Enable SDK & benchmarks…", lambda: self.try_action(self.change_sdk))
+        self.sdk.state(["disabled"])
+        self.sdk_status = ttk.Label(sdk, style="Quiet.TLabel")
+        self.sdk_status.pack(side="left")
+        ttk.Separator(people).pack(fill="x", pady=6)
         line(people, "Saved computers", "Heading.TLabel")
         self.known = table(people, [("Fingerprint prefix", 200), ("State", 175)], 5)
         self.known.bind("<<TreeviewSelect>>", self.show_identity)
@@ -812,11 +828,23 @@ class Desktop:
             raise ValueError("This provider is no longer selected.")
         self.send(schedule_command(selected, goal))
 
+    def run_test(self, key):
+        selected = self.selected_provider()
+        if not selected or selected["id"] != key or selected["state"] != "active":
+            raise ValueError("Select an active provider before testing.")
+        command = dict(op="test", id=key)
+        if selected.get("workload") == "moe":
+            command["repetitions"] = number(self.repetitions[key].get(), 20)
+        self.send(command)
+
     def render_providers(self):
         sessions = providers(self.state)
         previous = self.selection.current()
         old = self.provider_ids[previous] if 0 <= previous < len(self.provider_ids) else None
         new_ids = [s["id"] for s in sessions]
+        # A testing snapshot rebuilds the card. Only a closed grant forgets its count.
+        for key in self.repetitions.keys() - set(new_ids):
+            del self.repetitions[key]
         fresh = [key for key in new_ids if key not in self.provider_ids]
         confirmation = None
         if fresh and self.pending_request:
@@ -862,6 +890,41 @@ class Desktop:
         return next((p.get("access") for p in self.known_rows or []
                      if p["fingerprint"] == key and not p["blocked"]), None)
 
+    def can_change_sdk(self):
+        enabled = self.state.get("sdkEnabled")
+        if self.ended or self.state.get("persistent") is not True or type(enabled) is not bool:
+            return False
+        # A local user can still withdraw access if other permissions are suspended.
+        return enabled or not (self.awaiting or self.blocked or self.state.get("accessError")
+                               or self.state.get("retryAccess"))
+
+    def sdk_foreground(self):
+        focus = self.root.focus_displayof()
+        return focus is not None and focus.winfo_toplevel() is self.root
+
+    def change_sdk(self):
+        if not self.can_change_sdk():
+            raise ValueError("Review this computer's saved identity and access settings.")
+        owner = self.state["fingerprint"]
+        identity = fingerprint(owner)
+        enable = not self.state["sdkEnabled"]
+        if enable:
+            if not self.sdk_foreground() or not self.check():
+                raise ValueError("Unlock this computer and bring Ramo to the front.")
+            prompt = (f"This computer's fingerprint\n{identity}\n\n"
+                      "Programs under your OS account can request resources and run benchmarks as this "
+                      "computer with paired devices. Providers that trust this fingerprint can approve "
+                      "requests automatically. Programs cannot join desktop sessions or approve incoming work.\n\n"
+                      "Keep Ramo open with Browse nearby on. Access uses only selected networks. "
+                      "This choice survives restarts. Disabling it stops SDK access and keeps peer trust.")
+            if messagebox.askyesno("Enable SDK & benchmarks?", prompt, default=messagebox.NO,
+                                   parent=self.root) is not True:
+                return
+            if (not self.can_change_sdk() or self.state.get("fingerprint") != owner
+                    or self.state.get("sdkEnabled") is not False or not self.sdk_foreground()):
+                raise ValueError("This computer's state changed. Review SDK access again.")
+        self.send(dict(op="setSDK", fingerprint=owner, sdkEnabled=enable))
+
     def change_device(self, op):
         key = selected(self.known)
         if not key:
@@ -904,6 +967,22 @@ class Desktop:
             self.update_request()
         if hasattr(self, "trust"):
             self.trust.state(["!disabled" if self.can_trust(selected(self.known)) else "disabled"])
+        if hasattr(self, "sdk"):
+            enabled = self.state.get("sdkEnabled")
+            self.sdk.configure(text="Disable SDK & benchmarks" if enabled is True else "Enable SDK & benchmarks…")
+            self.sdk.state(["!disabled" if self.can_change_sdk() else "disabled"])
+            if self.ended or type(enabled) is not bool or self.state.get("persistent") is not True:
+                status = "Unavailable"
+            elif enabled and (self.blocked or self.awaiting or self.state.get("accessError")
+                              or self.state.get("retryAccess")):
+                status = "On · Paused"
+            elif enabled and not self.state.get("browse"):
+                status = "On · Browse nearby is off"
+            elif enabled:
+                status = "On" if self.state.get("sdkActive") is True else "On · Paused"
+            else:
+                status = "Off"
+            self.sdk_status.configure(text=status)
 
     def clear_selection(self):
         self.offer.set(False)
@@ -945,7 +1024,8 @@ class Desktop:
         op = command["op"]
         if op in ("reset", "configure", "close", "block", "forget", "revokeAccess"):
             self.pending_request = None
-        if op not in ("close", "reset", "block", "forget", "revokeAccess", "retryAccess") and (
+        disable_sdk = op == "setSDK" and command.get("sdkEnabled") is False
+        if not disable_sdk and op not in ("close", "reset", "block", "forget", "revokeAccess", "retryAccess") and (
                 self.awaiting or not self.check(grant)):
             return False
         if op in ("configure", "reset"):

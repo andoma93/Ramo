@@ -1,4 +1,4 @@
-"""Guided, operator-verified Ramo 0.22.0 memory trial on a trusted local link."""
+"""Guided, operator-verified Ramo 0.26.0 memory trial on a trusted local link."""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ import time
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
+from ._pipe import ComputerUnavailable
 from .client import CHUNK, MIB, Client, LeaseEnded, RamoError, Terms, Unavailable
 
 TERMS = Terms(4, 180, "blocks")
@@ -52,7 +53,7 @@ class Trial:
         self.client, self.args = client, args
         self.primary = None
         self.link = args.link
-        self.report = dict(version="0.22.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
+        self.report = dict(version="0.26.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
                            measurements=[], operatorConfirmed=[])
 
     def witness(self, key, question):
@@ -96,6 +97,9 @@ class Trial:
             self.witness("pendingDeclined", "Did the owner see a fresh pending request and click Decline?")
             self.report["peerClosedFinalRequest"] = True
             return
+        if lease.trusted:
+            lease.close()
+            raise TrialStopped("The provider already trusts this computer. Use a separate test pair without saved rules.")
         if stage == "decline":
             lease.close()
             raise TrialStopped("Unexpected grant after revocation. Check the saved permission on the provider.")
@@ -211,11 +215,11 @@ class Trial:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m ramo.peer_trial", description=__doc__)
-    parser.add_argument("--agent", help="Path to a trusted Ramo 0.22.0 agent")
+    parser.add_argument("--agent", help="Path to a trusted Ramo 0.26.0 agent")
     parser.add_argument("--link", help="One trusted requester interface ID")
     parser.add_argument("--manual", action="store_true", help="Prompt for each endpoint instead of discovery")
     parser.add_argument("--persistent", action="store_true", default=True,
-                        help="Use the OS account's saved SDK identity (required for the saved permission trial)")
+                        help="Use this computer's Ramo identity (required for the saved permission trial)")
     parser.add_argument("--survivor", action="store_true", help="Check a second independent provider after revocation")
     parser.add_argument("--report", type=Path, help="Create a new local JSON file after a completed trial")
     args = parser.parse_args(argv)
@@ -226,12 +230,14 @@ def main(argv=None):
         if args.report and args.report.exists():
             raise TrialStopped("Choose a new report file.")
         print("SDK application data · 4 MiB for 180 seconds per grant · synthetic bytes only.")
-        print("Start without a saved permission for this requester. A saved rule permits repeated grants.")
+        print("Use paired computers without saved permissions. The trial creates and revokes a limited rule.")
         print("If interrupted, remove that rule on the provider and check for saving errors.")
         if args.persistent:
-            print("Other programs under this OS account can use the same persistent SDK identity.")
-            _confirm("Allow creating or reusing this identity in the OS credential store?")
+            print("Keep Ramo open with SDK & benchmarks and Browse nearby enabled on your selected network.")
+            _confirm("Use this computer's Ramo identity from the OS credential store for the trial?")
         _confirm("Are both owners ready to run the trial on a trusted private network?")
+        # This guided exercise explicitly checks manual comparison and revocation.
+        # Its survivor and restart checks must always see the current fingerprint.
         with Client(args.agent, persistent=args.persistent) as client:
             report = Trial(client, args).run()
         if args.report:
@@ -240,13 +246,16 @@ def main(argv=None):
                 output.write("\n")
         print("Trial complete. Check the provider's permissions and restore your offering settings.")
         return 0
+    except ComputerUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except TrialStopped as exc:
         print(str(exc), file=sys.stderr)
     except (KeyboardInterrupt, EOFError):
         print("Trial interrupted.", file=sys.stderr)
     except (RamoError, OSError, ValueError):
         print("Trial incomplete. Check matching agents, the link, terms, approval and report destination.", file=sys.stderr)
-    print("Review saved permissions on the provider and remove any trial rule.", file=sys.stderr)
+    print("Remove only rules created during this trial. Leave existing trust unchanged.", file=sys.stderr)
     return 1
 
 

@@ -13,14 +13,16 @@ import (
 )
 
 const (
-	expertMinMiB    = 384
-	stageMinMiB     = 448
-	stageLayerBytes = 350511616
-	stageRowBytes   = 4096 // 2048 BF16 values
-	stageContext    = 4096
-	expertMarker    = 0xa7
-	expertStart     = 30 * time.Second
-	expertStep      = 25 * time.Second
+	expertMinMiB      = 384
+	stageMinMiB       = 448
+	stageLayerBytes   = 350511616
+	stageRowBytes     = 4096 // 2048 BF16 values
+	stageContext      = 4096
+	expertMarker      = 0xa7
+	expertStart       = 30 * time.Second
+	expertStep        = 25 * time.Second
+	expertTimed       = 7 // Opt-in bank evaluation with a provider-side duration.
+	expertTimingBytes = 8
 )
 
 // The fixed bank size is charged in full as soon as initialization succeeds.
@@ -75,7 +77,7 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 			return bank, 0, errProtocol
 		}
 		bank.remaining -= n
-	case 3: // BF16 activations, byte expert IDs and BF16 router weights.
+	case 3, expertTimed: // BF16 activations, byte expert IDs and BF16 router weights.
 		if stage || bank.size == 0 || bank.remaining != 0 || len(body) < 2 {
 			return bank, 0, errProtocol
 		}
@@ -83,7 +85,11 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 		if rows < 1 || rows > 32 || len(body) != 2+rows*(bank.width*2+3*bank.top) {
 			return bank, 0, errProtocol
 		}
-		return bank, 1 + rows*bank.width*2, nil
+		size := 1 + rows*bank.width*2
+		if body[0] == expertTimed {
+			size += expertTimingBytes
+		}
+		return bank, size, nil
 	case 6: // Offset zero starts a new sequence, otherwise append exactly.
 		if !stage || bank.layers == 0 || bank.remaining != 0 || len(body) < 4 {
 			return bank, 0, errProtocol
@@ -199,6 +205,30 @@ func (e *engine) expert(body []byte, expected int) ([]byte, error) {
 	return reply, err
 }
 
+// Only the provider sees the two endpoints of this monotonic interval.
+// Include pipe I/O and helper execution, excluding network I/O. The helper
+// always receives the original opcode and never supplies timing metadata.
+func (e *engine) expertReply(body []byte, expected int) ([]byte, error) {
+	if body[0] != expertTimed {
+		return e.expert(body, expected)
+	}
+	body[0] = 3 // This validated frame belongs to the provider.
+	start := time.Now()
+	reply, err := e.expert(body, expected-expertTimingBytes)
+	elapsed := time.Since(start)
+	if err != nil {
+		return nil, err
+	}
+	if elapsed <= 0 || elapsed > expertStep {
+		return nil, errUnavailable
+	}
+	result := make([]byte, expected)
+	result[0] = reply[0]
+	binary.BigEndian.PutUint64(result[1:], uint64(elapsed))
+	copy(result[1+expertTimingBytes:], reply[1:])
+	return result, nil
+}
+
 func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -262,7 +292,7 @@ func (a *agent) serveExperts(c net.Conn, s *session) {
 		if err != nil {
 			return
 		}
-		reply, err := s.compute.expert(body, expected)
+		reply, err := s.compute.expertReply(body, expected)
 		if err != nil || !a.commitExpert(s, bank) {
 			return
 		}
@@ -282,12 +312,32 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 		return nil, err
 	}
 	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(expertStep+timeout)))
+	var start time.Time
+	if body[0] == expertTimed {
+		start = time.Now()
+	}
 	if err := writeExpert(s.data, body); err != nil {
 		return nil, err
 	}
 	reply, err := readExpert(s.data, expected)
 	if err != nil {
 		return nil, err
+	}
+	if body[0] == expertTimed {
+		// The requester measures the enclosing socket exchange on its own
+		// clock. Only the local SDK sees this second duration.
+		elapsed := time.Since(start)
+		provider := binary.BigEndian.Uint64(reply[1:])
+		if elapsed <= 0 || elapsed > expertStep+timeout || provider == 0 ||
+			provider > uint64(expertStep) || provider > uint64(elapsed) {
+			return nil, errProtocol
+		}
+		const offset = 1 + expertTimingBytes
+		result := make([]byte, len(reply)+expertTimingBytes)
+		copy(result, reply[:offset])
+		binary.BigEndian.PutUint64(result[offset:], uint64(elapsed))
+		copy(result[offset+expertTimingBytes:], reply[offset:])
+		reply = result
 	}
 	if !a.commitExpert(s, bank) {
 		return nil, errUnavailable

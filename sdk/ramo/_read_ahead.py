@@ -6,6 +6,7 @@ import mmap
 import os
 import struct
 import sys
+from collections import deque
 
 try:
     import fcntl
@@ -19,6 +20,51 @@ _COMMAND = 116  # F_RDADVISEV
 _BATCH = 64
 _RANGE = struct.Struct("@qi4x")
 _VECTOR = struct.Struct("@IIP")
+MAX_RECENT_ROWS = 8192
+
+
+class RecentReads:
+    """Track one worker's row loads. Filter only hints, never the demand read."""
+
+    def __init__(self, window, *, history=2048):
+        if (type(window) is not int or not 0 <= window <= MAX_RECENT_ROWS
+                or type(history) is not int or not 1 <= history <= MAX_RECENT_ROWS):
+            raise ValueError("Invalid recent expert read window.")
+        self._skip = bool(window)
+        self._limit = window or history
+        self._rows = deque()
+        self._counts = {}
+
+    def clear(self):
+        """Forget tentative observations after a failed demand read."""
+        self._rows.clear()
+        self._counts.clear()
+
+    def select(self, layer: int, fresh: dict) -> tuple[dict, int]:
+        """Compare every ID against the same history before the batch starts."""
+        advised, recent = fresh, 0
+        counts = self._counts
+        for expert in fresh:
+            if (layer, expert) in counts:
+                recent += 1
+                if self._skip:
+                    if advised is fresh:
+                        advised = fresh.copy()
+                    del advised[expert]
+
+        # A repeat consumes another position and refreshes the row even if
+        # it needs no hint. Retain neither destination slots nor source views.
+        rows = self._rows
+        for expert in fresh:
+            if len(rows) == self._limit:
+                old = rows.popleft()
+                counts[old] -= 1
+                if not counts[old]:
+                    del counts[old]
+            key = layer, expert
+            rows.append(key)
+            counts[key] = counts.get(key, 0) + 1
+        return advised, recent
 
 
 def supported():

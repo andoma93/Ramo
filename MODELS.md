@@ -1,16 +1,22 @@
 # Local models and peer expert storage
 
-Ramo 0.22.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
+Ramo 0.26.0 can generate text with a local checkpoint on a Mac. Its Python client can delegate storage, one expert bank or up to four complete Qwen3 decoder layers. The provider only needs the Ramo app. Peer computation uses the bundled MLX runtime on Apple silicon with macOS 15 or later. The requester always runs sampling. The connection is direct, with no central scheduler or relay.
 
 ## Set up one backend
 
-Use Python 3.13 and a trusted local checkpoint. Download the [SDK wheel](https://github.com/andoma93/Ramo/releases/download/v0.22.0/ramo_sdk-0.22.0-py3-none-any.whl) and work in its folder. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+Use Python 3.13 and a trusted local checkpoint. From the repository root, build the matching SDK wheel. The first install needs internet access for Python packages. Generation uses the files you select and works offline.
+
+```sh
+python3.13 -m pip wheel --no-deps --wheel-dir dist ./sdk
+```
+
+Copy the resulting `ramo_sdk-0.26.0-py3-none-any.whl` from `dist` into a working directory outside the repository. Open a terminal there and choose one backend.
 
 **Apple silicon with Metal** supports local MLX Qwen3, Qwen3 MoE and Llama folders with `config.json`, `tokenizer.json` and `model*.safetensors`. Use an existing checkpoint with a built-in architecture. Custom Python model files are disabled.
 
 ```sh
 python3.13 -m venv ramo-mlx
-ramo-mlx/bin/python -m pip install './ramo_sdk-0.22.0-py3-none-any.whl[mlx]'
+ramo-mlx/bin/python -m pip install './ramo_sdk-0.26.0-py3-none-any.whl[mlx]'
 ```
 
 **llama.cpp** accepts a single GGUF v2 or v3 file. CPU execution is the default. [Optional GPU offload](RESOURCES.md#use-a-compatible-gpu) needs a compatible runtime. A source build needs a C++ compiler and CMake. The following example is for macOS.
@@ -18,7 +24,7 @@ ramo-mlx/bin/python -m pip install './ramo_sdk-0.22.0-py3-none-any.whl[mlx]'
 ```sh
 python3.13 -m venv ramo-llama
 export CMAKE_ARGS="-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF"
-ramo-llama/bin/python -m pip install './ramo_sdk-0.22.0-py3-none-any.whl[llama]'
+ramo-llama/bin/python -m pip install './ramo_sdk-0.26.0-py3-none-any.whl[llama]'
 ```
 
 A virtual environment runs code with your account's privileges. Use only a trusted environment and trusted checkpoints on a local disk. The local generation worker runs with the same OS privileges. These setup instructions apply only to the Mac running the model. Choose a model that leaves room for macOS, the KV cache and working buffers. Keep weights and environments outside the repository. Close the model before removing its environment.
@@ -93,6 +99,16 @@ Select **Streamlined Metal** in the Mac global expert cache controls. **Decode r
 
 To map the first eight experts per streamed layer, select a trusted [packed file](STREAMING.md#pack-the-original-rows) and set **Direct groups** to **1**. For `generate` or `serve`, use `--packed-experts experts.ramopack --direct-groups 1`. In Python pass `packed_experts="experts.ramopack", direct_groups=1`. You can map up to eight consecutive groups starting at the first expert. Each group costs 20.25 MiB per streamed layer. With no fully mapped layers, one group uses 972 MiB across 48 layers. Leave at least 32 MiB for the cache pool. Native Metal is optional. See the [streaming guide](STREAMING.md) for requirements, controls and benchmarks.
 
+### Load several missing experts together
+
+The [M5 read comparison](READS.md) uses the original 4-bit checkpoint and three mapped layers. In **Streamlined Metal**, click **Use M5 test settings** to select four readers, a 6,000 MiB adaptive cache and immediate overlap. Build the matching Native Metal extension first. The preset resets other streaming options and leaves the CPU and GPU approval to you.
+
+Both CLI commands accept `--async-experts --native-metal --readers 4 --split-min 1` with local streamed caching. To submit one expert batch after all missing rows are ready, choose `--split-min 8`. Add `--cost-aware` to test retention by measured load cost. The Python names are `readers`, `split_min` and `cost_aware`.
+
+With two or four readers, choose **Read policy** in the Mac app or pass `--read-policy rows`, `--read-policy projections` or `--read-policy adaptive`. In Python use `read_policy`. **Rows** is the default. **Projections** splits a single missing expert across readers. **Adaptive** reduces parallelism for small batches. Cache sizing is independent of this choice. The [latency and placement guide](LATENCY.md) covers profiling and the separate, opt-in two-Mac experiment.
+
+With asynchronous Native Metal reads, **Skip repeat hints** filters advice to the file system for recently loaded experts. Its default is **Off**. Try `--hint-window 4096` or `hint_window=4096`. The available windows count loaded rows across layers. The worker always copies the original weights. See the [measurements and independent request pipeline](PARALLEL.md) before changing this setting.
+
 ### Measure decode stability
 
 See the [M5 measurements](STABILITY.md) for the effect of prompt changes, cache capacity and disk reads on the time between tokens.
@@ -113,7 +129,7 @@ for policy in fixed-10 sync-3240 async-3240; do
 done
 ```
 
-For a control without read hints use `plain-3240` on 0.22.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
+For a control without read hints use `plain-3240` on 0.26.0. Other choices include `sync-2048` or `sync-5184` to vary capacity, and `resident` only if all weights fit with room for macOS, attention and scratch. Choose the budget explicitly. This benchmark uses internal MLX APIs to measure the worker itself. It checks memory pressure before each request. Monitor the Mac during loading and generation.
 
 The schedule includes first use in a fresh worker, immediate repeats, changes of subject, returns after intervening prompts, code, narrative and a final longer prompt. It does not flush the OS file cache. Compare `token_sha256` at each prompt and output length across runs. A mismatch invalidates a timing comparison. The script stops if a repeated input changes its generated IDs within a worker.
 
@@ -163,8 +179,8 @@ This short test compares two alternatives to a ten-bank streaming baseline. Full
 Use a trusted network and a model you have permission to share. A provider can inspect its stored weights and infer expert selection from the byte ranges and timing. Never send private weights to a device you do not trust. Ramo sends no prompt, generated text, tokenizer, path or executable to the provider. The operating system may swap pages.
 
 1. On the lender, select a trusted interface, set **Sharing limit** to at least 384 MiB and enable **Offer memory**. Keep the computer awake and unlocked. No Python installation is needed there.
-2. On the requesting Mac, install the matching Ramo app under Applications. Set `MODEL_DIR` to the local Qwen3 MoE folder. Run the command below. For local generation only, omit `--expert-layer 0 --share-weights`.
-3. Enter a prompt. After the local result, review the disclosure. Choose one trusted interface and provider. Compare the full fingerprints on both screens before confirming the request and choosing **Allow once** for **SDK application data**. This client has a fresh identity on every launch unless explicitly started with `--persistent` before the subcommand.
+2. On the requesting Mac, install the matching Ramo app under Applications. [Pair the provider and enable SDK & benchmarks](sdk/README.md#use-one-computer-identity). Leave Ramo open with **Browse nearby** enabled on your chosen network. Set `MODEL_DIR` to the local Qwen3 MoE folder. Run the command below. For local generation only, omit `--expert-layer 0 --share-weights`.
+3. Enter a prompt. After the local result, review the disclosure. Choose one trusted interface and provider. If prompted, compare the full fingerprints on both screens before confirming the request. The provider can choose **Allow once** for **SDK application data**. To use a one-time caller instead of the computer identity, put `--temporary` before `generate`.
 4. The SDK repeats the same generation, compares every output ID and checks that used storage returns to zero. A mismatch fails the comparison. A disconnect, timeout, invalid record or revocation terminates the operation. No automatic retry sends data to another provider.
 
 ```sh
@@ -186,9 +202,9 @@ Add `--prefetch 2` to try up to two speculative reads per step. The SDK learns f
 
 ### Compute one bank on a peer
 
-1. Install Ramo 0.22.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
-2. On the requester, run the command below. Enter a public test prompt. Review the local result and the separate disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints on both Macs.
-3. On the provider, review the Qwen3 request. Check the identity and limits, allow the model, CPU and Metal, and choose **Allow once**. Use **Revoke** to end the grant early.
+1. Install Ramo 0.26.0 on both Apple silicon Macs. Only the requester needs the MLX environment above and a checkpoint. On the provider running macOS 15 or later, choose the trusted link and enable **Offer memory** with at least 384 MiB. No setup outside Ramo is needed.
+2. On the requester, [enable integrated SDK access](sdk/README.md#use-one-computer-identity) for the paired provider. Keep Ramo open and browsing the chosen network. Run the command below and enter a public test prompt. Review the local result and disclosures for weights, activations and computation. Choose the provider and compare the full fingerprints if prompted.
+3. The provider can automatically approve requests from a trusted computer. If prompted, check the identity and limits, allow the model, CPU and Metal, and choose **Allow once** for a single session. Use **Revoke** to end the grant early.
 
 ```sh
 ramo-mlx/bin/python -m ramo generate --backend mlx --model "$MODEL_DIR" \
@@ -202,7 +218,7 @@ The requester sends a bank of affine 4-bit MLX projections once, then BF16 activ
 
 ### Alternate local and delegated runs
 
-Use the same provider setup and permissions as above. Set `RAMO_AGENT` to the local agent executable and `LINK_ID` to a trusted interface ID from `ramo info`. The provider needs at least 384 MiB of headroom plus space for MLX. Only the requester needs a local MLX environment. This example runs eight tokens on both a repeated and a held-out public input.
+Use the same provider setup and permissions as above. Set `RAMO_AGENT` to the matching local agent executable and `LINK_ID` to a selected interface ID from `ramo --persistent info`. The provider needs at least 384 MiB of headroom plus space for MLX. Only the requester needs a local MLX environment. This example runs eight tokens on both a repeated and a held-out public input.
 
 ```sh
 ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID" \
@@ -210,13 +226,13 @@ ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID"
   --cpu --gpu --share-weights --share-activations --repetitions 10
 ```
 
-The trial uses a stable SDK identity and requests no time limit if trusted. Choose `--temporary` for one-time access or `--timed` to limit the session to 600 seconds. Verify the provider fingerprint on first contact. To repeat the trial without another approval, choose **Trusted** on the provider and keep **Offer memory** enabled. Allow this request only on a trusted network. Optionally add `--report trial.json` to create a new local file without prompts, identities or network addresses. Use a fresh file for each interface. The report includes both per-run and median values. Keep trial files outside the source tree.
+The trial requests no time limit by default. It reuses the requester's desktop identity. If the provider already trusts that computer and keeps **Offer memory** enabled, the next request can proceed without another approval. Choose `--temporary` for a one-time identity or `--timed` to limit the session to 600 seconds. Allow this request only on a trusted network. Optionally add `--report trial.json` to create a new local file without prompts, identities or network addresses. Use a fresh file for each interface. The report includes both per-run and median values. Keep trial files outside the source tree.
 
 A paired trial temporarily holds the same bank on both sides. The requester needs enough memory for the local configuration throughout the comparison. The app alternates which worker goes first across an even number of pairs. Any output mismatch, missing peer execution, peer work during a local control, or failed release invalidates the run. At the end it discards the original bank and repeats the delegated generation to measure requester memory. Normal `remote_experts` calls drop the local bank immediately after upload.
 
 ### Move consecutive layers together
 
-Use the paired trial above with `--stage-layers 2` to delegate layers 0 and 1 of `mlx-community/Qwen3-30B-A3B-4bit`. Choose **Sharing limit** of at least 768 MiB on the lender. Verify both fingerprints and select **Run complete Qwen3 layers**, **Allow CPU**, **Allow Metal GPU** and **Allow once**. This requires a separate permission even if the lender has already approved one expert bank.
+Use the paired trial above with `--stage-layers 2` to delegate layers 0 and 1 of `mlx-community/Qwen3-30B-A3B-4bit`. Choose **Sharing limit** of at least 768 MiB on the lender. If prompted, verify both fingerprints and select **Run complete Qwen3 layers**, **Allow CPU**, **Allow Metal GPU** and **Allow once**. A limited permission for one bank does not cover complete layers. Existing computer trust covers both workloads.
 
 ```sh
 ramo-mlx/bin/python -m ramo.expert_trial --agent "$RAMO_AGENT" --link "$LINK_ID" \

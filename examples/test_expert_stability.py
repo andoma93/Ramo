@@ -5,9 +5,94 @@ from unittest.mock import patch
 
 from compare_stability import combine
 from expert_stability import CHANGES, HELD_OUT, decode_stats, measure, options, percentile, schedule
+from summarize_reads import summarize
 
 
 class StabilityTests(unittest.TestCase):
+    def test_summary_requires_identical_outputs_and_a_constant_budget(self):
+        baseline = [dict(step=str(i), prompt=str(i), prompt_tokens="4", tokens="32", case="switch",
+                         token_sha256=f"{i:064x}") for i in range(12)]
+        measurements = dict(sdk="0.24.0", policy="adaptive_async-6000", active_mib="6000", native="1",
+                            mapped_layers="3", packed="0", direct_groups="0", dynamic_reserve="0",
+                            reserve_round="0", prefill_guard="0", bypassed="0", pressure_before="1",
+                            pressure_after="1", readers="4", split_min="8", cost_aware="0",
+                            overlap_batches="0", cost_saves="0", decode_ns="1000000000", elapsed_ms="2000",
+                            ttft_ms="1000", gap_p95_ms="40", decode_cpu_ns="31000000",
+                            decode_read_bytes="1048576", decode_copy_bytes="2097152")
+        for i in range(1, 8):
+            measurements[f"mixed_{i}_count"] = "0"
+            measurements[f"mixed_{i}_ns"] = "0"
+        rows = [dict(row | measurements, run="trial", comparable="1", mixed_1_count="2",
+                     mixed_1_ns="20000") for row in baseline]
+        result, = summarize(rows, baseline)
+        self.assertEqual((result["decode_tps"], result["generation_tps"], result["cpu_ms_per_gap"]),
+                         (31, 16, 1))
+        self.assertEqual((result["read_per_copy"], result["mixed_1_us"], result["mixed_2_us"]),
+                         (0.5, 10, None))
+        with self.assertRaises(ValueError):
+            summarize(rows[0:11], baseline)
+        timings = {f"decode_{stage}_{unit}": "0"
+                   for stage in ("queue", "advice", "copy", "submit", "wait") for unit in ("calls", "ns")}
+        with self.assertRaisesRegex(ValueError, "Missing native copy timings"):
+            summarize([r | timings for r in rows], baseline)
+        timings.update(decode_copy_calls="2", decode_copy_ns="1000")
+        self.assertEqual(summarize([r | timings for r in rows], baseline)[0]["copy_us"], 0.5)
+        timings["decode_queue_calls"] = "1"
+        with self.assertRaisesRegex(ValueError, "Incomplete async"):
+            summarize([r | timings for r in rows], baseline)
+        for change in (dict(active_mib="5120"), dict(token_sha256="b" * 64), dict(pressure_after="2"),
+                       dict(split_min="7"), dict(comparable="0"), dict(overlap_batches="1"),
+                       dict(cost_saves="3"), dict(bypassed="1"), dict(decode_cpu_ns=""),
+                       dict(elapsed_ms="NaN"), dict(gap_p95_ms="inf"), dict(mixed_2_ns="1000"),
+                       dict(mixed_1_count="-1"), dict(read_policy="adaptive")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                summarize(rows[:-1] + [dict(rows[-1], **change)], baseline)
+
+    def test_profile_excludes_prefill_and_separates_handoff_from_calls(self):
+        from expert_stability import ReadCounters, ReadProfile
+        counters = ReadCounters()
+        profile = ReadProfile(counters)
+
+        class Immediate:
+            @staticmethod
+            def submit(task, *args):
+                return task(*args)
+
+        def copy(fresh):
+            profile.time("advice", len, fresh)
+            return profile.time("copy", sum, fresh)
+
+        self.assertEqual(profile.submit(Immediate, copy, [1, 2]), 3)
+        self.assertFalse(any(profile.stats().values()))
+        counters.decoding = True
+        with patch("expert_stability.time.monotonic_ns", side_effect=[2, 8, 10, 14, 15, 25, 30, 43, 45, 50]):
+            self.assertEqual(profile.submit(Immediate, copy, [1, 2]), 3)
+            with self.assertRaises(ValueError):
+                profile.stats()
+            profile.time("submit", lambda: None)
+            profile.time("wait", lambda: None)
+        stats = profile.stats()
+        for stage, elapsed in dict(queue=6, advice=4, copy=10, submit=13, wait=5).items():
+            self.assertEqual(stats[f"decode_{stage}_calls"], 1)
+            self.assertEqual(stats[f"decode_{stage}_ns"], elapsed)
+
+    def test_read_counters_only_time_consecutive_mixed_decode_layers(self):
+        from expert_stability import ReadCounters
+        counters = ReadCounters()
+        counters(0, {}, [1, 2], True, None)
+        counters(0, {1: 0}, [2], False, None)
+        counters.decoding = True
+        with patch("expert_stability.time.monotonic_ns", side_effect=[10, 30, 60, 90, 110, 150]):
+            for layer, hits, misses in [(0, {1: 0}, [2]), (1, {1: 0}, [2, 3]),
+                                        (2, {}, [4]), (3, {1: 0}, [2, 3]),
+                                        (0, {1: 0}, [2]), (2, {1: 0}, [])]:
+                counters(layer, hits, misses, False, None)
+        stats = counters.stats_for_decode(100)
+        self.assertEqual(stats["decode_copy_bytes"], 700)
+        self.assertEqual((stats["mixed_1_count"], stats["mixed_1_ns"]), (1, 20))
+        self.assertEqual((stats["mixed_2_count"], stats["mixed_2_ns"]), (1, 30))
+        self.assertEqual(stats["mixed_3_ns"], 0)
+
     def test_prefill_first_reuse_excludes_reloads_and_duplicate_hits(self):
         from expert_stability import StreamCounters
         counts = StreamCounters()

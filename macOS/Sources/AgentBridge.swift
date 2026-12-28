@@ -252,7 +252,7 @@ struct Session: Decodable, Identifiable {
         case "temporary":
             "Temporary identity · One-time approval only. Request again with a persistent Ramo identity to save access."
         case "sdk":
-            "Ramo tools · Programs on the requester’s account can share this saved identity. The desktop app uses a separate fingerprint."
+            "Ramo SDK · Integrated tools use the desktop fingerprint. Older clients may use a different fingerprint."
         case "desktop": "Ramo desktop · Saved app identity"
         case nil: nil
         default: "Unknown identity type · One-time approval only"
@@ -323,6 +323,10 @@ struct Snapshot: Decodable {
     var configID: Int?
     var accessError: String?
     var retryAccess: Bool?
+    // Absent on agents without the local SDK integration. A saved opt-in
+    // alone does not mean that the agent is accepting requests.
+    var sdkEnabled: Bool?
+    var sdkActive: Bool?
 
     var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty }
 }
@@ -354,6 +358,7 @@ struct AgentCommand: Encodable {
     var unlimited: Bool?
     var configID: Int?
     var saveSettings: Bool?
+    var sdkEnabled: Bool?
 }
 
 @MainActor

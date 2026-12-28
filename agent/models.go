@@ -3,8 +3,9 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	SDKEnabled   *bool    `json:"sdkEnabled,omitempty"`
 	SaveSettings bool     `json:"saveSettings,omitempty"`
-	Reconnect    bool     `json:"reconnect,omitempty"` // SDK only. Remember a verified, trusted provider.
+	Reconnect    bool     `json:"reconnect,omitempty"` // SDK only. Reuse a verified computer pairing.
 	ConfigID     int      `json:"configID,omitempty"`
 	Remember     bool     `json:"remember,omitempty"` // Local approval only.
 	Trust        bool     `json:"trust,omitempty"`    // Local approval only.
@@ -31,6 +32,9 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
+	SDKEnabled        *bool             `json:"sdkEnabled,omitempty"`
+	SDKActive         bool              `json:"sdkActive,omitempty"`
+	SDKComputer       bool              `json:"sdkComputer,omitempty"`
 	SupportsReconnect bool              `json:"supportsReconnect,omitempty"`
 	ConfigID          int               `json:"configID,omitempty"`
 	AccessError       string            `json:"accessError,omitempty"`

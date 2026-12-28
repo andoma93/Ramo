@@ -1,0 +1,134 @@
+[
+  {
+    "bank": 0,
+    "bank_bytes": 339738624,
+    "calls": 396,
+    "decode_tps": 22.0621,
+    "mean_round_trip_ms": 4.907,
+    "prefill_only": false,
+    "received_bytes": 2138112,
+    "released": true,
+    "round_trip_ms": 1943.022,
+    "route": {
+      "mibPerSec": 31.461876071670154,
+      "p95Ms": 0.586125,
+      "rttMs": 0.505833,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "peer",
+    "schedule": "changes",
+    "sent_bytes": 2150640,
+    "upload_ms": 24622.195
+  },
+  {
+    "bank": 3,
+    "bank_bytes": 339738624,
+    "calls": 396,
+    "decode_tps": 23.0204,
+    "mean_round_trip_ms": 4.163,
+    "prefill_only": false,
+    "received_bytes": 2138112,
+    "released": true,
+    "round_trip_ms": 1648.582,
+    "route": {
+      "mibPerSec": 33.800912624640866,
+      "p95Ms": 0.545666,
+      "rttMs": 0.510375,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "streamed",
+    "schedule": "changes",
+    "sent_bytes": 2150640,
+    "upload_ms": 24970.529
+  },
+  {
+    "bank": 3,
+    "bank_bytes": 339738624,
+    "calls": 12,
+    "decode_tps": 24.5224,
+    "mean_round_trip_ms": 32.39,
+    "prefill_only": true,
+    "received_bytes": 565248,
+    "released": true,
+    "round_trip_ms": 388.676,
+    "route": {
+      "mibPerSec": 36.72914612742208,
+      "p95Ms": 0.416042,
+      "rttMs": 0.361875,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "prefill",
+    "schedule": "changes",
+    "sent_bytes": 568560,
+    "upload_ms": 24970.094
+  },
+  {
+    "bank": 0,
+    "bank_bytes": 339738624,
+    "calls": 396,
+    "decode_tps": 21.1324,
+    "mean_round_trip_ms": 4.19,
+    "prefill_only": false,
+    "received_bytes": 2281472,
+    "released": true,
+    "round_trip_ms": 1659.045,
+    "route": {
+      "mibPerSec": 37.393776434127986,
+      "p95Ms": 0.514208,
+      "rttMs": 0.436042,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "peer",
+    "schedule": "held",
+    "sent_bytes": 2294840,
+    "upload_ms": 24540.665
+  },
+  {
+    "bank": 3,
+    "bank_bytes": 339738624,
+    "calls": 396,
+    "decode_tps": 21.5815,
+    "mean_round_trip_ms": 4.203,
+    "prefill_only": false,
+    "received_bytes": 2281472,
+    "released": true,
+    "round_trip_ms": 1664.517,
+    "route": {
+      "mibPerSec": 34.451177582591185,
+      "p95Ms": 103.803625,
+      "rttMs": 0.366625,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "streamed",
+    "schedule": "held",
+    "sent_bytes": 2294840,
+    "upload_ms": 25242.851
+  },
+  {
+    "bank": 3,
+    "bank_bytes": 339738624,
+    "calls": 12,
+    "decode_tps": 23.2161,
+    "mean_round_trip_ms": 31.678,
+    "prefill_only": true,
+    "received_bytes": 708608,
+    "released": true,
+    "round_trip_ms": 380.14,
+    "route": {
+      "mibPerSec": 36.99741417672836,
+      "p95Ms": 0.406708,
+      "rttMs": 0.292875,
+      "samples": 21,
+      "selected": true
+    },
+    "run": "prefill",
+    "schedule": "held",
+    "sent_bytes": 712760,
+    "upload_ms": 25019.073
+  }
+]

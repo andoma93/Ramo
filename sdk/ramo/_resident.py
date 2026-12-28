@@ -3,6 +3,18 @@
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
+READ_POLICIES = ("rows", "projections", "adaptive")
+HINT_WINDOWS = (0, 2048, 4096, 8192)
+
+
+def read_plan(readers, read_policy, count):
+    """Return a native lane budget and whether a single row can fan out."""
+    if read_policy == "adaptive":
+        # A narrow decode batch amortizes less queue work than a wide
+        # prefill. Keep at least two rows per lane through four misses.
+        return (1 if count <= 2 else min(2, readers) if count <= 4 else readers), False
+    return readers, read_policy == "projections" and count == 1
+
 
 def validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache=False):
     if type(adaptive_cache) is not bool or (adaptive_cache and not expert_cache_mib):
@@ -25,6 +37,7 @@ class GlobalExpertCache:
 
     # Optional benchmark observer. Production workers do not record a route trace.
     observer = None
+    profile = None
 
     def __init__(self, capacity, size, count, asynchronous=False, *, round_size=0, adaptive=False):
         self.capacity, self.size = capacity, size
@@ -50,12 +63,23 @@ class GlobalExpertCache:
         self._loaded_at = None
         self._topic_requests = self._topic_demotions = self._topic_promotions = 0
         self.prefill_limit = 0
+        self.readers = self.split_min = 1
+        self.read_policy = "rows"
+        self.hint_window = 0
+        self.recent_reads = None
+        self._costs = None
+        self.cost_saves = 0
         self._dynamic_layers = 0
         self._dynamic_active = False
         self._dynamic_rounds = self._dynamic_active_rounds = 0
         self._dynamic_activations = self._dynamic_releases = self._dynamic_reloads = 0
 
-    def configure_streaming(self, layers, *, reserve_round=False, prefill_guard=False, dynamic_reserve=False):
+    @property
+    def cost_aware(self):
+        return self._costs is not None
+
+    def configure_streaming(self, layers, *, reserve_round=False, prefill_guard=False, dynamic_reserve=False,
+                            readers=1, split_min=1, cost_aware=False, read_policy="rows", hint_window=0):
         """Set the partition before the first load, including after an adaptive resize."""
         if (self._closed or self._hot or self._cold or type(layers) is not int or layers < 1
                 or type(reserve_round) is not bool or type(prefill_guard) is not bool
@@ -63,6 +87,21 @@ class GlobalExpertCache:
             raise ValueError("Configure a fresh cache with a positive streamed layer count.")
         if reserve_round and dynamic_reserve:
             raise ValueError("Choose either a fixed or a dynamic decode reserve.")
+        if (type(readers) is not int or readers not in (1, 2, 4)
+                or type(split_min) is not int or not 1 <= split_min <= 8 or type(cost_aware) is not bool
+                or type(read_policy) is not str or read_policy not in READ_POLICIES
+                or type(hint_window) is not int or hint_window not in HINT_WINDOWS
+                or (hint_window and self._reader is None)
+                or (read_policy != "rows" and (readers == 1 or self._reader is None))):
+            raise ValueError("Invalid expert read configuration.")
+        self.readers, self.split_min = readers, split_min
+        self.read_policy = read_policy
+        self.hint_window = hint_window
+        self.recent_reads = None
+        if hint_window:
+            from ._read_ahead import RecentReads
+            self.recent_reads = RecentReads(hint_window)
+        self._costs = [0] * self.slots if cost_aware else None
         routes = layers * 8
         self._protected = self._default_protected = self._initial_protected
         self.prefill_limit = 0
@@ -249,6 +288,17 @@ class GlobalExpertCache:
         self._hot[key] = slot
         if len(self._hot) > self._protected:
             old, index = self._hot.popitem(last=False)
+            # Compare two reused rows. A slow load earns at most one extra
+            # turn in the protected queue, even after a scheduling outlier.
+            if self._costs is not None and self._hot:
+                other = next(iter(self._hot.values()))
+                if self._costs[index] > abs(self._costs[other]):
+                    # Preserve the measured magnitude when comparing a
+                    # neighbor. A negative sign marks a spent chance.
+                    self._costs[index] *= -1
+                    self._hot[old] = index
+                    old, index = self._hot.popitem(last=False)
+                    self.cost_saves += 1
             self._cold[old] = index
 
     def _reserve(self, needed, pinned):
@@ -306,16 +356,27 @@ class GlobalExpertCache:
         self._reserve(len(missing), {(layer, i) for i in records})
         fresh = {i: self._free.pop() for i in missing}
         try:
-            if self._reader is not None and records and on_hits is not None:
-                pending = self._reader.submit(read, fresh)
+            if (self._reader is not None and records and on_hits is not None
+                    and len(missing) >= self.split_min):
+                profile = self.profile
+                pending = (self._reader.submit(read, fresh) if profile is None
+                           else profile.submit(self._reader, read, fresh))
                 try:
                     on_hits(records)
                     self._overlap += 1
                 finally:
-                    pending.result()
+                    times = pending.result() if profile is None else profile.time("wait", pending.result)
             else:
-                read(fresh)
+                times = read(fresh)
+            if self._costs is not None:
+                if (type(times) is not list or len(times) != len(fresh)
+                        or any(type(ns) is not int or ns <= 0 for ns in times)):
+                    raise ValueError("Expected one positive read time per loaded expert.")
+                for slot, ns in zip(fresh.values(), times):
+                    self._costs[slot] = ns
         except BaseException:
+            if self.recent_reads is not None:
+                self.recent_reads.clear()
             self._free.extend(fresh.values())
             raise
         previous = self._previous.get(layer, ()) if self._previous is not None else ()
@@ -357,6 +418,8 @@ class GlobalExpertCache:
         self.reset_dynamic()
         self.end_topic()
         self._loaded_at = None
+        self._costs = None
+        self.recent_reads = None
         self.slot_map = None
         if self._reader is not None:
             self._reader.shutdown(wait=True)

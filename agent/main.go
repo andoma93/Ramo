@@ -1,4 +1,4 @@
-// Ramo's only local control surface is a pair of pipes inherited from its desktop.
+// Only the desktop can send control commands over its inherited pipes.
 package main
 
 import (
@@ -29,9 +29,10 @@ const reviewTime = 60 * time.Second
 type agent struct {
 	hardware        hardware.Profile
 	pressureSamples int
-	sdkPersistent   bool
+	sdkEnabled      bool
+	bridge          *sdkBridge
 	caller          string
-	sdkPins         string
+	sdkLinks        map[string]string // Non-nil only inside an outbound, desktop-authorized SDK session.
 	restorable      bool
 	restoring       *networkPreferences
 	configID        int
@@ -68,7 +69,6 @@ type session struct {
 	leaseEnd    time.Time // Requester starts its clock when it accepts the final offer.
 	wireTrust   bool      // Peer supports the optional v3 trust negotiation.
 	wireCaller  bool
-	savePin     bool
 	wire        string // Local notification IDs are independent of peer-chosen IDs.
 	controlLink string // The data channel may later choose another link.
 	routes      []route
@@ -146,11 +146,8 @@ func (a *agent) rememberLocked(s *session) {
 	if s == a.in && s.Caller == "temporary" {
 		return
 	}
-	if a.sdkPersistent {
-		if s.savePin && s.Trusted && !a.saveProviderPin(s.Fingerprint) {
-			a.notice = "Could not remember this provider. Check the fingerprint next time."
-		}
-		return
+	if a.sdkLinks != nil {
+		return // Only the desktop can update the computer's pairings.
 	}
 	if (s.Known && s.remember == nil) || a.accessError != "" {
 		return
@@ -173,11 +170,16 @@ func (a *agent) rememberLocked(s *session) {
 func (a *agent) snapshot() screen {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := screen{CallerPersistent: a.sdkPersistent, Budget: a.currentBudgetLocked(), Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
+	v := screen{CallerPersistent: a.sdkLinks != nil, Budget: a.currentBudgetLocked(), Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
 	v.Hardware.AvailableMiB = v.Budget.AvailableMiB
 	v.ConfigID = a.configID
-	v.SupportsReconnect = a.sdkPersistent && a.sdkPins != ""
+	v.SDKComputer = a.sdkLinks != nil
+	v.SupportsReconnect = v.SDKComputer
+	if a.caller == "desktop" && a.me.path != "" {
+		enabled := a.sdkEnabled
+		v.SDKEnabled, v.SDKActive = &enabled, a.bridge != nil
+	}
 	v.AccessError, v.RetryAccess = a.accessError, len(a.pendingAccess) > 0
 	if v.AccessError != "" {
 		if strings.HasPrefix(a.notice, "Network settings could not be saved.") {
@@ -186,14 +188,19 @@ func (a *agent) snapshot() screen {
 		v.Notice = v.AccessError
 	}
 	for id, n := range a.links {
+		if !a.sdkLinkAllowed(id, n) {
+			continue
+		}
 		v.Links = append(v.Links, linkView{id, n.title(), a.enabled[id], n.displayAddress(), n.port})
 	}
-	for k, b := range a.known {
-		p := person{Fingerprint: k, Blocked: b}
-		if rule, ok := a.me.access[k]; ok && !b {
-			p.Access = &rule.accessView
+	if a.sdkLinks == nil {
+		for k, b := range a.known {
+			p := person{Fingerprint: k, Blocked: b}
+			if rule, ok := a.me.access[k]; ok && !b {
+				p.Access = &rule.accessView
+			}
+			v.Known = append(v.Known, p)
 		}
-		v.Known = append(v.Known, p)
 	}
 	for id, p := range a.candidates {
 		if time.Since(p.last) > 33*time.Second {
@@ -255,6 +262,7 @@ func (a *agent) tick() {
 	}
 	a.refreshLocked()
 	a.resumeNetworksLocked()
+	a.syncSDKLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
 			a.endLocked(s, "Time expired. Request again.")
@@ -270,6 +278,11 @@ func (a *agent) action(c command) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	defer a.changed()
+	defer a.syncSDKLocked()
+	if c.Op == "setSDK" {
+		a.setSDKLocked(c)
+		return
+	}
 	if c.Op == "restore" {
 		if a.restorable {
 			a.restorable = false
@@ -460,21 +473,14 @@ func main() {
 			a := newAgent(loadRecord(generate()), workerPath)
 			a.caller = "temporary"
 			a.runSDK(os.Stdin, os.Stdout)
-		case "--sdk-device":
+		case "--sdk-computer":
 			if len(os.Args) != 2 {
 				os.Exit(2)
 			}
-			d := sdkDevice()
-			if d == nil {
-				os.Exit(1)
+			dir, err := os.UserConfigDir()
+			if err != nil || relaySDK(filepath.Join(dir, "Ramo"), os.Stdin, os.Stdout) != nil {
+				os.Exit(3)
 			}
-			a := newAgent(d, workerPath)
-			a.sdkPersistent = true
-			a.caller = "sdk"
-			if dir, err := os.UserConfigDir(); err == nil {
-				a.sdkPins = filepath.Join(dir, "Ramo", "sdk", d.fingerprint)
-			}
-			a.runSDK(os.Stdin, os.Stdout)
 		case "--inference-worker":
 			os.Exit(childMain(os.Args[2:]))
 		default:
@@ -488,6 +494,7 @@ func main() {
 	if a.me.path == "" {
 		a.caller = "temporary"
 	}
+	a.sdkEnabled = a.sdkAllowed()
 	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)
 }

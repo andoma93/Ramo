@@ -35,6 +35,9 @@ final class DiscoveryModel: ObservableObject {
         let permissions: ComputeConsent
         let requestedUnlimited: Bool
         var confirmed = false
+        // A card is rebuilt on active → testing → active. Keep its benchmark
+        // choice for exactly the lifetime of this reviewed provider session.
+        var repetitions = DiscoveryModel.defaultRepetitions
 
         func covers(_ current: Session) -> Bool {
             session.id == current.id && session.fingerprint == current.fingerprint &&
@@ -47,7 +50,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private var requested: AgentCommand?
-    private var reviews: [String: Review] = [:]
+    @Published private var reviews: [String: Review] = [:]
     private var interfaceNames: [String: String] = [:]
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
@@ -113,6 +116,21 @@ final class DiscoveryModel: ObservableObject {
     func trust(_ device: DeviceInfo) -> Bool {
         guard canTrust(device), canApproveFromSheet() else { return false }
         send(AgentCommand(op: "trust", fingerprint: device.fingerprint))
+        return true
+    }
+
+    func canSetSDK(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent, let current = snapshot.sdkEnabled, current != enabled,
+              fingerprint == snapshot.fingerprint, fingerprint.utf8.count == 64,
+              fingerprint.allSatisfy(\.isHexDigit) else { return false }
+        // Keep the off switch available even if saving permissions failed.
+        return !enabled || (remembersSettings && !configuring && !localRunActive)
+    }
+
+    @discardableResult
+    func setSDK(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard canSetSDK(enabled, fingerprint: fingerprint), !enabled || canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "setSDK", fingerprint: fingerprint, sdkEnabled: enabled))
         return true
     }
 
@@ -459,11 +477,27 @@ final class DiscoveryModel: ObservableObject {
                           cpu: review.permissions.cpu, model: review.permissions.model, adaptive: session.adaptive))
     }
 
-    func test(_ session: Session, repetitions: Int = 3) {
+    nonisolated static let defaultRepetitions = 3
+    static let repetitionRange = 1...20
+
+    func benchmarkRepetitions(for session: Session) -> Int {
+        guard session.workload == .moe, let review = reviews[session.id], review.confirmed,
+              review.covers(session) else { return Self.defaultRepetitions }
+        return review.repetitions
+    }
+
+    func setBenchmarkRepetitions(_ count: Int, for session: Session) {
+        guard Self.repetitionRange.contains(count), session.state == "active", session.workload == .moe,
+              currentProvider(session), let review = reviews[session.id], review.confirmed,
+              review.covers(session) else { return }
+        reviews[session.id]?.repetitions = count
+    }
+
+    func test(_ session: Session) {
         guard session.state == "active", currentProvider(session), session.workload.desktopRequestable,
-              (1...20).contains(repetitions), let review = reviews[session.id], review.confirmed,
+              let review = reviews[session.id], review.confirmed, Self.repetitionRange.contains(review.repetitions),
               review.covers(session), consent(session, compared: true) else { return }
-        send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? repetitions : nil))
+        send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? review.repetitions : nil))
     }
 
     func schedule(_ session: Session, goal: ScheduleGoal) {

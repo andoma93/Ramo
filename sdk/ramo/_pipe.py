@@ -1,4 +1,4 @@
-"""One private command channel per caller. No TCP listener or shared endpoint."""
+"""One private pipe per caller. Computer mode relays it to the local Ramo app."""
 
 import json
 import os
@@ -20,6 +20,10 @@ class ProtocolError(RamoError):
 
 class Unavailable(RamoError):
     """The child process or a provider is no longer available."""
+
+
+class ComputerUnavailable(Unavailable):
+    """Local instructions for setting up the computer identity."""
 
 
 MAX_FRAME = 1024 * 1024
@@ -60,19 +64,43 @@ def executable(explicit=None):
 
 class Pipe:
     def __init__(self, path, *, persistent=False):
-        program = executable(path)
+        self._computer = persistent
         try:
+            program = executable(path)
             self.child = subprocess.Popen(
-                [str(program), "--sdk-device" if persistent else "--sdk"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [str(program), "--sdk-computer" if persistent else "--sdk"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except OSError:
+        except (OSError, Unavailable) as exc:
+            if persistent:
+                raise ComputerUnavailable(
+                    "Install and open the matching Ramo app or use --agent with its executable.") from None
+            if isinstance(exc, Unavailable):
+                raise
             raise Unavailable("Could not start the Ramo agent.") from None
         self.commands = queue.SimpleQueue()
         self.replies = queue.SimpleQueue()
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
+
+    def _stopped(self):
+        # A previous agent can exit before the initial snapshot is written.
+        # Never retry with a different identity, even after a broken pipe.
+        if self._computer:
+            try:
+                status = self.child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                status = None
+            if status == 2:
+                return ComputerUnavailable("Update Ramo and the SDK together. This agent lacks computer identity support.")
+            if status in (0, 3):
+                settings = "Fingerprint & devices" if sys.platform == "darwin" else "Devices"
+                return ComputerUnavailable(
+                    f"Open Ramo and enable SDK & benchmarks in {settings}. "
+                    "Keep Browse nearby on, select a network and pair the provider in Ramo.")
+        return Unavailable("The agent stopped.")
 
     def _serve(self):
         try:
@@ -82,13 +110,15 @@ class Pipe:
                     input_stream.flush()
                     line = output_stream.readline(MAX_FRAME + 1)
                     if not line:
-                        raise Unavailable("The agent stopped.")
+                        raise self._stopped()
                     if len(line) > MAX_FRAME or not line.endswith(b"\n"):
                         raise ProtocolError("Invalid response frame.")
                     self.replies.put(json.loads(line.decode("utf-8")))
         except RamoError as exc:
             self.replies.put(exc)
-        except (OSError, ValueError, RecursionError):
+        except OSError:
+            self.replies.put(self._stopped())
+        except (ValueError, RecursionError):
             self.replies.put(ProtocolError("Could not read the agent response."))
 
     def exchange(self, command):

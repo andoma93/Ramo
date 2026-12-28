@@ -1,4 +1,4 @@
-"""Local startup options for packed groups and dynamic cache reservation."""
+"""Local startup options for streamed expert loading and retention."""
 
 import contextlib
 import io
@@ -25,10 +25,84 @@ FILE = Path(__file__).resolve()
 GROUP = dict(direct_groups=1, packed_experts=str(FILE))
 DYNAMIC = dict(dynamic_reserve=True)
 COMBINED = GROUP | DYNAMIC | dict(mapped_layers=3, native_metal=True, prefill_guard=True)
+READS = dict(readers=4, split_min=3, cost_aware=True)
+NATIVE = dict(native_metal=True, async_experts=True)
 START = dict(backend="mlx", path=str(FILE.parent), stream=True, expert_cache_mib=6000)
 
 
 class GroupOptionTests(unittest.TestCase):
+    def test_read_settings_require_native_async_and_omit_defaults(self):
+        defaults = dict(readers=1, split_min=1, cost_aware=False, read_policy="rows", hint_window=0)
+        self.assertEqual(_metal_options(0, **defaults), {})
+        self.assertEqual(_metal_options(6000, **NATIVE, **defaults), dict(native_metal=True))
+        for readers in (1, 2, 4):
+            for split in range(1, 9):
+                settings = dict(readers=readers, split_min=split, cost_aware=True)
+                expected = {key: value for key, value in settings.items() if value != defaults[key]}
+                model = LocalModel(**START, **NATIVE, **settings, cpu=True, gpu=True)
+                self.assertEqual(model._metal, dict(expected, native_metal=True))
+        for key, value in dict(READS, hint_window=2048).items():
+            for opt in ({}, dict(native_metal=True), dict(async_experts=True)):
+                with self.subTest(key=key, opt=opt), self.assertRaises(ValueError):
+                    LocalModel(**START, **opt, **{key: value}, cpu=True, gpu=True)
+
+    def test_hint_window_works_with_any_native_async_reader_count(self):
+        desktop = dict(START, prompt="sample", limit=1)
+        for window in (2048, 4096, 8192):
+            for readers in (1, 2, 4):
+                settings = dict(NATIVE, hint_window=window)
+                if readers > 1:
+                    settings.update(readers=readers, read_policy="adaptive")
+                with self.subTest(window=window, readers=readers):
+                    model = LocalModel(**START, **settings, cpu=True, gpu=True)
+                    self.assertEqual(model._metal, {k: v for k, v in settings.items() if k != "async_experts"})
+                    self.assertEqual(_settings(desktop | settings)[1], dict(settings, expert_cache_mib=6000))
+            for required in ("native_metal", "async_experts"):
+                with self.assertRaises(ValueError):
+                    _settings(desktop | NATIVE | {required: False, "hint_window": window})
+
+    def test_read_policy_requires_parallel_native_async_and_exact_names(self):
+        desktop = dict(START, prompt="sample", limit=1)
+        for policy in ("projections", "adaptive"):
+            for readers in (2, 4):
+                settings = dict(NATIVE, readers=readers, read_policy=policy)
+                expected = dict(native_metal=True, readers=readers, read_policy=policy)
+                model = LocalModel(**START, **settings, cpu=True, gpu=True)
+                self.assertEqual(model._metal, expected)
+                self.assertEqual(_settings(desktop | settings)[1], dict(settings, expert_cache_mib=6000))
+            for invalid in (NATIVE, dict(readers=2, native_metal=True), dict(readers=4, async_experts=True)):
+                with self.assertRaises(ValueError):
+                    _metal_options(6000, **invalid, read_policy=policy)
+                with self.assertRaises(ValueError):
+                    _settings(dict(desktop, **invalid, read_policy=policy))
+        for invalid in (None, True, 1, [], "", "Adaptive", "adaptive ", "projection"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    LocalModel(**START, **NATIVE, cpu=True, gpu=True, readers=2, read_policy=invalid)
+                with self.assertRaises(ValueError):
+                    _settings(dict(desktop, **NATIVE, readers=2, read_policy=invalid))
+        with self.assertRaises(ValueError):
+            _settings(dict(desktop, **NATIVE, readers=2, read_policy="rows"))
+
+    def test_read_settings_use_strict_types_and_canonical_desktop_frames(self):
+        desktop = dict(START, **NATIVE, prompt="sample", limit=1)
+        self.assertEqual(_settings(desktop | READS)[1], dict(NATIVE, **READS, expert_cache_mib=6000))
+        for key, values in (("readers", (None, True, 2.0, "4", 0, 3, 5)),
+                            ("split_min", (None, True, 3.0, "1", 0, 9)),
+                            ("hint_window", (None, True, False, 0.0, 2048.0, "4096", -1, 1, 1024, 8193)),
+                            ("cost_aware", (None, 0, 1, "true"))):
+            for value in values:
+                options = {key: value}
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        _metal_options(6000, **NATIVE, **options)
+                    with self.assertRaises(ValueError):
+                        _settings(desktop | options)
+        for invalid in (dict(readers=1), dict(split_min=1), dict(cost_aware=False),
+                        dict(hint_window=0), dict(async_experts=False)):
+            with self.assertRaises(ValueError):
+                _settings(desktop | READS | invalid)
+
     def test_budget_counts_groups_only_on_remaining_layers_and_rounds_up(self):
         for mapped, groups in ((0, 1), (0, 8), (1, 1), (3, 1), (3, 4), (47, 8)):
             # Eight original 4-bit expert rows per group plus the 32 MiB pool.
@@ -102,18 +176,23 @@ class GroupWorkerTests(unittest.TestCase):
 
     @patch("ramo.model.subprocess.Popen")
     def test_local_model_frame_round_trips_into_worker(self, launch):
-        for options in (DYNAMIC, GROUP, COMBINED):
+        for options in (DYNAMIC, GROUP, COMBINED, COMBINED | READS | NATIVE,
+                        dict(NATIVE, hint_window=4096),
+                        dict(NATIVE, readers=2, read_policy="projections"),
+                        dict(COMBINED | READS | NATIVE, read_policy="adaptive", hint_window=8192)):
             self.backend.reset_mock()
             child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"done":true}\n'))
             launch.return_value = child
             with LocalModel(**START, cpu=True, gpu=True, **options):
                 frame = child.stdin.getvalue()
             self.assertNotIn(str(FILE), launch.call_args.args[0])
-            self.assertEqual(_wire_metal_options(json.loads(frame)), options)
+            expected = dict(options)
+            asynchronous = expected.pop("async_experts", False)
+            self.assertEqual(_wire_metal_options(json.loads(frame)), expected)
             channel = io.BytesIO()
             run(channel, io.BytesIO(frame))
             self.assertIs(json.loads(channel.getvalue())["done"], True)
-            expected = dict(options)
+            self.assertIs(self.backend.call_args.args[5], asynchronous)
             if "packed_experts" in expected:
                 expected["packed_experts"] = FILE
             expected.setdefault("mapped_layers", 0)
@@ -123,6 +202,10 @@ class GroupWorkerTests(unittest.TestCase):
 
     def test_rejects_invalid_frames_before_loading_and_closes_on_setup_error(self):
         for invalid in (dict(direct_groups=1), dict(GROUP, direct_groups=0), dict(dynamic_reserve=False),
+                        dict(NATIVE, readers=1), dict(NATIVE, split_min=1), dict(NATIVE, cost_aware=False),
+                        dict(NATIVE, readers=3), dict(readers=2, native_metal=True),
+                        dict(NATIVE, readers=2, read_policy="rows"), dict(NATIVE, read_policy="adaptive"),
+                        dict(NATIVE, hint_window=0), dict(NATIVE, hint_window=2048.0), dict(hint_window=8192),
                         dict(COMBINED, reserve_round=True), dict(COMBINED, expert_cache_mib=1915)):
             self.assertIn("error", self.worker(invalid)[0])
         self.backend.assert_not_called()
@@ -136,6 +219,9 @@ class GroupWorkerTests(unittest.TestCase):
     def test_worker_freezes_options_and_disallows_peer_operations(self):
         for options in (DYNAMIC, GROUP):
             for command in (dict(op="generate", dynamic_reserve=False), dict(op="generate", direct_groups=2),
+                            dict(op="generate", readers=2), dict(op="generate", split_min=8),
+                            dict(op="generate", cost_aware=True), dict(op="generate", read_policy="adaptive"),
+                            dict(op="generate", hint_window=2048),
                             dict(op="attach"), dict(op="remote"), dict(op="stage"), dict(op="placement")):
                 self.backend.reset_mock()
                 request = dict(layer=0, layers=1, mode="remote", prompt=[1], limit=2) | command
@@ -152,6 +238,7 @@ class GroupCommandTests(unittest.TestCase):
     base = ["--model", "fixture", "--backend", "mlx", "--cpu", "--gpu", "--stream-experts"]
     cache = ["--expert-cache-mib", "6000"]
     groups = ["--direct-groups", "1", "--packed-experts", str(FILE)]
+    reads = ["--readers", "4", "--split-min", "3", "--cost-aware"]
 
     def invoke(self, command, flags, expected):
         module = "ramo.server" if command == "serve" else "ramo.__main__"
@@ -189,6 +276,39 @@ class GroupCommandTests(unittest.TestCase):
                     args = self.invoke(command, self.cache + flags, 0)
                     self.assertEqual({k: args[k] for k in COMBINED if k in args}, options)
 
+    def test_read_flags_for_local_generation_and_serving(self):
+        for command in ("generate", "serve"):
+            flags = self.cache + ["--async-experts", "--native-metal"]
+            args = self.invoke(command, flags + self.reads, 0)
+            self.assertEqual({k: args[k] for k in READS}, READS)
+            defaults = self.invoke(command, flags + ["--readers", "1", "--split-min", "1", "--read-policy", "rows"], 0)
+            self.assertFalse(READS.keys() & defaults.keys())
+            self.assertNotIn("read_policy", defaults)
+            for policy in ("adaptive", "projections"):
+                choice = ["--read-policy", policy]
+                args = self.invoke(command, flags + self.reads + choice, 0)
+                self.assertEqual(args["read_policy"], policy)
+                self.invoke(command, flags + choice, 1)
+            self.invoke(command, flags + self.reads + ["--read-policy", "projection"], 2)
+            self.invoke(command, self.cache + ["--async-experts"] + self.reads, 1)
+            self.invoke(command, self.cache + ["--native-metal"] + self.reads, 1)
+            self.invoke(command, flags + ["--readers", "3"], 2)
+            self.invoke(command, flags + ["--split-min", "9"], 2)
+
+    def test_hint_window_flags_for_local_generation_and_serving(self):
+        for command in ("generate", "serve"):
+            flags = self.cache + ["--async-experts", "--native-metal"]
+            for window in (0, 2048, 4096, 8192):
+                args = self.invoke(command, flags + ["--hint-window", str(window)], 0)
+                if window:
+                    self.assertEqual(args["hint_window"], window)
+                else:
+                    self.assertNotIn("hint_window", args)
+            for value in ("-1", "2", "4096.0", "8193"):
+                self.invoke(command, flags + ["--hint-window", value], 2)
+            for option in ("--native-metal", "--async-experts"):
+                self.invoke(command, self.cache + [option, "--hint-window", "4096"], 1)
+
     def test_invalid_cli_and_serve_modes_fail_before_startup(self):
         for command in ("generate", "serve"):
             peer = (["--auto-stage", "1", "--share-activations", "--link", "test"] if command == "serve"
@@ -204,7 +324,9 @@ class GroupCommandTests(unittest.TestCase):
 
     def test_http_cannot_change_worker_settings(self):
         for chat, data in ((False, dict(prompt="test")), (True, dict(messages=[dict(role="user", content="test")]))):
-            for changes in (DYNAMIC, dict(dynamic_reserve=False), dict(direct_groups=1), dict(direct_groups=0)):
+            for changes in (DYNAMIC, dict(dynamic_reserve=False), dict(direct_groups=1), dict(direct_groups=0),
+                            dict(readers=4), dict(split_min=8), dict(cost_aware=True), dict(read_policy="adaptive"),
+                            dict(hint_window=0), dict(hint_window=8192)):
                 with self.assertRaises(ValueError):
                     _input(data | changes, chat, True)
 

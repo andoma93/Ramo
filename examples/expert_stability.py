@@ -101,7 +101,7 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1]
 
 
-def measure(model, prompt, limit, timer):
+def measure(model, prompt, limit, timer, reads=None):
     advice = getattr(model, "_advice", None)
     count = advice.submissions if advice else 0
     before = model.expert_cache_stats()
@@ -114,6 +114,8 @@ def measure(model, prompt, limit, timer):
         if len(ids) == 1:
             first = snapshot()
             reading = timer[0]
+            if reads is not None:
+                reads.decoding = True
     end = snapshot()
     if len(ids) < 2:
         raise ValueError("Too few tokens for a decode comparison.")
@@ -123,6 +125,9 @@ def measure(model, prompt, limit, timer):
              for k in ("hits", "misses", "bypassed", "evictions", "overlap_batches")}
     io = delta(first, end)
     early = delta(start, first)
+    if reads is not None:
+        stats.update(reads.stats_for_decode(model._pool.cache.size))
+        stats["decode_ns"] = ticks[-1] - ticks[0]
     digest = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
     return dict(prompt_tokens=len(prompt), tokens=len(ids), token_sha256=digest,
                 ttft_ms=round((ticks[0] - start["monotonic_ns"]) / 1e6, 3),
@@ -171,6 +176,99 @@ class StreamCounters:
                     decode_loads=self.decode_loads, copied_bytes=(self.prefill_loads + self.decode_loads) * row_bytes)
 
 
+class ReadCounters(StreamCounters):
+    """Time adjacent routing decisions without adding a GPU synchronization."""
+
+    def __init__(self):
+        super().__init__()
+        self.decoding = False
+        self.previous = None
+        self.rows = 0
+        self.samples = [0] * 8
+        self.duration = [0] * 8
+
+    def __call__(self, layer, hits, missing, prefill, promote):
+        if self.decoding:
+            now = time.monotonic_ns()
+            if self.previous is not None:
+                last, misses, start = self.previous
+                if layer == last + 1 and not prefill:
+                    self.samples[misses] += 1
+                    self.duration[misses] += now - start
+            self.previous = None
+            if not prefill:
+                self.rows += len(missing)
+                if hits and 1 <= len(missing) <= 7:
+                    self.previous = layer, len(missing), now
+        super().__call__(layer, hits, missing, prefill, promote)
+
+    def stats_for_decode(self, row_bytes):
+        values = dict(decode_copy_bytes=self.rows * row_bytes)
+        for misses in range(1, 8):
+            values[f"mixed_{misses}_count"] = self.samples[misses]
+            values[f"mixed_{misses}_ns"] = self.duration[misses]
+        return values
+
+
+class ReadProfile:
+    """Decode wall intervals. Reader and owner intervals overlap by design."""
+
+    def __init__(self, counters, by_reuse=False):
+        self.counters = counters
+        self.count = dict.fromkeys(("queue", "advice", "copy", "submit", "wait"), 0)
+        self.ns = dict.fromkeys(self.count, 0)
+        self.buckets = {} if by_reuse else None
+        self.current = None
+
+    def batch(self, misses, recent, advised):
+        if self.buckets is not None:
+            phase = "decode" if self.counters.decoding else "first"
+            reuse = "all" if recent == misses else "some" if recent else "none"
+            self.current = self.buckets.setdefault((phase, misses, reuse), [0] * 5)
+            self.current[0] += 1
+            self.current[1] += recent
+            self.current[2] += advised
+
+    def submit(self, executor, read, fresh):
+        if not self.counters.decoding:
+            return executor.submit(read, fresh)
+
+        def queued():
+            arrived = time.monotonic_ns()
+            self.count["queue"] += 1
+            self.ns["queue"] += arrived - start
+            return read(fresh)
+
+        start = time.monotonic_ns()
+        return executor.submit(queued)
+
+    def time(self, stage, operation, *args):
+        detail = self.current if stage in ("advice", "copy") else None
+        if not self.counters.decoding and detail is None:
+            return operation(*args)
+        start = time.monotonic_ns()
+        try:
+            return operation(*args)
+        finally:
+            elapsed = time.monotonic_ns() - start
+            if self.counters.decoding:
+                self.ns[stage] += elapsed
+                self.count[stage] += 1
+            if detail is not None:
+                detail[3 if stage == "advice" else 4] += elapsed
+
+    def stats(self):
+        if self.count["queue"] != self.count["wait"] or self.count["wait"] != self.count["submit"]:
+            raise ValueError("Incomplete async decode intervals.")
+        result = {f"decode_{stage}_{unit}": value
+                  for unit, values in (("calls", self.count), ("ns", self.ns))
+                  for stage, value in values.items()}
+        if self.buckets is not None:
+            result["hint_batches"] = json.dumps([list(key) + row for key, row in sorted(self.buckets.items())],
+                                                separators=(",", ":"))
+        return result
+
+
 def timed(original, timer):
     def wrapper(*args, **kwargs):
         start = time.monotonic_ns()
@@ -181,96 +279,14 @@ def timed(original, timer):
     return wrapper
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--policy", required=True,
-                        help="fixed-N, sync-MiB, async-MiB, plain-MiB, adaptive-MiB, adaptive_async-MiB or resident")
-    schedule_options = parser.add_mutually_exclusive_group()
-    schedule_options.add_argument("--changes", action="store_true",
-                        help="Use 12 distinct prompts once each, replacing the repeat and long schedule")
-    schedule_options.add_argument("--held-out", action="store_true", help="Use the second set of 12 prompts")
-    parser.add_argument("--device-routing", action="store_true")
-    parser.add_argument("--predictive-prefetch", action="store_true")
-    parser.add_argument("--fused-experts", action="store_true")
-    parser.add_argument("--experimental-metal", action="store_true", help="Enable all three decode experiments")
-    parser.add_argument("--adaptive-metal", action="store_true", help="Combine topic, speculation and path selection")
-    parser.add_argument("--topic-cache", action="store_true")
-    parser.add_argument("--speculative", action="store_true")
-    parser.add_argument("--automatic", action="store_true")
-    parser.add_argument("--mapped-layers", type=int, default=0)
-    parser.add_argument("--native-metal", action="store_true")
-    parser.add_argument("--mixed-experts", type=Path)
-    parser.add_argument("--packed-experts", type=Path)
-    parser.add_argument("--reserve-round", action="store_true")
-    parser.add_argument("--dynamic-reserve", action="store_true")
-    parser.add_argument("--direct-groups", type=int, choices=range(9), default=0)
-    parser.add_argument("--prefill-guard", action="store_true")
-    parser.add_argument("--stream-counters", action="store_true", help="Track streamed 4-bit row reuse")
-    parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
-    parser.add_argument("--cpu", action="store_true", required=True)
-    parser.add_argument("--gpu", action="store_true", required=True)
-    parser.add_argument("--tokens", type=int, default=32)
-    parser.add_argument("--repeats", type=int, default=4)
-    parser.add_argument("--long-tokens", type=int, default=256, help="Final prompt length or zero to omit it")
-    args = parser.parse_args()
-    if (not 2 <= args.tokens <= 128 or not 1 <= args.repeats <= 20 or
-            not 0 <= args.long_tokens <= 2048 - args.tokens):
-        parser.error("Use 2–128 tokens, 1–20 repeats and at most 2048 tokens of total context.")
-    kwargs = options(args.policy)
-    config = dict(device=args.device_routing or args.experimental_metal,
-                  prefetch=args.predictive_prefetch or args.experimental_metal,
-                  fused=args.fused_experts or args.experimental_metal)
-    adaptive = dict(topic=args.topic_cache or args.adaptive_metal,
-                    speculative=args.speculative or args.adaptive_metal,
-                    automatic=args.automatic or args.adaptive_metal)
-    if any(adaptive.values()):
-        if any(config.values()):
-            parser.error("Choose either fixed or adaptive Metal options.")
-        config["fused"] = True
-    lossless = bool(args.mapped_layers or args.native_metal or args.reserve_round or args.prefill_guard
-                    or args.packed_experts or args.direct_groups or args.dynamic_reserve)
-    storage = lossless or bool(args.mixed_experts)
-    if storage and (any(config.values()) or (args.mixed_experts and lossless)):
-        parser.error("Choose mixed precision, lossless streaming or a previous Metal option.")
-    if args.stream_counters:
-        if args.mixed_experts or any(config.values()) or not kwargs.get("expert_cache_mib"):
-            parser.error("Stream counters require ordinary or lossless streamed 4-bit caching.")
-        args.decode_counters = True
-    if (storage or any(config.values())) and not kwargs.get("expert_cache_mib"):
-        parser.error("Decode experiments require a global cache.")
-    if storage or any(config.values()):
-        args.decode_counters = True
-    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
-                      TOKENIZERS_PARALLELISM="false", HF_HUB_DISABLE_TELEMETRY="1")
-    from ramo._mlx import MLXBackend, _CachedExperts, _MappedExperts
+def collect_rows(model, args, kwargs, config, adaptive, load_ms, timer, *, on_row=None):
+    """Use one schedule and counter schema for local and delegated generation."""
     if args.stream_counters:
         from ramo._resident import GlobalExpertCache
+        if args.read_profile and not hasattr(GlobalExpertCache, "profile"):
+            raise ValueError("Read profiling requires a matching Ramo SDK with profile hooks.")
     from importlib.metadata import version
-    if snapshot()["pressure_level"] != 1:
-        raise SystemExit("Expected normal macOS memory pressure.")
-    timer = [0]
-    # The benchmark alone wraps these calls. Each gather finishes before
-    # a layer can return. Async time can overlap the rest of the forward.
-    _CachedExperts._read = timed(_CachedExperts._read, timer)
-    _MappedExperts._select = timed(_MappedExperts._select, timer)
-    start = time.monotonic_ns()
-    model = MLXBackend(args.model.resolve(), 2048, **kwargs)
     try:
-        if args.mixed_experts:
-            model.mixed_decode(args.mixed_experts.resolve(strict=True))
-        elif storage:
-            model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal,
-                             reserve_round=args.reserve_round, prefill_guard=args.prefill_guard,
-                             packed_experts=args.packed_experts, dynamic_reserve=args.dynamic_reserve,
-                             direct_groups=args.direct_groups)
-        elif any(adaptive.values()):
-            model.adaptive_decode(**adaptive)
-        elif any(config.values()):
-            model.experimental_decode(**config)
-        load_ms = round((time.monotonic_ns() - start) / 1e6, 3)
-        if args.policy.startswith("plain-"):
-            model._advice.enabled = False
         prompts = HELD_OUT if args.held_out else CHANGES if args.changes else PROMPTS
         inputs = [model.encode(p) for p in prompts]
         if args.long_tokens and not (args.changes or args.held_out):
@@ -289,9 +305,30 @@ def main():
                 before.update(model._pool.cache.dynamic_stats())
                 original_cache = model._pool.cache
             if args.stream_counters:
-                counters = StreamCounters()
+                counters = ReadCounters() if args.read_counters else StreamCounters()
                 GlobalExpertCache.observer = counters
-            result = measure(model, inputs[index], args.tokens, timer)
+                if args.read_counters:
+                    saves = original_cache.cost_saves
+                    if args.read_profile:
+                        if args.hint_profile and original_cache.recent_reads is None:
+                            from ramo._read_ahead import RecentReads
+                            original_cache.recent_reads = RecentReads(0, history=4096)
+                        GlobalExpertCache.profile = ReadProfile(counters, args.hint_profile)
+            result = measure(model, inputs[index], args.tokens, timer, counters if args.read_counters else None)
+            if args.read_counters:
+                cache = model._pool.cache
+                result.update(readers=cache.readers, split_min=cache.split_min, cost_aware=int(cache.cost_aware),
+                              cost_saves=cache.cost_saves - (saves if cache is original_cache else 0))
+                if hasattr(cache, "read_policy"):
+                    result["read_policy"] = cache.read_policy
+                if hasattr(cache, "hint_window"):
+                    result["hint_window"] = cache.hint_window
+                if args.read_profile:
+                    result.update(GlobalExpertCache.profile.stats())
+                    if result["decode_copy_bytes"] and not result["decode_copy_calls"]:
+                        raise ValueError("Missing native copy timings.")
+                    if args.hint_profile and (cache is not original_cache or not model._advice.enabled):
+                        raise ValueError("A resize or unavailable read advice invalidated the hint comparison.")
             if args.stream_counters:
                 result.update(counters.stats(model._pool.cache.size))
                 if result["prefill_loads"] + result["decode_loads"] != result["misses"] or result["bypassed"]:
@@ -318,10 +355,130 @@ def main():
                                 for key, value in model._pool.cache.dynamic_stats().items()})
                     del original_cache
                 row.update({key: value - before[key] for key, value in decode_stats(model, True).items()})
+            if on_row is not None:
+                on_row(row)
             rows.append(row)
+        return rows
     finally:
         if args.stream_counters:
             GlobalExpertCache.observer = None
+            if args.read_profile:
+                GlobalExpertCache.profile = None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--policy", required=True,
+                        help="fixed-N, sync-MiB, async-MiB, plain-MiB, adaptive-MiB, adaptive_async-MiB or resident")
+    schedule_options = parser.add_mutually_exclusive_group()
+    schedule_options.add_argument("--changes", action="store_true",
+                        help="Use 12 distinct prompts once each, replacing the repeat and long schedule")
+    schedule_options.add_argument("--held-out", action="store_true", help="Use the second set of 12 prompts")
+    parser.add_argument("--device-routing", action="store_true")
+    parser.add_argument("--predictive-prefetch", action="store_true")
+    parser.add_argument("--fused-experts", action="store_true")
+    parser.add_argument("--experimental-metal", action="store_true", help="Enable all three decode experiments")
+    parser.add_argument("--adaptive-metal", action="store_true", help="Combine topic, speculation and path selection")
+    parser.add_argument("--topic-cache", action="store_true")
+    parser.add_argument("--speculative", action="store_true")
+    parser.add_argument("--automatic", action="store_true")
+    parser.add_argument("--mapped-layers", type=int, default=0)
+    parser.add_argument("--native-metal", action="store_true")
+    parser.add_argument("--readers", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--read-policy", choices=("rows", "projections", "adaptive"), default="rows")
+    parser.add_argument("--hint-window", type=int, choices=(0, 2048, 4096, 8192), default=0)
+    parser.add_argument("--hint-profile", action="store_true", help="Group hint and copy times by misses and reuse")
+    parser.add_argument("--read-profile", action="store_true", help="Time decode reader and Metal handoff intervals")
+    parser.add_argument("--split-min", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--cost-aware", action="store_true")
+    parser.add_argument("--read-counters", action="store_true",
+                        help="Measure decode copies and adjacent layer times by miss count")
+    parser.add_argument("--mixed-experts", type=Path)
+    parser.add_argument("--packed-experts", type=Path)
+    parser.add_argument("--reserve-round", action="store_true")
+    parser.add_argument("--dynamic-reserve", action="store_true")
+    parser.add_argument("--direct-groups", type=int, choices=range(9), default=0)
+    parser.add_argument("--prefill-guard", action="store_true")
+    parser.add_argument("--stream-counters", action="store_true", help="Track streamed 4-bit row reuse")
+    parser.add_argument("--decode-counters", action="store_true", help="Add per-reply decode experiment counters")
+    parser.add_argument("--cpu", action="store_true", required=True)
+    parser.add_argument("--gpu", action="store_true", required=True)
+    parser.add_argument("--tokens", type=int, default=32)
+    parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--long-tokens", type=int, default=256, help="Final prompt length or zero to omit it")
+    args = parser.parse_args()
+    if (not 2 <= args.tokens <= 128 or not 1 <= args.repeats <= 20 or
+            not 0 <= args.long_tokens <= 2048 - args.tokens):
+        parser.error("Use 2–128 tokens, 1–20 repeats and at most 2048 tokens of total context.")
+    kwargs = options(args.policy)
+    read_options = {}
+    if args.hint_profile:
+        args.read_profile = True
+    if (args.read_counters or args.readers != 1 or args.split_min != 1 or args.cost_aware
+            or args.read_profile or args.hint_window or args.read_policy != "rows"):
+        if not (args.native_metal and kwargs.get("async_experts")):
+            parser.error("Read experiments require Native Metal and asynchronous loading.")
+        args.read_counters = args.stream_counters = True
+        read_options = dict(readers=args.readers, split_min=args.split_min, cost_aware=args.cost_aware)
+        if args.hint_window:
+            read_options["hint_window"] = args.hint_window
+        if args.read_policy != "rows":
+            if args.readers == 1:
+                parser.error("Choose 2 or 4 readers for projection or adaptive reads.")
+            read_options["read_policy"] = args.read_policy
+    config = dict(device=args.device_routing or args.experimental_metal,
+                  prefetch=args.predictive_prefetch or args.experimental_metal,
+                  fused=args.fused_experts or args.experimental_metal)
+    adaptive = dict(topic=args.topic_cache or args.adaptive_metal,
+                    speculative=args.speculative or args.adaptive_metal,
+                    automatic=args.automatic or args.adaptive_metal)
+    if any(adaptive.values()):
+        if any(config.values()):
+            parser.error("Choose either fixed or adaptive Metal options.")
+        config["fused"] = True
+    lossless = bool(args.mapped_layers or args.native_metal or args.reserve_round or args.prefill_guard
+                    or args.packed_experts or args.direct_groups or args.dynamic_reserve)
+    storage = lossless or bool(args.mixed_experts)
+    if storage and (any(config.values()) or (args.mixed_experts and lossless)):
+        parser.error("Choose mixed precision, lossless streaming or a previous Metal option.")
+    if args.stream_counters:
+        if args.mixed_experts or any(config.values()) or not kwargs.get("expert_cache_mib"):
+            parser.error("Stream counters require ordinary or lossless streamed 4-bit caching.")
+        args.decode_counters = True
+    if (storage or any(config.values())) and not kwargs.get("expert_cache_mib"):
+        parser.error("Decode experiments require a global cache.")
+    if storage or any(config.values()):
+        args.decode_counters = True
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                      TOKENIZERS_PARALLELISM="false", HF_HUB_DISABLE_TELEMETRY="1")
+    from ramo._mlx import MLXBackend, _CachedExperts, _MappedExperts
+    if snapshot()["pressure_level"] != 1:
+        raise SystemExit("Expected normal macOS memory pressure.")
+    timer = [0]
+    # The benchmark alone wraps these calls. Each gather finishes before
+    # a layer can return. Async time can overlap the rest of the forward.
+    _CachedExperts._read = timed(_CachedExperts._read, timer)
+    _MappedExperts._select = timed(_MappedExperts._select, timer)
+    start = time.monotonic_ns()
+    model = MLXBackend(args.model.resolve(), 2048, **kwargs)
+    try:
+        if args.mixed_experts:
+            model.mixed_decode(args.mixed_experts.resolve(strict=True))
+        elif storage:
+            model.accelerate(mapped_layers=args.mapped_layers, native=args.native_metal,
+                             reserve_round=args.reserve_round, prefill_guard=args.prefill_guard,
+                             packed_experts=args.packed_experts, dynamic_reserve=args.dynamic_reserve,
+                             direct_groups=args.direct_groups, **read_options)
+        elif any(adaptive.values()):
+            model.adaptive_decode(**adaptive)
+        elif any(config.values()):
+            model.experimental_decode(**config)
+        load_ms = round((time.monotonic_ns() - start) / 1e6, 3)
+        if args.policy.startswith("plain-"):
+            model._advice.enabled = False
+        rows = collect_rows(model, args, kwargs, config, adaptive, load_ms, timer)
+    finally:
         model.close()
     # A stopped worker must not leave a partial schedule that looks complete.
     output = csv.DictWriter(sys.stdout, list(rows[0]), lineterminator="\n")

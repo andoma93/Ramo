@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.22.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.26.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -10,7 +10,9 @@ The desktop tags each local `configure` or `reset` command with an increasing po
 
 The [Python SDK and CLI](../sdk/) start a fresh outbound-only child for each caller. The default `ramo-agent --sdk` generates a temporary identity in memory. Closing the pipe ends all of that caller's sessions. There is no local HTTP service or operation to attach to another caller's grant.
 
-Opting into `Client(persistent=True)` launches `ramo-agent --sdk-device`. This [SDK identity](sdk_identity.go) uses a separate entry in the OS credential store. Startup fails if the agent cannot load or create it. The SDK checks `callerPersistent` in the local snapshot. Both SDK modes leave the desktop's `persistent` flag false and cannot offer resources. **Programs running as the same OS user can share the persistent SDK identity.** A provider that remembers it trusts that account's SDK callers. A temporary caller gets a different certificate on the next launch.
+`Client(persistent=True)` launches `ramo-agent --sdk-computer`. This relay uses an account-private Unix-domain socket to the open [desktop agent](sdk_identity.go). It never loads a key or falls back to another identity. Only the desktop can send `setSDK` with its own `fingerprint` and an explicit `sdkEnabled` boolean. Local consent is off initially. Enabling it lets programs under the same OS account request resources as this computer. The saved choice is bound to the local fingerprint.
+
+The desktop reports `sdkEnabled` and `sdkActive` separately. The bridge accepts up to eight connections while browsing on selected networks with current pairing decisions. Each connection gets a fresh outbound engine inside the desktop agent. Only paired, unblocked certificates can complete TLS on the permitted network adapters. The SDK sees its own sessions and `callerPersistent=true`, `sdkComputer=true` and `supportsReconnect=true`. The desktop `persistent` flag stays false, `known` is empty and no private key crosses the socket. Only the desktop retains control of network defaults, incoming offers and pairing decisions. Any change to the set of paired or blocked devices refreshes the bridge and disconnects its clients. Disabling the SDK, changing the network selection, stopping browsing or quitting closes integrated sessions. No SDK TCP port is opened.
 
 [SDK commands](sdk.go) use strictly increasing positive sequence numbers. Each command receives a matching reply with the current screen, an error string and any result fields. The SDK polls with `snapshot` for revocation, expiry and link loss. It retires stale handles using the current outgoing sessions and the agent's recorded end reasons. The agent bounds input lines at 384 KiB. The Python client bounds replies at 1 MiB. Binary block payloads and expert packet bodies are base64 on these local JSON pipes only.
 
@@ -38,7 +40,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.22.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.26.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -72,7 +74,7 @@ Pairing alone never grants access. On a desktop with a persistent identity the o
 
 ### Trusted computers
 
-Trust allows the verified certificate to request **all current workloads on any enabled link**, including adaptive Mini MoE, uploaded models, CPU and Metal GPU work where supported. The [fixed catalog](trust.go) binds this decision to the current revisions. The agent still checks workload permissions, platform support, the sharing limit and live memory on each request. The provider must enable offering again after a restart. No session or memory contents resume automatically.
+Trust allows the verified certificate to request **all current workloads on any enabled link**, including adaptive Mini MoE, uploaded models, CPU and Metal GPU work where supported. The [fixed catalog](trust.go) binds this decision to the current revisions. The agent still checks workload permissions, platform support, the sharing limit and live memory on each request. The provider must have offering enabled, either manually or through restored settings. No session or memory contents resume automatically.
 
 The owner can choose `remember=true` and `trust=true` on a local `allow` decision. The first grant still needs every permission for that workload. The agent saves trust after accepting the final terms and starting the worker. The desktop can also send `op=trust` with a paired, unblocked certificate fingerprint. Promotion applies to future requests and leaves the current session unchanged. Both actions require a persistent provider identity. The SDK cannot grant trust. A new trust decision replaces a limited rule for that certificate.
 
@@ -84,7 +86,7 @@ Set `unlimited=true` on a local `request` or `manual` command to prefer an open-
 
 New agents additionally negotiate `caller-v1` in the existing `revision` field on `identify` and `identity`. Only a successful echo enables the optional `request.caller` hint. A `temporary` identity is restricted to one-time approval. The `desktop` and `sdk` labels describe the requester and confer no authority. The provider can report existing trust inside this authenticated exchange. A local desktop reconnect also requires the same paired certificate and a fresh user request with matching local request ID and terms. A trusted request over budget returns `capacity` to a supporting client without opening a new approval prompt. Older clients receive `busy`.
 
-Ramo peer commands use a persistent SDK identity unless the operator selects `--temporary`. An SDK client can opt in to `reconnect` only with that identity. After verification and a trusted grant it saves the public certificate fingerprint under that SDK identity. Subsequent requests skip interactive fingerprint comparison only for this exact pin with current provider trust. The provider rechecks access for every request. Neither saved pins nor desktop trust can grant access to the other identity.
+Ramo peer commands use the computer identity unless the operator chooses `--temporary`. An integrated SDK caller can opt in to `reconnect`. Skipping verification requires the paired fingerprint and current provider trust reported over the authenticated connection. The provider rechecks access for every request. Prior SDK-only credentials and pins are unused. Old provider grants remain bound to their previous fingerprints until revoked. No grant migrates by name, address or discovery record.
 
 The requester probes support by sending `trust-v1` in the existing `identify.id` field. A supporting provider echoes it in `identity.id`. Without the echo the requester sends the ordinary timed v3 request. With the echo it sets `trustV1=true` on the request and includes `unlimited=true` only when requested. The provider chooses the `trusted` and `unlimited` flags in the offer. The requester echoes them on acceptance and the provider confirms them on readiness. A change to either flag after the offer ends negotiation. Older callers receive timed packets without extension fields.
 
@@ -165,7 +167,10 @@ The `qwen` grant requires revision `qwen3-mlx-q4-v1` and at least 384 MiB. Its w
 | `0x01` Initialize | One layout byte, only when empty | `0x01` |
 | `0x02` Append | Exactly the next `min(262144, remaining)` bank bytes | `0x01` |
 | `0x03` Evaluate | One row-count byte R from 1 to 32, then `R × (2W + 3K)` bytes | `0x01` followed by `R × W` BF16 values |
+| `0x07` Timed evaluation | Same input as `0x03`, only for an explicitly profiled Qwen bank | `0x01`, provider duration in nanoseconds, then the ordinary BF16 output |
 | `0x04` Release | Empty | `0x01` |
+
+Timed evaluation requires support on both agents (0.26.0). The provider sends the unmodified `0x03` operation to the native helper and measures its full request and reply, including local IPC. The requester measures the enclosing socket write and read and inserts that duration after the provider duration in its local SDK reply only. Durations are unsigned 64-bit big-endian integers from independent monotonic clocks. A provider duration must be positive, no greater than the helper deadline and no greater than the socket duration. The SDK removes both fields before validating the BF16 output. Subtracting these durations estimates transport and agent overhead, including TLS and scheduling. An older agent rejects the new operation. Ordinary inference keeps using `0x03`. Neither operation can change the bank layout, policy or grant.
 
 The bank contains `gate_proj`, `up_proj` and `down_proj` in order. Each projection contains packed 4-bit weights in 32-bit words, then BF16 scales and biases for groups of 64. Each tensor spans all experts. Evaluation sends three contiguous arrays in order, first the R × W BF16 activations, then the R × K one-byte expert IDs, then the R × K BF16 routing scores. All multibyte tensor values are little-endian. The worker checks finite BF16 values, distinct in-range IDs per row and normalized scores. It reduces contributions in the supplied slot order.
 

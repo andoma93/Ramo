@@ -61,7 +61,7 @@ print()
 
 ## Add a provider
 
-Only the requester needs the checkpoint and Python. On the other Apple silicon Mac, enable a trusted link and offer at least 768 MiB. On the requester use `ramo info` to identify the interface. Use the same key setup as above. Run this command in the foreground so you can select the provider and compare fingerprints.
+Only the requester needs the checkpoint and Python. On the other Apple silicon Mac, enable a trusted link and offer at least 768 MiB. On the requester, [pair the provider and enable SDK & benchmarks](README.md#use-one-computer-identity). Keep the app open with **Browse nearby** enabled. Use `ramo --persistent info` to identify a selected interface. Use the same key setup as above. Run this command in the foreground so you can select the provider and compare fingerprints if prompted.
 
 ```sh
 ramo-mlx/bin/python -m ramo serve --backend mlx --model "$MODEL_DIR" \
@@ -71,7 +71,7 @@ ramo-mlx/bin/python -m ramo serve --backend mlx --model "$MODEL_DIR" \
 
 **Use only trusted clients, providers and public test prompts.** When a stage is attached the peer receives model weights and hidden states for every request. These states can reveal tokens. The provider retains the attention cache during generation. A provider can return incorrect results. The HTTP client cannot choose peers, paths, workloads or permissions.
 
-Ramo [sizes the stage](../MODELS.md#choose-a-stage-automatically) once before upload. A local decision closes the unused grant. A remote decision uses the same stage for all requests until shutdown, expiry or revocation. A failed transfer or interrupted model operation stops this runtime. Start a new session to replan. The default request is 600 seconds. To request an open-ended grant from a trusted provider, see [persistent SDK identities](README.md#stay-connected-to-a-trusted-provider). Each client holding the local bearer key can use this grant through the runtime.
+Ramo [sizes the stage](../MODELS.md#choose-a-stage-automatically) once before upload. A local decision closes the unused grant. A remote decision uses the same stage for all requests until shutdown, expiry or revocation. A failed transfer or interrupted model operation stops this runtime. Start a new session to replan. The default request is 600 seconds. Add `--unlimited` after `serve` to request an open-ended grant from a [trusted computer](README.md#stay-connected-to-a-trusted-provider). For a temporary caller, put `--temporary` before `serve`. Each client holding the local bearer key can use this grant through the runtime.
 
 ## Supported requests
 

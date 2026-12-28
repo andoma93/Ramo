@@ -4,8 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 )
+
+func TestSummaryCountsTimedRepetitions(t *testing.T) {
+	var a, b Machine
+	one, err := Local(a.Eval)
+	if err != nil || !strings.Contains(one.Summary(), "24 prefixes verified · 1 repetition · local") {
+		t.Fatalf("local trace: %v, %s", err, one.Summary())
+	}
+	ten, err := Benchmark(a.Eval, b.Eval, false, 10)
+	if err != nil || !strings.Contains(ten.Summary(), "24 prefixes verified · 10 repetitions · median local") {
+		t.Fatalf("repeated trace: %v, %s", err, ten.Summary())
+	}
+}
 
 func TestBenchmarkRoundTrip(t *testing.T) {
 	a, b := Machine{AllowMove: true}, Machine{AllowMove: true}

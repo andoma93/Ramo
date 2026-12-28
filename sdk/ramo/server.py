@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .client import Client, RamoError
 from .expert_trial import _auto_options, _check_auto, _choose, _request, _terms
-from .model import LocalModel, _METAL_FIELDS, _metal_options
+from .model import LocalModel, _HINT_WINDOWS, _METAL_FIELDS, _READ_POLICIES, _metal_options
 
 
 def _json(obj):
@@ -298,6 +298,18 @@ def configure_streaming(parser):
                         help="Map 1–47 local Qwen3 MoE layers, reserving 324 MiB each plus 32 MiB for streaming")
     parser.add_argument("--native-metal", action="store_true",
                         help="Enable native Metal execution locally, optionally with --mapped-layers")
+    reads = parser.add_argument_group("Expert reads with --native-metal and --async-experts")
+    reads.add_argument("--readers", type=int, default=1, choices=(1, 2, 4),
+                       help="Maximum concurrent reads of missing expert data (default 1)")
+    reads.add_argument("--read-policy", default="rows", choices=_READ_POLICIES,
+                       help="Divide work by row (default), by projection or adaptively with 2 or 4 readers")
+    reads.add_argument("--hint-window", type=int, default=0, choices=_HINT_WINDOWS,
+                       help="Skip read hints for experts among the last N rows loaded. "
+                            "Always copy requested weights (default 0, no suppression).")
+    reads.add_argument("--split-min", type=int, default=1, choices=range(1, 9),
+                       help="Minimum misses to dispatch cached experts separately (default 1, 8 disables splitting)")
+    reads.add_argument("--cost-aware", action="store_true",
+                       help="Consider measured row loading time when retaining experts")
     parser.add_argument("--reserve-round", action="store_true",
                         help="Reserve expert cache space for one decode pass")
     parser.add_argument("--dynamic-reserve", action="store_true",
@@ -316,7 +328,8 @@ def local_cache_options(args, *, sharing):
     """Keep local streaming independent from the peer storage cache."""
     size = args.expert_cache_mib
     adaptive = getattr(args, "adaptive_cache", False)
-    modes = _metal_options(size, **{k: getattr(args, k) for k in _METAL_FIELDS if hasattr(args, k)})
+    modes = _metal_options(size, async_experts=args.async_experts,
+                           **{k: getattr(args, k) for k in _METAL_FIELDS if hasattr(args, k)})
     if size == 0:
         if adaptive:
             raise ValueError("--adaptive-cache requires a positive --expert-cache-mib budget.")

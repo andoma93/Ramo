@@ -60,6 +60,8 @@ class Fake:
             self.next_session += 1
             self.pending = dict(id=str(self.next_session), state="verify", route="test",
                                 fingerprint=PINS[n - 1], mib=q["mib"], seconds=q["seconds"],
+                                caller="sdk" if self.stable else "temporary", known=self.stable,
+                                peer=q.get("peer", ""), reconnect=bool(self.trust and self.stable and q.get("reconnect")),
                                 adaptive=q["adaptive"], workload=q["workload"], used=0,
                                 remaining=q["seconds"])
         elif op == "snapshot":
@@ -125,14 +127,15 @@ class Fake:
             r["schedule"] = dict(goal=q["goal"], setupNs=1000, runNs=2000, jobs=jobs, workers=workers)
         elif op == "benchmark":
             r["report"] = dict(verified=True, model="ramo-mini-moe-v1",
-                               results=[{"name": "local"}])
+                               results=[dict(name="local", trials=[{}] * q["repetitions"])])
         else:
             raise AssertionError(op)
         for row in self.rows.values():
             if row["state"] == "active":
                 row["hardware"] = dict(os="linux", arch="amd64", threads=8, totalMiB=16384)
         r["screen"] = dict(
-            callerPersistent=self.stable, supportsReconnect=self.stable,
+            callerPersistent=self.stable, supportsReconnect=self.stable, sdkComputer=self.stable,
+            known=[], incoming=None, persistent=False, offer=False,
             budget=dict(totalMiB=16384, availableMiB=1024, reserveMiB=2048,
                         lowMiB=0, recommendedMiB=0, maximumMiB=0),
             hardware=dict(os="darwin", arch="arm64", cpu="Example", threads=8, totalMiB=16384, availableMiB=1024, gpu=""),
@@ -333,6 +336,21 @@ class SDK(unittest.TestCase):
         with self.assertRaises(RamoError):
             memory.benchmark()
 
+    def test_benchmark_rejects_an_incomplete_remote_plan_even_when_verified(self):
+        lease = self.client.request(self.a, Terms(16, 60, "moe", model=True, cpu=True), verify=compare)
+        exchange = self.fake.exchange
+
+        def partial(command):
+            reply = exchange(command)
+            if command["op"] == "benchmark":
+                reply["report"]["results"].append(dict(name="fixed-profiled", trials=[{}] * 3))
+            return reply
+
+        self.fake.exchange = partial
+        self.assertTrue(lease.benchmark(3)["verified"])
+        with self.assertRaisesRegex(ProtocolError, "requested repetitions"):
+            lease.benchmark(10)
+
     def test_hardware_metrics_and_ordered_placement(self):
         self.assertEqual(self.client.hardware["availableMiB"], 1024)
         a, b = self.client.request_many([self.a, self.b], Terms(1), verify=compare).leases
@@ -455,7 +473,7 @@ class SDK(unittest.TestCase):
             self.client.request(bad, Terms(), verify=self.fail)
         self.assertFalse(any(q["op"] == "request" for q in self.fake.log))
 
-    def test_reconnect_only_for_confirmed_sdk_pin_and_explicit_client_mode(self):
+    def test_reconnect_only_for_confirmed_pairing_and_explicit_client_mode(self):
         with self.assertRaises(ValueError):
             Client(reconnect=True)
         for enabled, changes in [(False, {}), (True, {"known": False}), (True, {"caller": "temporary"}),
@@ -477,10 +495,76 @@ class SDK(unittest.TestCase):
                 if enabled and not changes:
                     lease = client.request(target, Terms(), verify=self.fail)
                     lease.close()
+                elif "caller" in changes or "known" in changes:
+                    with self.assertRaises(ProtocolError):
+                        client.request(target, Terms(), verify=self.fail)
+                    self.assertTrue(fake.closed)
+                    self.assertFalse(any(q["op"] == "confirm" for q in fake.log))
                 else:
                     with self.assertRaises(Declined):
                         client.request(target, Terms(), verify=lambda *_: False)
                     self.assertFalse(any(q["op"] == "confirm" for q in fake.log))
+
+    def test_computer_requires_current_outbound_mode_and_no_desktop_records(self):
+        for field, value in (("callerPersistent", False), ("sdkComputer", False), ("sdkComputer", 1),
+                             ("supportsReconnect", False), ("known", [{"fingerprint": PINS[0]}]),
+                             ("persistent", True), ("offer", True), ("incoming", {}),
+                             ("outgoings", [dict(id="prior", caller="sdk", known=True)])):
+            for missing in (False, True):
+                with self.subTest(field=field, missing=missing):
+                    fake = Fake(stable=True)
+                    exchange = fake.exchange
+
+                    def malformed(command):
+                        reply = exchange(command)
+                        if missing:
+                            del reply["screen"][field]
+                        else:
+                            reply["screen"][field] = value
+                        return reply
+
+                    fake.exchange = malformed
+                    with patch("ramo.client.Pipe", return_value=fake) as launch, self.assertRaises(ProtocolError):
+                        Client(persistent=True)
+                    launch.assert_called_once_with(None, persistent=True)
+                    self.assertTrue(fake.closed)
+
+    def test_computer_refuses_changed_identity_or_authority_during_session(self):
+        for change in (dict(fingerprint="b" * 64), dict(sdkComputer=False), dict(known=[{}])):
+            fake = Fake(stable=True)
+            fake.trust = True
+            with patch("ramo.client.Pipe", return_value=fake), Client(persistent=True, reconnect=True) as client:
+                client.select(["test"])
+                lease = client.request(client.manual("test", "192.0.2.1", 1234), Terms(), verify=self.fail)
+                exchange = fake.exchange
+
+                def changed(command):
+                    reply = exchange(command)
+                    reply["screen"].update(change)
+                    return reply
+
+                fake.exchange = changed
+                with self.assertRaises(ProtocolError):
+                    client.refresh()
+                self.assertTrue(fake.closed)
+                with self.assertRaises(LeaseEnded):
+                    lease.allocate(1)
+
+    def test_cli_benchmark_reuses_computer_on_each_launch_unless_temporary(self):
+        command = ["demo", "--moe", "--repetitions", "10", "--manual", "test", "192.0.2.1", "1234"]
+        for flags, stable in (([], True), (["--persistent"], True), (["--temporary"], False)):
+            fake = Fake(stable=stable)
+            fake.trust = stable
+            answers = ["yes", "yes"] if stable else ["yes", "yes", "yes"]
+            with patch("ramo.client.Pipe", return_value=fake) as launch, \
+                    patch.object(sys, "argv", ["ramo", *flags, *command]), \
+                    patch("builtins.input", side_effect=answers) as prompts, patch("sys.stdout", io.StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertEqual(prompts.call_count, len(answers))
+            launch.assert_called_once_with(None, **({"persistent": True} if stable else {}))
+            request = next(q for q in fake.log if q["op"] == "manual")
+            self.assertIs(request.get("reconnect", False), stable)
+            self.assertEqual([q["repetitions"] for q in fake.log if q["op"] == "benchmark"], [10])
 
     def test_local_permissions_and_ranges(self):
         self.assertEqual(self.client.local([1, 2, 3], model=True, cpu=True), [2, 3, 4])
@@ -552,6 +636,18 @@ class SDK(unittest.TestCase):
 
 
 class Framing(unittest.TestCase):
+    def test_computer_mode_has_no_legacy_or_temporary_fallback(self):
+        real = subprocess.Popen
+        for status, hint in ((2, "Update Ramo"), (3, "SDK & benchmarks"), (1, "stopped")):
+            with self.subTest(status=status), patch(
+                "ramo._pipe.subprocess.Popen",
+                side_effect=lambda args, **kw: real([sys.executable, "-B", "-c", f"raise SystemExit({status})"], **kw),
+            ) as launch:
+                with self.assertRaisesRegex(Unavailable, hint):
+                    Client(sys.executable, persistent=True)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][1:], ["--sdk-computer"])
+
     def pipe(self, code):
         real = subprocess.Popen
         with patch("ramo._pipe.subprocess.Popen",

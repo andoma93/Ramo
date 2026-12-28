@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,17 +45,28 @@ func TestExpertLayouts(t *testing.T) {
 			}
 		}
 		reject(bank, fullChunk, []byte{1, 2}, []byte{4, 1}, []byte{3}, []byte{3, 0})
-		for _, rows := range []int{1, 32, 33} {
-			request := make([]byte, 2+rows*(2*tc.width+3*tc.k))
-			request[0], request[1] = 3, byte(rows)
-			if rows > 32 {
-				reject(bank, request)
-				continue
-			}
-			reject(bank, request[:len(request)-1], append(request, 0))
-			after, size, err := bank.plan("qwen", request)
-			if err != nil || size != 1+2*rows*tc.width || after != bank {
-				t.Fatal("incorrect output shape")
+		for opcode, extra := range map[byte]int{3: 0, 7: 8} {
+			reject(bank, []byte{opcode})
+			for _, rows := range []int{0, 1, 32, 33} {
+				request := make([]byte, 2+rows*(2*tc.width+3*tc.k))
+				request[0], request[1] = opcode, byte(rows)
+				if rows < 1 || rows > 32 {
+					reject(bank, request)
+					continue
+				}
+				incomplete := bank
+				incomplete.remaining = 1
+				reject(incomplete, request)
+				reject(empty, request)
+				reject(bank, request[:len(request)-1], append(request, 0))
+				stage := expertBank{size: stageLayerBytes, layers: 1}
+				if _, _, err := stage.plan("stage", request); err == nil {
+					t.Fatal("stage accepted a bank evaluation")
+				}
+				after, size, err := bank.plan("qwen", request)
+				if err != nil || size != 1+extra+2*rows*tc.width || after != bank {
+					t.Fatal("incorrect output shape")
+				}
 			}
 		}
 		if result, n, err := bank.plan("qwen", []byte{4}); err != nil || n != 1 || result != empty {
@@ -164,6 +177,13 @@ func expertFixture() int {
 		}
 		result := []byte{1}
 		if data[0] == 3 {
+			if string(mode) == "busy" {
+				if os.WriteFile(filepath.Join(dir, "computing"), nil, 0600) != nil {
+					return 2
+				}
+				time.Sleep(time.Minute)
+				return 2
+			}
 			result = append(result, data[2:2+256*int(data[1])]...)
 		} else if data[0] == 6 {
 			result = append(result, data[4:]...)
@@ -365,6 +385,21 @@ func TestExpertLoopback(t *testing.T) {
 	if result := send(request); len(result) != 513 || result[0] != 1 || !bytes.Equal(result[1:], request[2:514]) {
 		t.Fatal("wrong tensor response")
 	}
+	request[0] = 7
+	start := time.Now()
+	timed := send(request)
+	elapsed := time.Since(start)
+	if len(timed) != 529 || timed[0] != 1 || !bytes.Equal(timed[17:], request[2:514]) {
+		t.Fatal("profiled evaluation changed the tensor response")
+	}
+	provider, socket := binary.BigEndian.Uint64(timed[1:]), binary.BigEndian.Uint64(timed[9:])
+	if provider == 0 || provider > socket || socket > uint64(elapsed) {
+		t.Fatal("helper and socket durations are outside their enclosing intervals")
+	}
+	request[0] = 3
+	if result := send(request); !bytes.Equal(result, append([]byte{1}, request[2:514]...)) {
+		t.Fatal("one profiled call changed the following ordinary reply")
+	}
 	send([]byte{4})
 	if a.snapshot().Outgoing.Used != 0 || b.snapshot().Incoming.Used != 0 {
 		t.Fatal("release not reflected on both peers")
@@ -462,4 +497,221 @@ func TestExpertCancelDuringStartup(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// A legacy provider closes on opcode 7. A normal reply in its place or an
+// unexpected timing header on an ordinary reply must also end the session.
+func TestExpertTimingRejectsMismatchedPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		op       byte
+		size     int
+		duration uint64
+	}{
+		{"legacy-close", 7, 0, 0},
+		{"missing-header", 7, 257, 0},
+		{"unexpected-header", 3, 265, 1},
+		{"extra-header", 7, 273, 1},
+		{"zero-duration", 7, 265, 0},
+		{"longer-than-round-trip", 7, 265, uint64(expertStep)},
+		{"oversized-duration", 7, 265, uint64(expertStep) + 1},
+		{"overflow", 7, 265, ^uint64(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAgent(loadRecord(generate()), "")
+			s := a.newSession("peer", "test", expertMinMiB, 120)
+			s.Workload, s.State = "qwen", "active"
+			s.bank = expertBank{size: 221184, width: 128, top: 2}
+			a.out = []*session{s}
+			local, peer := net.Pipe()
+			s.data = local
+			defer local.Close()
+			defer peer.Close()
+			defer s.cancel()
+			context.AfterFunc(s.ctx, func() { local.Close() })
+			q := query{command: command{Op: "expert", Id: s.Id}, Data: make([]byte, 264)}
+			q.Data[0], q.Data[1] = tc.op, 1
+			done := make(chan bool, 1)
+			go func() {
+				got, err := readExpert(peer, 0)
+				done <- err == nil && bytes.Equal(got, q.Data)
+				if tc.size > 0 {
+					answer := make([]byte, tc.size)
+					answer[0] = 1
+					binary.BigEndian.PutUint64(answer[1:], tc.duration)
+					writeExpert(peer, answer)
+				}
+				peer.Close()
+			}()
+			var r reply
+			if err := a.handle(t.Context(), q, &r); !errors.Is(err, errUnavailable) ||
+				r.Data != nil || s.ctx.Err() == nil || len(a.out) != 0 {
+				t.Fatal("accepted a mismatched reply or retained the session")
+			}
+			select {
+			case ok := <-done:
+				if !ok {
+					t.Fatal("did not send the requested opcode unchanged")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("peer did not receive the request")
+			}
+		})
+	}
+}
+
+func trustedExpertSession(t *testing.T, helper string) (*agent, *agent, *identity, string) {
+	t.Helper()
+	user, owner := policyOwner(t), policyOwner(t)
+	peers := owner.peers()
+	peers[user.fingerprint] = false
+	owner.access[user.fingerprint] = trustedRule()
+	if !owner.save(peers) {
+		t.Fatal("cannot create isolated pairing")
+	}
+	bridge := sdkBridge{links: map[string]string{}, pins: map[string]bool{owner.fingerprint: false}}
+	a, b := bridge.outbound(user, "", randomID()), newAgent(owner, "")
+	b.expert = helper
+	t.Cleanup(func() {
+		a.action(command{Op: "reset"})
+		b.action(command{Op: "reset"})
+	})
+	r := provide(t, b)
+	request := expertCommand("request", randomID())
+	request.Unlimited, request.Reconnect = true, true
+	a.mu.Lock()
+	a.startReviewLocked([]route{r}, request)
+	a.mu.Unlock()
+	out := waitFor(t, a, func(v screen) bool { return !v.Connecting }).Outgoing
+	if out == nil || !out.Reconnect || !out.Known || out.Fingerprint != owner.fingerprint {
+		t.Fatal("missing verified SDK pairing")
+	}
+	invoke(t, a, query{command: expertCommand("confirm", out.Id)})
+	out = waitFor(t, a, func(v screen) bool { return v.Outgoing == nil || v.Outgoing.State == "active" }).Outgoing
+	in := b.snapshot().Incoming
+	if out == nil || !out.Trusted || !out.Unlimited || in == nil || !in.Automatic {
+		t.Fatal("missing trusted bank lease")
+	}
+	return a, b, owner, out.Id
+}
+
+func TestExpertTimedRevokeInFlight(t *testing.T) {
+	if !expertSupported {
+		t.Skip("requires the Apple silicon provider path")
+	}
+	a, b, owner, id := trustedExpertSession(t, expertFixturePath(t, "busy"))
+	q := query{command: command{Op: "expert", Id: id}, Data: []byte{1, 1}}
+	invoke(t, a, q)
+	q.Data = make([]byte, 221185)
+	q.Data[0] = 2
+	invoke(t, a, q)
+	b.mu.Lock()
+	worker := b.in.compute
+	b.mu.Unlock()
+	q.Data = make([]byte, 264)
+	q.Data[0], q.Data[1] = 7, 1
+	done := make(chan bool, 1)
+	go func() {
+		var r reply
+		err := a.handle(t.Context(), q, &r)
+		done <- errors.Is(err, errUnavailable) && r.Data == nil
+	}()
+	limit := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(b.expert), "computing")); err == nil {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("helper did not receive the bank operation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	b.action(command{Op: "revokeAccess", Fingerprint: a.me.fingerprint})
+	select {
+	case stopped := <-done:
+		if !stopped {
+			t.Fatal("caller accepted output after revocation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("caller remained blocked after revocation")
+	}
+	select {
+	case <-worker.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("helper kept the bank after revocation")
+	}
+	v := newAgent(owner, "").snapshot()
+	if a.snapshot().Outgoing != nil || b.snapshot().Incoming != nil || len(v.Known) != 1 ||
+		v.Known[0].Access != nil || a.handle(t.Context(), q, &reply{}) == nil {
+		t.Fatal("revoked session or trust survived")
+	}
+}
+
+// Use only an explicitly selected local helper with fresh loopback identities.
+// One ordinary evaluation warms Metal before measuring single-row requests.
+func TestExpertNativeTimingLoopback(t *testing.T) {
+	helper := os.Getenv("RAMO_TEST_EXPERT")
+	if helper == "" || !expertSupported {
+		t.Skip("Set RAMO_TEST_EXPERT to the trusted native expert helper on Apple silicon.")
+	}
+	if !validExpertHelper(helper) {
+		t.Fatal("expected an absolute, local, non-symlink RAMO_TEST_EXPERT")
+	}
+	a, b, _, id := trustedExpertSession(t, helper)
+	send := func(body []byte) []byte {
+		t.Helper()
+		return invoke(t, a, query{command: command{Op: "expert", Id: id}, Data: body}).Data
+	}
+
+	// Layout 1 has three affine projections with eight 128 x 128 experts.
+	// With zero weights and scales the bias is the dequantized coefficient.
+	// On all ones, gate = 32, up = 1 and BF16 SwiGLU = 32. The two selected
+	// down projections yield 2 and 1, so the exact weighted response is 1.25.
+	const width = 128
+	upload := []byte{2}
+	for projection, bias := range []uint16{0x3e80, 0x3c00, 0x3980} { // 1/4, 1/128, 1/4096
+		upload = append(upload, make([]byte, 8*width*width/2+8*width*width/32)...)
+		for expert := range 8 {
+			if projection == 2 && expert == 7 {
+				bias = 0x3a00 // 1/2048
+			}
+			for range width * (width / 64) {
+				upload = binary.LittleEndian.AppendUint16(upload, bias)
+			}
+		}
+	}
+	if !bytes.Equal(send([]byte{1, 1}), []byte{1}) || !bytes.Equal(send(upload), []byte{1}) {
+		t.Fatal("tiny bank upload failed")
+	}
+	body := append([]byte{3, 1}, bytes.Repeat([]byte{0x80, 0x3f}, width)...)
+	body = append(body, 7, 0, 0x80, 0x3e, 0x40, 0x3f) // IDs 7, 0 with probabilities 1/4, 3/4.
+	want := bytes.Repeat([]byte{0xa0, 0x3f}, width)
+	ordinary := func() {
+		t.Helper()
+		body[0] = 3
+		if !bytes.Equal(send(body), append([]byte{1}, want...)) {
+			t.Fatal("ordinary evaluation changed the expected BF16 result")
+		}
+	}
+	ordinary()
+	body[0] = 7
+	for i := range 32 {
+		start := time.Now()
+		reply := send(body)
+		elapsed := time.Since(start)
+		if len(reply) != 17+len(want) || reply[0] != 1 || !bytes.Equal(reply[17:], want) {
+			t.Fatal("timed evaluation changed the expected BF16 result")
+		}
+		provider, socket := binary.BigEndian.Uint64(reply[1:]), binary.BigEndian.Uint64(reply[9:])
+		if provider == 0 || provider > socket || socket > uint64(elapsed) {
+			t.Fatal("invalid nested timing intervals")
+		}
+		t.Logf("call=%d socket_ns=%d provider_ipc_ns=%d residual_ns=%d", i+1, socket, provider, socket-provider)
+	}
+	ordinary()
+	if !bytes.Equal(send([]byte{4}), []byte{1}) || a.snapshot().Outgoing.Used != 0 || b.snapshot().Incoming.Used != 0 {
+		t.Fatal("native bank did not release its reservation")
+	}
+	invoke(t, a, query{command: command{Op: "close", Id: id}})
+	waitFor(t, b, func(v screen) bool { return v.Incoming == nil })
 }

@@ -11,6 +11,61 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
+## Version 0.26.0 development results
+
+The [read-hint comparison](PARALLEL.md) covers 144 full-model M5 answers at 5,120 MiB. The 96 short answers, 24 longer answers and 24 instrumented answers matched all 6,912 reference tokens by length and digest. An earlier 6,000 MiB trial changed capacity and was excluded. The optional filter remains off because longer replies and overall generation did not improve.
+
+The [independent request pipeline](PARALLEL.md#independent-answers-with-one-reusable-bank) ran five controls on the M5 at 5,120 MiB. At 4,096 MiB the same M5 ran two local controls and three physical USB trials with the M2 Pro. All 240 answers matched the reference by length and digest, covering 7,680 generated tokens. Each of the three trusted grants served both prompt sets with one upload and returned to zero payload before closure. The installed agents were 0.23.0 and 0.22.0. Their standard exchange did not expose separate transport and provider timings.
+
+The Swift model runner used a simulated discovery connection with the real MLX worker. Four 32-token requests at 5,120 MiB exercised the 4,096-row filter, a topic change and a return to the original input. The worker released its session. Separately, the desktop worker, CLI and loopback HTTP interface agreed on text with adaptive reads, the filter, cost preference and a split threshold of eight. HTTP resized the cache once. Replays and interface checks are excluded from the changing-prompt speed results.
+
+Two 0.26.0 agents and a real native helper completed 32 timed loopback calls on a small synthetic layout. An isolated revocation test interrupted an active request and verified cleanup. The tests used temporary identities and left the paired computers' trust intact.
+
+Swift, Go and 36 Rust tests passed. Python discovery reported 374 base SDK tests with 12 skips, 412 MLX SDK tests with four skips and 27 desktop tests with one skip. All 41 example tests and nine separate native tests passed. The 33 Python and native SDK files matched the built wheel and installed test environment. The local Apple silicon app build 27 passed strict ad hoc signature and DMG verification. It is unnotarized. In-place installation and update delivery were not tested.
+
+## Version 0.25.0 development results
+
+The [read latency comparison](LATENCY.md) includes 312 full-model answers from SDK 0.25.0 and 24 control answers from 0.24.0. All 14,208 generated token IDs matched the corresponding reference by length and digest. The interactive summary covers 300 answers. The 36 extra replies with timers enabled are analyzed separately. All schedules kept the requested active cache size with normal pressure at both measurement boundaries.
+
+The [two-Mac results](LATENCY.md#two-macs-over-usb-networking) include 72 of those answers. The requester used its existing 0.23.0 app identity with SDK 0.25.0 and the provider used 0.22.0. The requester required an exact fingerprint match and an existing trusted reconnect on one USB network link. All six sessions returned the provider payload to zero and closed. The prefill-only experiment sent 311 prompt positions across 24 calls and no decode positions. Complete-layer parity and a physical Thunderbolt comparison remain open.
+
+Separate integration checks used four readers with the matching wheel and Metal extension. The Swift runner used a simulated discovery connection and real MLX inference with Projections. It handled four consecutive requests, reproduced the first reply after a change of topic and released the worker. The final immediate repeat reached 39.63 decode tokens/s. The different prompt reached 24.93. Repeated inputs are excluded from the changing-prompt benchmark. With Adaptive, the desktop worker, CLI and loopback HTTP API agreed on text with cost-aware retention and a split threshold of eight.
+
+The Swift, Go and Rust suites passed. Python base SDK discovery reported 354 tests with 12 skips, MLX SDK discovery 391 with four skips and desktop discovery 27 with one skip. All 37 example tests and nine separate native tests passed. The 32 SDK source files matched the built wheel and installed test environment. The local arm64 app build 26 passed strict ad hoc signature and DMG checks. It is unnotarized. In-place installation and update delivery were not tested.
+
+## Version 0.24.0 local results
+
+The [M5 read comparison](READS.md) covers 264 completions on the full Qwen3-30B-A3B 4-bit checkpoint. All 10,752 output token IDs matched by length and digest. The main 24-prompt comparison, two repeated pairs and 128-token runs are reported separately. All runs used local weights. No provider participated.
+
+The Swift model runner used a simulated discovery connection and the real SDK, native extension and Metal model. The M5 settings produced four consecutive 32-token replies in one worker, including a change of topic and a return to the original input. The original prompt reproduced its text and the runner released the session. Separately, the desktop worker, CLI and loopback HTTP API agreed on text with four readers, cost preference enabled and splitting disabled. The desktop and CLI reported zero overlapping batches in that mode.
+
+Swift and Go tests passed. The Python base suite ran 340 tests with 12 skips and the MLX suite ran 376 with four skips. All 33 example tests and eight separate native extension tests passed. The SDK wheel, sources and installed test environment matched across 32 Python and C++ files. The local Apple silicon app passed strict ad hoc signature and DMG checks. The build is unnotarized. In-place installation, update delivery and a two-computer session with this build remain untested.
+
+## Version 0.23.0 results
+
+### One computer identity over USB networking
+
+The M5 ran the locally installed 0.23.0 app (build 24) and SDK. The M2 Pro kept its 0.22.0 app open with the existing desktop trust decision. Both used protocol v3. No new provider approval or change to the M2 was needed. All requests selected only the USB network interface. Thunderbolt was inactive.
+
+1. With the requester app closed, an integrated SDK client stopped with setup instructions. After the local upgrade, the desktop fingerprint, paired provider, selected links and browsing state matched 0.22.0. Offering remained off. **SDK & benchmarks** was off by default and was enabled on the requester through the foreground confirmation.
+2. On the Mac desktop, the provider granted an open-ended 16 MiB Mini MoE session. The selector stayed at 10 across two consecutive runs. Both results reported **10 repetitions** and 24 verified prefixes. The local and best fixed split median times were 0.754 and 2.435 ms on the first run, then 0.893 and 2.446 ms.
+3. Seven independent SDK clients received trusted, open-ended grants using the exact desktop fingerprints. The test stopped before sending a request if the provider had not confirmed current trust. No verification callback ran. The median time from sending confirmation to observing an active grant was 156 ms, including polling and excluding discovery and the initial identity check.
+4. Quitting the M5 app disconnected an idle client. After reopening, the alias changed, the switch returned to **Active** and a fresh memory and CPU session succeeded. All measured grants were closed.
+
+| Integrated SDK workload | Confirmed result |
+| --- | --- |
+| Four 1 MiB grants | Each wrote and read 1 MiB byte for byte and returned to zero allocated bytes. |
+| Two 16 MiB Mini MoE grants | Before and after relaunch, all six CPU plans completed 10 timed trials each. |
+| One 384 MiB Qwen3 grant | A 324 MiB bank for layer 0 uploaded in 21.49 s. All token IDs matched on the comparison prompt and one held-out prompt. The provider released its allocation. |
+
+For the [Qwen3 paired trial](sdk/ramo/expert_trial.py), 10 alternating pairs with 10 resident layers and eight generated tokens produced median decode rates of **13.21 tokens/s locally** and **12.41 tokens/s delegated**. Delegation won 0 of 10 wall-time comparisons. Removing the local control bank reduced the measured MLX peak by 324 MiB. This short run measures one bank on this connection. The comparison does not isolate the cost of the new SDK bridge.
+
+### Local coverage
+
+The [bridge tests](agent/sdk_identity_test.go) cover consent, private endpoint checks, client isolation, disabled links, unpaired and blocked peers, pause, disconnect and disabling without erasing trust. The [loopback test](agent/reconnect_test.go) covers a desktop grant reused by the SDK, both agent restarts, live quota enforcement and revocation. Physical provider relaunch and revocation were left untested to preserve the existing grant.
+
+Swift tests passed. Go passed 100 top-level tests under the race detector with six opt-in tests skipped. Rust passed 36 tests. The base Python SDK suite ran 332 tests with 11 skips, the MLX suite ran 367 with three skips and the example suite passed 31. The portable desktop passed 45 tests and three Tk smoke runs on macOS. Go tests cross-compiled for Linux and Windows x64. Native use on those platforms remains unverified. Local checks verified the ad hoc Mac signature, DMG, installed bundle and SDK wheel contents.
+
 ## Version 0.22.0 results
 
 All three [source builds](https://github.com/andoma93/Ramo/actions/runs/52169859399) passed, including the packaged Linux and Windows UI checks. Both archives matched the CI digests. The seven public [release files](https://github.com/andoma93/Ramo/releases/tag/v0.22.0) matched their local copies. All five packages passed the published SHA-256 checks. Sparkle verified the public feed and update archive. The DMG passed local image verification. The Mac app is ad hoc signed and has no Apple notarization. An in-place app upgrade remains untested.
@@ -22,7 +77,25 @@ Local tests passed on Apple silicon across Swift, 96 top-level Go tests under th
 - The [discovery tests](agent/discovery_test.go) cover version fields, malformed and legacy records, route expiry and ineligible peers. A live browse over USB networking saw one compatible v3 announcement without app or OS details. No grant was requested.
 - The [loopback tests](agent/reconnect_test.go) used isolated requester and provider identities. Desktop and SDK runs each required a first trust decision. After both agents restarted, an over-budget request failed without another approval prompt, a request within the limit received an automatic open-ended grant and revocation ended it. After another restart the requester needed approval again. Temporary callers could obtain one-time grants only.
 - Two separate runs of the packaged outbound agent on the M5 returned the same SDK fingerprint. A separate desktop launch with an isolated home waited for credential-store access, so the preference check used a test identity. Four independent desktop agent lifetimes used the M5's Wi-Fi interface and private test settings. Browsing, link selection and the 768 MiB limit survived relaunch. A safety reset preserved the choices. Explicitly disabling Wi-Fi and then closing the input pipe immediately left it disabled with a revised 512 MiB limit on restart. Offering stayed off throughout.
-- [Settings tests](agent/preferences_test.go) used simulated links for saved roles, missing and changed networks, cancellation, stale pairings and invalid files. Physical testing with two updated apps, normal desktop credential stores, restored offering and OS restarts is still required.
+- [Settings tests](agent/preferences_test.go) used simulated links for saved roles, missing and changed networks, cancellation, stale pairings and invalid files.
+
+### Two Macs over USB networking
+
+The M5 requested three separate grants from the M2 Pro using the installed desktop apps and their existing trust decisions. Both ran Ramo 0.22.0 and reported protocol v3. Discovery listed Wi-Fi and USB networking. Each request selected only the USB network interface. Thunderbolt was inactive.
+
+| Request | Result | Median RTT | p95 RTT |
+| --- | --- | ---: | ---: |
+| 1 MiB memory | Verified every byte in 0.06 s, 32.6 MiB/s combined | 0.37 ms | 0.46 ms |
+| 64 MiB memory | Verified every byte in 4.28 s, 29.9 MiB/s combined | 0.52 ms | 0.60 ms |
+| 16 MiB Mini MoE CPU after requester relaunch | Verified all 24 synthetic prefixes in each of three runs | 0.38 ms | 0.41 ms |
+
+Each connection showed **The provider trusts this Mac** and **No time limit** without another approval on the M2 Pro. The M5 required the main window in the foreground to send a request. Each memory test returned to zero allocated bytes. The requester closed each grant before proceeding and released the last one after testing.
+
+Quitting and reopening Ramo on the M5 changed its temporary alias. Both fingerprints stayed the same. Browsing, Wi-Fi and USB networking stayed enabled, offering stayed off and the saved trust entry remained visible. The M2 Pro app stayed open. Restoring an active offer after provider relaunch and restarting either OS remain untested on this pair.
+
+For the [Mini MoE benchmark](agent/inference/benchmark.go), the three median times per 24-prefix trace were 0.736, 0.719 and 1.194 ms locally and 2.492, 2.364 and 3.129 ms with the best fixed expert split (`fixed-profiled`). The speed scheduler assigned all eight separate jobs to the M5. The repetition selector returned to 3 after selecting 10. The result reports the prefix count only, so the exact repetition count for those runs is unconfirmed.
+
+The benchmark SDK uses a separate identity. Its initial 1 MiB request expired after 60 seconds without a grant. SDK reconnects and Qwen3 throughput remain unverified in this two-Mac test.
 
 ## Version 0.21.0 results
 

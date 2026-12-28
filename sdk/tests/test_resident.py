@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ramo import MIB, Lease, LocalModel, ProtocolError, RamoError, Terms, Unavailable
-from ramo._resident import GlobalExpertCache
+from ramo._resident import GlobalExpertCache, read_plan
 
 
 class GlobalCacheTests(unittest.TestCase):
@@ -20,6 +20,22 @@ class GlobalCacheTests(unittest.TestCase):
         cache = GlobalExpertCache(capacity, size, count, asynchronous=asynchronous)
         self.addCleanup(cache.close)
         return cache
+
+    def test_read_plans_bind_only_one_parallel_dimension(self):
+        for readers in (2, 4):
+            for count in range(1, 129):
+                self.assertEqual(read_plan(readers, "rows", count), (readers, False))
+                self.assertEqual(read_plan(readers, "projections", count), (readers, count == 1))
+                cap = 1 if count <= 2 else 2 if count <= 4 else 4
+                self.assertEqual(read_plan(readers, "adaptive", count), (min(cap, readers), False))
+        cache = self.cache(asynchronous=True)
+        for policy in ("auto", None, True, [], 1):
+            with self.assertRaises(ValueError):
+                cache.configure_streaming(1, readers=4, read_policy=policy)
+        with self.assertRaises(ValueError):
+            cache.configure_streaming(1, readers=1, read_policy="adaptive")
+        with self.assertRaises(ValueError):
+            self.cache().configure_streaming(1, readers=4, read_policy="projections")
 
     def test_global_capacity_and_layer_identity(self):
         cache = self.cache()
@@ -450,6 +466,12 @@ class LocalCacheProtocolTests(unittest.TestCase):
             with self.mlx(expert_cache_mib=128, adaptive_cache=True) as model:
                 with self.assertRaises(ProtocolError):
                     model.expert_cache_stats()
+
+    def test_unsplit_worker_cannot_claim_asynchronous_batches(self):
+        self.script(frame(done=counters(overlap_batches=1)))
+        with self.mlx(async_experts=True, native_metal=True, split_min=8) as model:
+            with self.assertRaises(ProtocolError):
+                model.expert_cache_stats()
 
     def test_invalid_worker_counters_close_the_worker(self):
         missing = counters()

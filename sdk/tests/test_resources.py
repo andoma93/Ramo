@@ -31,7 +31,8 @@ class ResourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Client(persistent=1)
             launch.assert_not_called()
-            state = dict(fingerprint="a"*64, outgoings=[], callerPersistent=True,
+            state = dict(fingerprint="a"*64, outgoings=[], callerPersistent=True, sdkComputer=True,
+                         known=[], incoming=None, persistent=False, offer=False, supportsReconnect=True,
                          budget=dict(totalMiB=8192, availableMiB=6144, reserveMiB=1024, lowMiB=2048,
                                      recommendedMiB=3584, maximumMiB=5120))
             launch.return_value.exchange.side_effect = lambda q: dict(seq=q["seq"], screen=state)

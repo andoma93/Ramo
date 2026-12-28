@@ -166,6 +166,7 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 }
 
 func (a *agent) resetLocked(reason string) {
+	a.closeSDKLocked()
 	if a.connecting != nil {
 		a.connecting()
 		a.connecting = nil
@@ -191,7 +192,7 @@ func (a *agent) configureLocked(c command) {
 	}
 	a.limit = c.Limit
 	for _, id := range c.Links {
-		if a.links[id] != nil {
+		if a.links[id] != nil && a.sdkLinkAllowed(id, a.links[id]) {
 			a.enabled[id] = true
 		}
 	}

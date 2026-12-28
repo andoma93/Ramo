@@ -1,8 +1,6 @@
 package main
 
 import (
-	"errors"
-	"github.com/zalando/go-keyring"
 	"os"
 	"testing"
 	"time"
@@ -71,39 +69,6 @@ func TestReservePressure(t *testing.T) {
 	a.applyPressureLocked(500)
 	if a.in != nil {
 		t.Fatal("did not stop under severe pressure")
-	}
-}
-
-func TestSDKIdentityIsolation(t *testing.T) {
-	var saved string
-	puts := 0
-	read := func(serviceName, account string) (string, error) {
-		if serviceName != service || account != "sdk-caller-v1" {
-			t.Fatal("wrong identity slot")
-		}
-		if saved == "" {
-			return "", keyring.ErrNotFound
-		}
-		return saved, nil
-	}
-	write := func(serviceName, account, value string) error {
-		if serviceName != service || account != "sdk-caller-v1" {
-			t.Fatal("wrong identity slot")
-		}
-		saved = value
-		puts++
-		return nil
-	}
-	first, again := sdkIdentity(read, write), sdkIdentity(read, write)
-	if first == nil || again == nil || first.fingerprint != again.fingerprint || first.path != "" || puts != 1 {
-		t.Fatal("identity did not persist independently")
-	}
-	saved = "invalid"
-	if sdkIdentity(read, write) != nil || puts != 1 {
-		t.Fatal("replaced unreadable credential")
-	}
-	if sdkIdentity(func(string, string) (string, error) { return "", errors.New("locked") }, write) != nil || puts != 1 {
-		t.Fatal("ignored locked key store")
 	}
 }
 

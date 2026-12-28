@@ -254,7 +254,8 @@ struct ModelTests {
         update(screen(lending, borrowing))
         model.test(lending)
         model.test(borrowing)
-        precondition(agent.take("test").id == "borrowing")
+        let memoryTest = agent.take("test")
+        precondition(memoryTest.id == "borrowing" && memoryTest.repetitions == nil)
         model.close(lending)
         precondition(agent.take("close").id == "lending")
         update(screen(nil, borrowing, offer: false))
@@ -395,14 +396,30 @@ struct ModelTests {
         precondition(accepted.workload == .moe && accepted.adaptive == true && accepted.model == true && accepted.cpu == true)
         let job = session("run", "active", mib: 16, workload: .moe, adaptive: true)
         update(screen(nil, job))
-        model.test(job, repetitions: 0)
-        model.test(job, repetitions: 21)
+        let selector = SessionCard(model: model, session: job, incoming: false).repetitions
+        selector.wrappedValue = 0
+        selector.wrappedValue = 21
         model.test(session("run", "active", mib: 16))
-        precondition(agent.commands.isEmpty)
+        precondition(agent.commands.isEmpty && selector.wrappedValue == 3)
         model.test(job)
         precondition(agent.take("test").repetitions == 3)
-        model.test(job, repetitions: 20)
+        selector.wrappedValue = 20
+        model.test(job)
         precondition(agent.take("test").repetitions == 20)
+        selector.wrappedValue = 10
+        model.test(job)
+        precondition(agent.take("test").repetitions == 10)
+        let busy = session("run", "testing", mib: 16, workload: .moe, adaptive: true)
+        update(screen(nil, busy))
+        // A stale control cannot edit the choice while the benchmark is running.
+        selector.wrappedValue = 1
+        model.test(job)
+        precondition(agent.commands.isEmpty)
+        update(screen(nil, job))
+        let rebuilt = SessionCard(model: model, session: job, incoming: false)
+        precondition(rebuilt.repetitions.wrappedValue == 10)
+        model.test(job)
+        precondition(agent.take("test").repetitions == 10)
         unlocked = false
         model.schedule(job, goal: .speed)
         unlocked = true
@@ -418,15 +435,17 @@ struct ModelTests {
             precondition(json["workload"] as? String == "moe" && json["cpu"] as? Bool == true &&
                          json["model"] as? Bool == true && json["adaptive"] as? Bool == true)
         }
-        let busy = session("run", "testing", mib: 16, workload: .moe, adaptive: true)
         update(screen(nil, busy))
         model.schedule(job, goal: .speed)
         model.schedule(busy, goal: .speed)
         precondition(agent.commands.isEmpty)
+        update(screen(nil, job))
+        precondition(selector.wrappedValue == 10)
         let check = try JSONSerialization.jsonObject(with: JSONEncoder().encode(accepted)) as! [String: Any]
         precondition(check["workload"] as? String == "moe" && check["gpu"] == nil)
         let changed = session("run", "active", mib: 16, workload: .memory)
         update(screen(nil, changed))
+        precondition(selector.wrappedValue == 3)
         model.test(changed)
         model.schedule(changed, goal: .capacity)
         precondition(agent.commands.isEmpty)
@@ -763,6 +782,84 @@ struct ModelTests {
         precondition(model.savedPermissions.isEmpty && agent.commands.isEmpty)
     }
 
+    @MainActor static func sdkAccessTests() throws {
+        let agent = FakeAgent()
+        var foregroundSheet = false
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, canApproveFromSheet: { foregroundSheet })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let old = screen(persistent: true)
+        update(old)
+        let sheet = DevicesSheet(model: model)
+        precondition(sheet.sdkStatus.contains("unavailable"))
+        precondition(!model.canSetSDK(true, fingerprint: ourKey))
+        var unavailable = screen()
+        unavailable.sdkEnabled = false
+        update(unavailable)
+        precondition(!model.canSetSDK(true, fingerprint: ourKey))
+
+        // Enabling only changes local access. It must not select a network,
+        // turn on browsing or offering, or make a trust decision.
+        var off = screen(enabled: false, offer: false, persistent: true)
+        off.sdkEnabled = false
+        update(off)
+        precondition(sheet.sdkStatus.hasPrefix("Off"))
+        precondition(model.canSetSDK(true, fingerprint: ourKey) && !model.setSDK(true, fingerprint: ourKey))
+        foregroundSheet = true
+        precondition(!model.setSDK(true, fingerprint: peerKey) && !model.setSDK(false, fingerprint: ourKey))
+        model.setLocalRunActive(true)
+        precondition(!model.setSDK(true, fingerprint: ourKey))
+        model.setLocalRunActive(false)
+        var failed = off
+        failed.accessError = "Saved permissions unavailable"
+        update(failed)
+        precondition(!model.setSDK(true, fingerprint: ourKey))
+        failed.accessError = nil
+        failed.retryAccess = true
+        update(failed)
+        precondition(!model.setSDK(true, fingerprint: ourKey))
+        update(off)
+        precondition(model.setSDK(true, fingerprint: ourKey))
+
+        func checkCommand(_ enabled: Bool) throws {
+            let data = try JSONEncoder().encode(agent.take("setSDK"))
+            let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(json.count == 3 && json["fingerprint"] as? String == ourKey && json["sdkEnabled"] as? Bool == enabled)
+        }
+        try checkCommand(true)
+        precondition(model.snapshot?.sdkEnabled == false && model.enabled.isEmpty && !model.browsing && !model.offering)
+        var paused = off
+        paused.sdkEnabled = true
+        update(paused)
+        precondition(sheet.sdkStatus.hasPrefix("Paused"))
+        precondition(model.canSetSDK(false, fingerprint: ourKey) && !model.canSetSDK(true, fingerprint: ourKey))
+        let raw = """
+        {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":true,"browse":true,"offer":false,
+         "links":[{"id":"wifi","title":"wifi","address":"10.0.0.1","enabled":true,"port":0}],
+         "peers":[],"known":[{"fingerprint":"\(peerKey)","blocked":false}],"limit":128,
+         "outgoings":[],"notice":"","sdkEnabled":true,"sdkActive":true}
+        """
+        var active = try JSONDecoder().decode(Snapshot.self, from: Data(raw.utf8))
+        update(active)
+        precondition(sheet.sdkStatus.hasPrefix("Active"))
+        precondition(model.snapshot?.sdkEnabled == true && model.snapshot?.sdkActive == true)
+        precondition(!model.setSDK(true, fingerprint: ourKey) && !model.setSDK(false, fingerprint: peerKey))
+        foregroundSheet = false
+        active.accessError = "Saving changes paused"
+        active.retryAccess = true
+        active.sdkActive = false
+        update(active)
+        precondition(model.setSDK(false, fingerprint: ourKey))
+        try checkCommand(false)
+        precondition(model.browsing && !model.offering && model.snapshot?.known.first?.fingerprint == peerKey)
+        update(off)
+        foregroundSheet = true
+        model.setBrowsing(true)
+        _ = agent.take("configure")
+        precondition(!model.setSDK(true, fingerprint: ourKey) && agent.commands.isEmpty)
+    }
+
     @MainActor static func trustTests() throws {
         let agent = FakeAgent()
         var foregroundSheet = false
@@ -958,6 +1055,9 @@ struct ModelTests {
             update(screen(pending, known: [device], persistent: true))
             let durable = caller != "temporary" && caller != "unknown"
             precondition(model.canRemember(pending) == durable && (pending.callerDescription == nil) == (caller == nil))
+            if caller == "sdk" {
+                precondition(pending.callerDescription?.contains("desktop fingerprint") == true)
+            }
             model.allow(pending, mib: 32, seconds: 600, compared: false, remember: true, trust: true)
             if durable {
                 precondition(agent.take("allow").trust == true)
@@ -1087,6 +1187,8 @@ struct ModelTests {
         let mlx = try fields(input(.mlx, metal: true, stream: true)!)
         precondition(mlx["gpu_layers"] == nil && mlx["stream"] as? Bool == true)
         for request in [cpu, gpu, mlx] {
+            precondition(request["read_policy"] == nil && request["hint_window"] == nil)
+            precondition(request["readers"] == nil && request["split_min"] == nil && request["cost_aware"] == nil)
             precondition(request["expert_cache_mib"] == nil && request["async_experts"] == nil &&
                          request["adaptive_cache"] == nil && request["experimental_metal"] == nil &&
                          request["adaptive_metal"] == nil && request["mapped_layers"] == nil &&
@@ -1142,6 +1244,19 @@ struct ModelTests {
                                       streamlined: LocalStreamlined(packedExperts: sidecar)) == nil)
         precondition(LocalStreamlined().roundMiB == 972)
         precondition(LocalStreamlined(mappedLayers: 3).roundMiB == 1884)
+        let m5Cache = LocalExpertCache(LocalStreamlined.m5Budget, asynchronous: true, adaptive: true,
+                                       decode: .streamlined, streamlined: .m5)!
+        let m5 = try fields(input(.mlx, metal: true, stream: true, cache: m5Cache)!)
+        precondition(m5["expert_cache_mib"] as? Int == 6000 && m5["async_experts"] as? Bool == true &&
+                     m5["adaptive_cache"] as? Bool == true && m5["native_metal"] as? Bool == true &&
+                     m5["mapped_layers"] as? Int == 3 && m5["readers"] as? Int == 4)
+        precondition(LocalStreamlined.m5.readPolicy == .rows)
+        for field in ["reserve_round", "dynamic_reserve", "prefill_guard", "packed_experts",
+                      "direct_groups", "split_min", "cost_aware", "read_policy", "hint_window"] {
+            precondition(m5[field] == nil)
+        }
+        precondition(input(.mlx, cpu: false, metal: true, stream: true, cache: m5Cache) == nil)
+        precondition(input(.mlx, metal: false, stream: true, cache: m5Cache) == nil)
         func streamlinedCache(_ options: LocalStreamlined, budget: Int = 65536) -> LocalExpertCache? {
             LocalExpertCache(String(budget), asynchronous: false, decode: .streamlined, streamlined: options)
         }
@@ -1191,19 +1306,96 @@ struct ModelTests {
                                           streamlined: options) == nil)
             let cache = LocalExpertCache(String(minimum), asynchronous: true, decode: .streamlined,
                                          streamlined: options)
-            precondition((cache != nil) == (reserve || protect || pack))
+            // Native async loading can run alone as a reference for the read controls.
+            precondition((cache != nil) == (reserve || protect || pack || native))
+            precondition((streamlinedCache(options, budget: minimum) != nil) == (reserve || protect || pack))
             guard let cache else { continue }
             let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
             precondition(reserve ? request["reserve_round"] as? Bool == true : request["reserve_round"] == nil)
             precondition(protect ? request["prefill_guard"] as? Bool == true : request["prefill_guard"] == nil)
             precondition(pack ? request["packed_experts"] as? String == packed.path : request["packed_experts"] == nil)
             precondition(request["dynamic_reserve"] == nil && request["direct_groups"] == nil)
+            precondition(request["readers"] == nil && request["split_min"] == nil && request["cost_aware"] == nil)
             precondition(native ? request["native_metal"] as? Bool == true : request["native_metal"] == nil)
             precondition(layers > 0 ? request["mapped_layers"] as? Int == layers : request["mapped_layers"] == nil)
             precondition(request["mixed_experts"] == nil && request["experimental_metal"] == nil &&
                          request["adaptive_metal"] == nil)
             precondition(input(.mlx, metal: true, stream: true, cache: cache)?.frame?.last == 10)
             precondition(input(.mlx, metal: true, available: false, stream: true, cache: cache) == nil)
+        }
+        func readCache(_ options: LocalStreamlined) -> LocalExpertCache? {
+            LocalExpertCache("1004", asynchronous: true, decode: .streamlined, streamlined: options)
+        }
+        for readers in [0, -1, 3, 5, Int.max] {
+            precondition(readCache(LocalStreamlined(nativeMetal: true, readers: readers)) == nil)
+        }
+        for split in [0, -1, 9, Int.max] {
+            precondition(readCache(LocalStreamlined(nativeMetal: true, splitMin: split)) == nil)
+        }
+        for window in [-1, 1, 2047, 4097, 8193, Int.max] {
+            precondition(readCache(LocalStreamlined(nativeMetal: true, hintWindow: window)) == nil)
+        }
+        for window in [2048, 4096, 8192] {
+            precondition(readCache(LocalStreamlined(hintWindow: window)) == nil)
+            for readers in [1, 2, 4] {
+                var options = LocalStreamlined(nativeMetal: true, readers: readers, hintWindow: window)
+                precondition(streamlinedCache(options) == nil)
+                let request = try fields(input(.mlx, metal: true, stream: true, cache: readCache(options)!)!)
+                precondition(request["hint_window"] as? Int == window && request["read_policy"] == nil)
+                options.readers = 1
+                precondition(options.hintWindow == window)
+                options.resetReads()
+                precondition(options == LocalStreamlined(nativeMetal: true))
+                options.hintWindow = window
+                options.nativeMetal = false
+                precondition(options == LocalStreamlined())
+            }
+        }
+        for policy in [LocalStreamlined.ReadPolicy.projections, .adaptive] {
+            precondition(readCache(LocalStreamlined(nativeMetal: true, readPolicy: policy)) == nil)
+            for readers in [2, 4] {
+                precondition(readCache(LocalStreamlined(readers: readers, readPolicy: policy)) == nil)
+                var options = LocalStreamlined(nativeMetal: true, readers: readers, readPolicy: policy)
+                precondition(streamlinedCache(options) == nil)
+                let request = try fields(input(.mlx, metal: true, stream: true, cache: readCache(options)!)!)
+                precondition(request["read_policy"] as? String == policy.rawValue &&
+                             request["readers"] as? Int == readers && request["async_experts"] as? Bool == true)
+                options.readers = 1
+                precondition(options == LocalStreamlined(nativeMetal: true))
+                options.readers = readers
+                precondition(options.readPolicy == .rows)
+                options.readPolicy = policy
+                options.resetReads()
+                precondition(options == LocalStreamlined(nativeMetal: true))
+                options.readers = readers
+                options.readPolicy = policy
+                options.nativeMetal = false
+                precondition(options == LocalStreamlined())
+            }
+        }
+        for readers in [1, 2, 4] {
+            for split in 1...8 {
+                for costAware in [false, true] {
+                    var options = LocalStreamlined(reserveRound: false, prefillGuard: false, mappedLayers: 3,
+                                                   nativeMetal: true, readers: readers, splitMin: split, costAware: costAware)
+                    let cache = readCache(options)!
+                    let request = try fields(input(.mlx, metal: true, stream: true, cache: cache)!)
+                    precondition(request["native_metal"] as? Bool == true && request["async_experts"] as? Bool == true)
+                    precondition(request["read_policy"] == nil && request["hint_window"] == nil)
+                    precondition(readers == 1 ? request["readers"] == nil : request["readers"] as? Int == readers)
+                    precondition(split == 1 ? request["split_min"] == nil : request["split_min"] as? Int == split)
+                    precondition(costAware ? request["cost_aware"] as? Bool == true : request["cost_aware"] == nil)
+                    let overlaps = LocalGeneration.ExpertStats(hits: 1, misses: 7, peakBytes: 100, overlapBatches: 1)
+                    precondition(overlaps.matches(cache) == (split < 8))
+                    let defaults = readers == 1 && split == 1 && !costAware
+                    options.reserveRound = true
+                    precondition((streamlinedCache(options) != nil) == defaults)
+                    let nonNative = LocalStreamlined(readers: readers, splitMin: split, costAware: costAware)
+                    precondition((readCache(nonNative) != nil) == defaults)
+                    options.nativeMetal = false
+                    precondition(options == LocalStreamlined(prefillGuard: false, mappedLayers: 3))
+                }
+            }
         }
         for layers in [0, -1, 48, Int.max] {
             precondition(LocalExpertCache("65536", asynchronous: false, decode: .mapped, mappedLayers: layers) == nil)
@@ -1239,6 +1431,8 @@ struct ModelTests {
                                               mixedExperts: mode == .mixed ? sidecar : nil)!
                 let request = try fields(input(.mlx, metal: true, stream: true, cache: config)!)
                 precondition(request["gpu_layers"] == nil)
+                precondition(request["read_policy"] == nil && request["hint_window"] == nil)
+                precondition(request["readers"] == nil && request["split_min"] == nil && request["cost_aware"] == nil)
                 precondition(mode == .experimental ? request["experimental_metal"] as? Bool == true :
                                 request["experimental_metal"] == nil)
                 precondition(mode == .adaptive ? request["adaptive_metal"] as? Bool == true :
@@ -1354,7 +1548,7 @@ struct ModelTests {
             index += 1
             let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
             guard request["backend"] as? String == "mlx", request["stream"] as? Bool == true,
-                  request["expert_cache_mib"] as? Int == 1004, request["async_experts"] as? Bool == false,
+                  request["expert_cache_mib"] as? Int == 1004, request["async_experts"] as? Bool == (request["readers"] != nil),
                   let prompt = request["prompt"] as? String, let limit = request["limit"] as? Int else { exit(1) }
             if prompt == "wait" { sleep(8); exit(1) }
             if prompt == "exit" { exit(1) }
@@ -1363,7 +1557,20 @@ struct ModelTests {
             let extra = ["reserve_round", "dynamic_reserve", "prefill_guard", "packed_experts", "direct_groups"]
                 .filter { request[$0] != nil }
             var suffix = ""
-            if request["direct_groups"] != nil {
+            if request["readers"] != nil {
+                guard extra.isEmpty, keys == ["mapped_layers", "native_metal"],
+                      request["native_metal"] as? Bool == true, request["mapped_layers"] as? Int == 3,
+                      request["readers"] as? Int == 4, request["split_min"] as? Int == 8,
+                      request["cost_aware"] as? Bool == true else { exit(1) }
+                if let policy = request["read_policy"] {
+                    guard let policy = policy as? String, ["projections", "adaptive"].contains(policy),
+                          request["hint_window"] as? Int == 4096 else { exit(1) }
+                    suffix = "|" + policy
+                } else {
+                    guard request["hint_window"] == nil else { exit(1) }
+                    suffix = "|rows"
+                }
+            } else if request["direct_groups"] != nil {
                 guard extra == ["dynamic_reserve", "packed_experts", "direct_groups"], keys.isEmpty,
                       request["dynamic_reserve"] as? Bool == true, request["direct_groups"] as? Int == 1,
                       let model = request["path"] as? String,
@@ -1395,7 +1602,7 @@ struct ModelTests {
             ]
             if keep { reply["request_index"] = prompt == "stale" ? 1 : index }
             if request["adaptive_cache"] as? Bool == true {
-                reply["active_cache_mib"] = request["direct_groups"] != nil ? 1004 : 32
+                reply["active_cache_mib"] = request["direct_groups"] != nil || request["readers"] != nil ? 1004 : 32
             }
             let data = try JSONSerialization.data(withJSONObject: reply) + Data([10])
             output.write(data.prefix(20))
@@ -1427,14 +1634,20 @@ struct ModelTests {
         defer { runner.cancel() }
 
         func launch(_ runner: LocalModelRunner, keep: Bool = true, adaptive: Bool = true,
-                    decode: LocalMetalDecode = .standard, direct: Bool = false) {
-            let options = direct
+                    decode: LocalMetalDecode = .standard, direct: Bool = false,
+                    readPolicy: LocalStreamlined.ReadPolicy? = nil) {
+            var options = direct
                 ? LocalStreamlined(reserveRound: false, prefillGuard: false, packedExperts: packed,
                                    dynamicReserve: true, directGroups: 1)
                 : LocalStreamlined(mappedLayers: 3, nativeMetal: true, packedExperts: packed)
+            if let readPolicy {
+                options = LocalStreamlined(reserveRound: false, prefillGuard: false, mappedLayers: 3,
+                                           nativeMetal: true, readers: 4, splitMin: 8, costAware: true,
+                                           readPolicy: readPolicy, hintWindow: readPolicy == .rows ? 0 : 4096)
+            }
             runner.start(model: model, environment: folder, backend: .mlx, checkpoint: folder,
                          prompt: "first", limit: 2, allowCPU: true, allowMetal: true, stream: true,
-                         cache: LocalExpertCache("1004", asynchronous: false, adaptive: adaptive, keepLoaded: keep,
+                         cache: LocalExpertCache("1004", asynchronous: readPolicy != nil, adaptive: adaptive, keepLoaded: keep,
                                                  decode: decode, mappedLayers: decode == .mapped ? 3 : nil,
                                                  mixedExperts: decode == .mixed ? sidecar : nil,
                                                  streamlined: decode == .streamlined ? options : nil))
@@ -1467,13 +1680,14 @@ struct ModelTests {
         try Data([1]).write(to: packed)
         let modes: [(LocalMetalDecode, String)] = [(.experimental, "experimental_metal"), (.adaptive, "adaptive_metal"),
                                                   (.mapped, "mapped_layers"), (.native, "native_metal"), (.mixed, "mixed_experts"),
-                                                  (.streamlined, "streamlined"), (.streamlined, "direct")]
+                                                  (.streamlined, "streamlined"), (.streamlined, "direct"),
+                                                  (.streamlined, "rows"), (.streamlined, "projections"), (.streamlined, "adaptive")]
         for (mode, flag) in modes {
-            let direct = flag == "direct"
-            launch(runner, decode: mode, direct: direct)
+            let direct = flag == "direct", policy = LocalStreamlined.ReadPolicy(rawValue: flag)
+            launch(runner, decode: mode, direct: direct, readPolicy: policy)
             try await wait { !runner.running }
             precondition(runner.loaded && model.localRunActive && !model.idle &&
-                         runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == (direct ? 1004 : 32) &&
+                         runner.result?.requestIndex == 1 && runner.result?.activeCacheMiB == (direct || policy != nil ? 1004 : 32) &&
                          runner.result?.text.hasSuffix("|first|2|\(flag)") == true)
             let first = pid(runner)
             runner.clear()
@@ -1540,6 +1754,7 @@ struct ModelTests {
         try stageTests()
         budgetTests()
         try accessTests()
+        try sdkAccessTests()
         try trustTests()
         reconnectTests()
         try dashboardTests()
@@ -1562,6 +1777,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK storage, hardware, routes, CPU benchmark, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK access and storage, hardware, routes, CPU benchmark repetitions, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

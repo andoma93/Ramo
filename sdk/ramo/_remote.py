@@ -23,6 +23,7 @@ class RemoteExperts:
         self._layout = None
         self.bytes_written = self.sent_bytes = self.received_bytes = self.calls = 0
         self.upload_ms = self.compute_ms = 0.0
+        self.provider_ns = self.socket_ns = 0
 
     def _exchange(self, body, size=0):
         response = self._lease._call("expert", data=base64.b64encode(body).decode("ascii"))
@@ -55,21 +56,30 @@ class RemoteExperts:
         if self._lease.status()["used"] != total:
             raise ProtocolError("The provider did not reserve the expected bank.")
 
-    def _evaluate(self, stream, rows):
+    def _evaluate(self, stream, rows, *, timed=False):
         _integer(rows, 1, MAX_ROWS)
-        return self._forward(stream, rows, bytes((3, rows)))
+        return self._forward(stream, rows, bytes((7 if timed else 3, rows)), timed=timed)
 
-    def _forward(self, stream, rows, header):
+    def _forward(self, stream, rows, header, *, timed=False):
         if self._layout is None or self.bytes_written != self._layout.bank_bytes:
             raise ProtocolError("Missing remote expert bank.")
         data = _read(stream, self._layout.request_bytes(rows))
         start = time.perf_counter()
-        raw = self._exchange(header + data, rows * self._layout.width * 2)
+        raw = self._exchange(header + data, rows * self._layout.width * 2 + (16 if timed else 0))
         self.compute_ms += (time.perf_counter() - start) * 1000
+        if timed:
+            provider = int.from_bytes(raw[:8], "big")
+            socket = int.from_bytes(raw[8:16], "big")
+            if not (0 < provider <= 25_000_000_000 and provider <= socket <= 34_000_000_000):
+                raise ProtocolError("Invalid expert timing data.")
+            raw = raw[16:]
         # Reject infinities and NaNs before admitting peer results into the model.
         if any((hi & 127) == 127 and lo & 128 for lo, hi in zip(raw[::2], raw[1::2])):
             raise ProtocolError("Non-finite expert result.")
         self.calls += 1
+        if timed:
+            self.provider_ns += provider
+            self.socket_ns += socket
         self.sent_bytes += len(data)
         self.received_bytes += len(raw)
         return raw

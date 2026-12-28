@@ -131,7 +131,10 @@ class PermissionTests(unittest.TestCase):
             self.assertIn("".join(text.split()), "".join(prompt.split()))
         self.assertNotIn("60 s", prompt)
         self.assertIn("60 s", permission_prompt(self.pending, cmd))
-        self.assertIn("separate from the desktop app", permission_prompt(dict(self.pending, caller="sdk"), cmd))
+        sdk = permission_prompt(dict(self.pending, caller="sdk"), cmd)
+        self.assertIn("An SDK tool sent this request", sdk)
+        self.assertIn("Older tools may use a different fingerprint", sdk)
+        self.assertIn("Trust covers the app and any SDK tools using this fingerprint", prompt)
 
     def test_promotion_rechecks_selection_and_saved_permission_after_prompt(self):
         key = self.pending["fingerprint"]
@@ -184,6 +187,101 @@ class PermissionTests(unittest.TestCase):
         self.assertFalse(self.sent)
         self.app.approve(self.pending, dict(self.command, remember=False))
         self.assertEqual(len(self.sent), 1)
+
+
+class SDKAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.app = app = object.__new__(Desktop)
+        app.root, app.guard, app.agent = Mock(), Mock(), Mock()
+        app.root.focus_displayof.return_value.winfo_toplevel.return_value = app.root
+        app.guard.check.return_value = ""
+        app.state = dict(persistent=True, sdkEnabled=False, fingerprint="DF34" * 16)
+        app.ended, app.blocked, app.awaiting = False, "", ""
+
+    def test_enable_requires_explicit_owner_consent(self):
+        app = self.app
+        with patch("ramo.messagebox.askyesno", return_value=False) as prompt:
+            app.change_sdk()
+            app.agent.send.assert_not_called()
+            self.assertEqual(prompt.call_args.kwargs["default"], tkinter.messagebox.NO)
+            self.assertIs(prompt.call_args.kwargs["parent"], app.root)
+            message = prompt.call_args.args[1]
+            self.assertIn(app.state["fingerprint"], "".join(message.split()))
+            for scope in ("OS account", "paired devices", "automatically", "cannot join desktop sessions",
+                          "Browse nearby", "survives restarts", "keeps peer trust"):
+                self.assertIn(scope, message)
+            prompt.return_value = True
+            app.change_sdk()
+            app.agent.send.assert_called_once_with(dict(op="setSDK", fingerprint="DF34" * 16, sdkEnabled=True))
+            self.assertFalse(app.state["sdkEnabled"])  # Only an agent snapshot can change status.
+
+    def test_unavailable_or_stale_approval_does_not_authorize_tools(self):
+        app = self.app
+        for field in ("persistent", "sdkEnabled"):
+            with patch.dict(app.state):
+                del app.state[field]
+                self.assertFalse(app.can_change_sdk())
+        for value in (None, 1, 0, "false"):
+            with patch.dict(app.state, sdkEnabled=value):
+                self.assertFalse(app.can_change_sdk())
+        for change in (dict(persistent=False), dict(accessError="Paused"), dict(retryAccess=True),
+                       dict(sdkEnabled=True), dict(fingerprint="AE12" * 16)):
+            def change_during_confirmation(*_, **kwargs):
+                app.state.update(change)
+                return True
+
+            with patch.dict(app.state), patch("ramo.messagebox.askyesno", change_during_confirmation):
+                with self.assertRaises(ValueError):
+                    app.change_sdk()
+        app.agent.send.assert_not_called()
+
+    def test_activation_requires_main_window_foreground_before_and_after_confirmation(self):
+        app = self.app
+        for focus in (None, Mock()):
+            with patch.object(app.root, "focus_displayof", return_value=focus):
+                with patch("ramo.messagebox.askyesno") as prompt, self.assertRaises(ValueError):
+                    app.change_sdk()
+                prompt.assert_not_called()
+        app.root.focus_displayof.side_effect = [app.root.focus_displayof.return_value, None]
+        with patch("ramo.messagebox.askyesno", return_value=True), self.assertRaises(ValueError):
+            app.change_sdk()
+        app.agent.send.assert_not_called()
+
+    def test_disable_stays_available_while_permissions_suspended(self):
+        app = self.app
+        app.state.update(sdkEnabled=True, accessError="Paused", retryAccess=True)
+        app.blocked = "Reset"
+        with patch("ramo.messagebox.askyesno") as prompt:
+            app.change_sdk()
+            prompt.assert_not_called()
+        app.agent.send.assert_called_once_with(dict(op="setSDK", fingerprint="DF34" * 16, sdkEnabled=False))
+        app.guard.check.assert_not_called()
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_selected_count_only_applies_to_the_active_cpu_session(self):
+        app = object.__new__(Desktop)
+        app.selected_provider, app.send = Mock(), Mock()
+        app.repetitions = {"one": Mock()}
+        session = dict(id="one", workload="moe", state="active")
+        app.selected_provider.return_value = session
+        for value in ("0", "21", "1.5"):
+            app.repetitions["one"].get.return_value = value
+            with self.assertRaises(ValueError):
+                app.run_test("one")
+        for change in (dict(id="other"), dict(state="testing")):
+            app.selected_provider.return_value = dict(session, **change)
+            with self.assertRaises(ValueError):
+                app.run_test("one")
+        app.send.assert_not_called()
+        app.selected_provider.return_value = session
+        for count in (1, 10, 20):
+            app.repetitions["one"].get.return_value = str(count)
+            app.run_test("one")
+            app.send.assert_called_with(dict(op="test", id="one", repetitions=count))
+        app.selected_provider.return_value = dict(session, workload="")
+        app.run_test("one")
+        app.send.assert_called_with(dict(op="test", id="one"))
 
 
 if __name__ == "__main__":

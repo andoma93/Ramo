@@ -332,6 +332,75 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.layout._cold_layout(bank, mixed)
 
+    def test_merge_plan_reuses_only_positions_across_layers_and_repeated_ids(self):
+        first, second = self.bank(), self.bank(layer=1)
+        backend = self.backend(first, second)
+        backend._asynchronous = True
+        layout = self.layout.ExpertLayout(backend)
+        pool = layout.allocate(backend, 32)
+        try:
+            for i, bank in enumerate(layout.bound):
+                offset = 32 * i
+                self.check_route(bank, [[offset, offset + 1]])
+                self.check_route(bank, [[offset + n for n in (1, 7, 1, 2, 3, 0, 0, 2)]])
+                self.assertEqual(len(pool.split_routes), 1)
+                self.check_route(bank, [[offset, offset + 8, offset]])
+                self.assertEqual(len(pool.split_routes), 1)
+            self.assertEqual(pool.cache.stats()["overlap_batches"], 4)
+        finally:
+            layout.release()
+        self.assertFalse(pool.split_routes)
+
+    def test_repeated_hint_elision_leaves_all_native_copies_and_resets_on_failure(self):
+        bank = self.bank()
+        backend = self.backend(bank)
+        backend._asynchronous = True
+        layout = self.layout.ExpertLayout(backend, native=True, hint_window=4096)
+        native = Mock()
+        bank.advice = Mock()
+        with patch("ramo._native.bind", return_value=native):
+            cache = layout.allocate(backend, 32).cache
+            try:
+                bank._read({7: 2})
+                bank._read({7: 3})
+                bank.advice.submit.assert_called_once_with(bank.spans, {7: 2})
+                native.read.assert_called_with({7: 3}, 1, False, False)
+                bank._read({7: 4, 8: 5})
+                bank.advice.submit.assert_called_with(bank.spans, {8: 5})
+                native.read.assert_called_with({7: 4, 8: 5}, 1, False, False)
+                native.read.side_effect = ValueError("aborted read")
+                with self.assertRaises(ValueError):
+                    cache.resolve(0, [7], bank._read)
+                native.read.side_effect = None
+                slot = cache.resolve(0, [7], bank._read)[7]
+                bank.advice.submit.assert_called_with(bank.spans, {7: slot})
+            finally:
+                layout.release()
+            self.assertIsNone(cache.recent_reads)
+
+    def test_resize_reapplies_read_options_and_forgets_per_slot_costs(self):
+        bank = self.bank()
+        backend = self.backend(bank)
+        backend._asynchronous = True
+        layout = self.layout.ExpertLayout(backend, native=True, readers=4, split_min=2,
+                                          cost_aware=True, read_policy="projections", hint_window=2048)
+        native = Mock()
+        native.read.return_value = [25]
+        with patch("ramo._native.bind", return_value=native):
+            for size in (32, 33):
+                cache = layout.allocate(backend, size).cache
+                try:
+                    self.assertEqual((cache.readers, cache.split_min, cache.cost_aware), (4, 2, True))
+                    self.assertFalse(any(cache._costs))
+                    slot = cache.resolve(0, [7], bank._read)[7]
+                    self.assertEqual(cache.read_policy, "projections")
+                    self.assertEqual(cache.hint_window, 2048)
+                    native.read.assert_called_with({7: slot}, 4, True, True)
+                    self.assertEqual(cache._costs[slot], 25)
+                finally:
+                    layout.release()
+                self.assertIsNone(cache._costs)
+
     def test_release_drains_both_pools_and_preserves_counters_after_resize(self):
         bank = self.bank()
         backend = self.backend(bank)

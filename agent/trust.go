@@ -24,11 +24,7 @@ func (a *agent) reconnectLocked(s *session, trustedThere bool) bool {
 		return s.Known && !a.deniedLocked(s.Fingerprint) && a.me.path != "" && a.accessError == "" &&
 			len(a.pendingAccess) == 0 && (trustedThere || a.me.access[s.Fingerprint] == trustedRule()) && a.me.current()
 	}
-	if s.savePin && trustedThere && a.hasProviderPin(s.Fingerprint) {
-		s.Known = true
-		return true
-	}
-	return false
+	return a.sdkLinks != nil && s.Known && trustedThere && !a.deniedLocked(s.Fingerprint)
 }
 
 // Broad consent is bound to this exact workload catalog. New workloads

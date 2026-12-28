@@ -183,6 +183,24 @@ class DesktopSessionTests(unittest.TestCase):
                 reply, = self.channel.records()
                 self.assertNotIn("active_cache_mib", reply)
 
+    def test_native_read_settings_stay_fixed_across_prompts(self):
+        settings = dict(native_metal=True, readers=2, split_min=8, cost_aware=True, read_policy="adaptive",
+                        hint_window=2048)
+        first = REQUEST | settings
+        self.assertEqual(self.run_main(frame(first), "--session"), 1)
+        self.assertFalse(self.channel.getvalue())  # An unsplit layer cannot report overlap.
+        self.model.expert_cache_stats.return_value = dict(STATS, overlap_batches=0)
+        for change in (dict(readers=4), dict(split_min=3), dict(cost_aware=False), dict(read_policy="projections"),
+                       dict(hint_window=8192)):
+            self.load.reset_mock()
+            self.channel = Output()
+            self.assertEqual(self.run_main(frame(first) + frame(first | change), "--session"), 1)
+            self.assertEqual(len(self.channel.records()), 1)
+            self.load.assert_called_once_with("mlx", MODEL, 2048, True, expert_cache_mib=64,
+                                              async_experts=True, **settings)
+            self.model.tokens.assert_called_once()
+            self.model.close.assert_called_once()
+
     def test_rejects_bad_active_budget_or_regressing_counters(self):
         for active in (None, 0, 65, True, 32.0):
             with self.subTest(active=active):

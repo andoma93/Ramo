@@ -331,7 +331,7 @@ def main():
     parser = argparse.ArgumentParser(prog="ramo", description=__doc__)
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument("--persistent", action="store_true", default=None,
-                          help="Use the stable SDK identity shared by this OS account (default for peer requests)")
+                          help="Use this computer's paired Ramo identity (default for peer requests)")
     identity.add_argument("--temporary", action="store_false", dest="persistent",
                           help="Use a one-time identity without saved trust")
     parser.add_argument("--agent", help="Path to a trusted Ramo agent executable")
@@ -401,7 +401,7 @@ def main():
     if args.persistent is None:
         args.persistent = remote
     if remote and args.persistent:
-        print("Using the stable Ramo tools identity shared by this OS account. Use --temporary for one-time access.")
+        print("Using this computer's Ramo identity. Keep Ramo open. Use --temporary for one-time access.")
     try:
         if args.command == "serve":
             return serve(args)
@@ -419,7 +419,7 @@ def main():
                 else:
                     print("Predictions", client.local(args.tokens, model=True, cpu=True))
                 return 0
-            print("Persistent caller fingerprint" if args.persistent else "Temporary caller fingerprint", client.fingerprint)
+            print("Ramo computer fingerprint" if args.persistent else "Temporary caller fingerprint", client.fingerprint)
             if args.command == "info":
                 print("Local hardware  • ", _hardware(client.hardware))
                 print("Sharing budget (MiB)", json.dumps(client.budget))

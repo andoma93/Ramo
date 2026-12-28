@@ -14,13 +14,33 @@ from pathlib import Path
 from ._cache import ExpertCache
 from ._expert_wire import STAGE_CONTEXT
 from ._remote import RemoteExperts, RemoteStage
-from ._resident import validate_cache
+from ._resident import HINT_WINDOWS as _HINT_WINDOWS, READ_POLICIES as _READ_POLICIES, validate_cache
 from .client import Lease, MIB, ProtocolError, RamoError, Unavailable, _integer
 
 
 _METAL_FIELDS = frozenset({"experimental_metal", "adaptive_metal", "mapped_layers",
                            "native_metal", "mixed_experts", "reserve_round", "prefill_guard",
-                           "packed_experts", "dynamic_reserve", "direct_groups"})
+                           "packed_experts", "dynamic_reserve", "direct_groups",
+                           "readers", "split_min", "cost_aware", "read_policy", "hint_window"})
+
+
+def _validate_reads(native_metal, async_experts, readers, split_min, cost_aware, read_policy="rows", hint_window=0):
+    """Keep row loading policies local to asynchronous Native Metal sessions."""
+    if type(readers) is not int or readers not in (1, 2, 4):
+        raise ValueError("Choose 1, 2 or 4 expert readers.")
+    if type(read_policy) is not str or read_policy not in _READ_POLICIES:
+        raise ValueError("Choose rows, projections or adaptive for expert reads.")
+    if read_policy != "rows" and readers == 1:
+        raise ValueError("Projection and adaptive reads require 2 or 4 expert readers.")
+    if type(split_min) is not int or not 1 <= split_min <= 8:
+        raise ValueError("Choose a split threshold from 1 to 8 misses.")
+    if type(cost_aware) is not bool:
+        raise ValueError("Cost-aware retention must be a boolean.")
+    if type(hint_window) is not int or hint_window not in _HINT_WINDOWS:
+        raise ValueError("Choose a read hint window of 0, 2048, 4096 or 8192 rows.")
+    if ((readers != 1 or split_min != 1 or cost_aware or hint_window)
+            and (native_metal is not True or async_experts is not True)):
+        raise ValueError("Expert read options require Native Metal and asynchronous expert loading.")
 
 
 def _streaming_minimum(mapped_layers, direct_groups, packed_experts, reserve_round, dynamic_reserve):
@@ -51,11 +71,13 @@ def _expert_file(value, kind):
 def _metal_options(expert_cache_mib, experimental_metal=False, adaptive_metal=False,
                    mapped_layers=0, native_metal=False, mixed_experts=None,
                    reserve_round=False, prefill_guard=False, packed_experts=None,
-                   dynamic_reserve=False, direct_groups=0):
+                   dynamic_reserve=False, direct_groups=0, *, async_experts=False,
+                   readers=1, split_min=1, cost_aware=False, read_policy="rows", hint_window=0):
     """Only explicit opt-ins belong in a model worker's startup frame."""
     flags = (experimental_metal, adaptive_metal, native_metal, reserve_round, prefill_guard, dynamic_reserve)
     if any(type(flag) is not bool for flag in flags):
         raise ValueError("Metal decode options must be booleans.")
+    _validate_reads(native_metal, async_experts, readers, split_min, cost_aware, read_policy, hint_window)
     minimum = _streaming_minimum(mapped_layers, direct_groups, packed_experts, reserve_round, dynamic_reserve)
     accelerate = bool(mapped_layers or native_metal or reserve_round or dynamic_reserve
                       or prefill_guard or packed_experts is not None)
@@ -75,7 +97,14 @@ def _metal_options(expert_cache_mib, experimental_metal=False, adaptive_metal=Fa
     options = dict(experimental_metal=experimental_metal, adaptive_metal=adaptive_metal,
                    mapped_layers=mapped_layers, native_metal=native_metal,
                    reserve_round=reserve_round, prefill_guard=prefill_guard,
-                   dynamic_reserve=dynamic_reserve, direct_groups=direct_groups)
+                   dynamic_reserve=dynamic_reserve, direct_groups=direct_groups, cost_aware=cost_aware,
+                   hint_window=hint_window)
+    if readers != 1:
+        options["readers"] = readers
+    if read_policy != "rows":
+        options["read_policy"] = read_policy
+    if split_min != 1:
+        options["split_min"] = split_min
     if packed_experts is not None:
         options["packed_experts"] = _expert_file(packed_experts, "packed")
     return {key: value for key, value in options.items() if value}
@@ -94,9 +123,19 @@ def _wire_metal_options(request):
         elif key == "mapped_layers":
             if type(value) is not int or not 1 <= value <= 47:
                 raise ValueError("Omit mapped_layers or use an integer from 1 to 47.")
+        elif key in ("readers", "split_min"):
+            if value == 1:
+                raise ValueError(f"Omit {key} when using the default.")
+        elif key == "read_policy":
+            if value == "rows":
+                raise ValueError("Omit read_policy when using the default.")
+        elif key == "hint_window":
+            if value == 0:
+                raise ValueError("Omit hint_window when using the default.")
         elif value is not True:
             raise ValueError("Only enabled Metal options belong in the startup request.")
-    return _metal_options(request.get("expert_cache_mib", 0), **options)
+    return _metal_options(request.get("expert_cache_mib", 0), async_experts=request.get("async_experts", False),
+                          **options)
 
 
 @dataclass(frozen=True)
@@ -201,7 +240,9 @@ class LocalModel:
                  adaptive_cache=False, experimental_metal: bool = False, adaptive_metal: bool = False,
                  mapped_layers: int = 0, native_metal: bool = False, mixed_experts: Path | str | None = None,
                  reserve_round: bool = False, prefill_guard: bool = False, packed_experts: Path | str | None = None,
-                 dynamic_reserve: bool = False, direct_groups: int = 0):
+                 dynamic_reserve: bool = False, direct_groups: int = 0,
+                 readers: int = 1, split_min: int = 1, cost_aware: bool = False, read_policy: str = "rows",
+                 hint_window: int = 0):
         if backend not in ("mlx", "llama") or cpu is not True:
             raise ValueError("Select mlx or llama and explicitly allow local CPU use.")
         _integer(gpu_layers, -1, 65535)
@@ -223,7 +264,9 @@ class LocalModel:
         validate_cache(backend, stream, resident_layers, expert_cache_mib, async_experts, adaptive_cache)
         self._metal = _metal_options(expert_cache_mib, experimental_metal, adaptive_metal,
                                      mapped_layers, native_metal, mixed_experts,
-                                     reserve_round, prefill_guard, packed_experts, dynamic_reserve, direct_groups)
+                                     reserve_round, prefill_guard, packed_experts, dynamic_reserve, direct_groups,
+                                     async_experts=async_experts, readers=readers, split_min=split_min,
+                                     cost_aware=cost_aware, read_policy=read_policy, hint_window=hint_window)
         self._adaptive_cache = adaptive_cache
         self._cache_mib, self._async_experts = expert_cache_mib, async_experts
         self._stream = stream
@@ -412,7 +455,7 @@ class LocalModel:
                 or (self._adaptive_cache and (stats["active_bytes"] % MIB
                     or not max(32 * MIB, stats["resident_bytes"]) <= stats["active_bytes"] <= stats["capacity_bytes"]))
                 or not stats["resident_bytes"] <= stats["peak_bytes"] <= stats["capacity_bytes"]
-                or (not self._async_experts and stats["overlap_batches"])):
+                or (stats["overlap_batches"] and (not self._async_experts or self._metal.get("split_min") == 8))):
             self.close()
             raise ProtocolError("Invalid local expert cache counters.")
         return stats

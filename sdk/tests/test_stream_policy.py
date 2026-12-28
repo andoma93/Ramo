@@ -10,6 +10,64 @@ from ramo._resident import GlobalExpertCache, prefill_priority
 
 
 class StreamingPolicyTests(unittest.TestCase):
+    def test_only_mixed_decode_at_or_above_the_selected_threshold_splits(self):
+        for threshold in range(1, 9):
+            cache = GlobalExpertCache(16, 1, 64, asynchronous=True)
+            self.addCleanup(cache.close)
+            cache.configure_streaming(1, readers=4, split_min=threshold, cost_aware=True)
+            calls = []
+            def read(fresh):
+                return [100 + i for i in fresh]
+            hot = cache.resolve(0, [0], read, self.fail)[0]
+            for misses in range(1, 8):
+                route = [0] + list(range(8 * misses, 8 * misses + misses))
+                result = cache.resolve(0, route, read, lambda hits: calls.append(dict(hits)))
+                self.assertEqual(result[0], hot)
+                self.assertEqual(len(set(result.values())), len(route))
+                self.assertEqual(len(calls), max(0, misses + 1 - threshold))
+                self.assertLessEqual(cache.stats()["peak_bytes"], 16)
+            cache.resolve(0, [0, 1, 2, 3, 4, 5, 6, 7], read)  # Prefill
+            self.assertEqual(calls, [{0: hot}] * (8 - threshold))
+            self.assertEqual(cache.stats()["overlap_batches"], len(calls))
+
+    def test_slow_load_earns_one_extra_turn_after_reuse_only(self):
+        for enabled in (False, True):
+            cache = self.cache(4)
+            cache.configure_streaming(1, cost_aware=enabled)
+            initial = cache.resolve(0, [0, 1, 2, 3], lambda _: [1000, 4, 4, 4])
+            self.assertFalse(cache._hot)
+            cache.resolve(0, list(initial), self.fail)
+            victim = 1 if enabled else 0
+            self.assertEqual(list(cache._cold), [(0, victim)])
+            self.assertEqual(cache.cost_saves, int(enabled))
+            slot = cache.resolve(0, [4], lambda _: [4])[4]
+            self.assertEqual(initial[victim], slot)
+            if enabled:
+                # The old slow slot cannot keep winning against new loads.
+                for i in (4, 5, 6):
+                    cache.resolve(0, [i], self.fail)
+                    cache.resolve(0, [i + 1], lambda _: [4])
+                self.assertEqual(cache.cost_saves, 1)
+                self.assertNotIn((0, 0), cache._hot)
+                self.assertNotIn((0, 0), cache._cold)
+                self.assertEqual(cache._costs[initial[0]], 4)
+                cache.close()
+                self.assertFalse(cache.cost_aware)
+
+    def test_failed_or_malformed_timings_never_publish_partially_loaded_slots(self):
+        cache = GlobalExpertCache(3, 1, 8, asynchronous=True)
+        self.addCleanup(cache.close)
+        cache.configure_streaming(1, cost_aware=True)
+        first = cache.resolve(0, [0], lambda _: [20])
+        for invalid in (None, [1], [1, 2, 3], [1, 0], [1, True], [1, -2]):
+            with self.assertRaises(ValueError):
+                cache.resolve(0, [0, 1, 2], lambda _: invalid, lambda hits: self.assertEqual(hits, first))
+            self.assertEqual(cache.stats()["resident_bytes"], 1)
+            self.assertEqual(len(set(cache._free)), 2)
+        final = cache.resolve(0, [0, 1, 2], lambda _: [1, 2])
+        self.assertEqual(set(final.values()), {0, 1, 2})
+        self.assertEqual([cache._costs[final[i]] for i in range(3)], [20, 1, 2])
+
     def cache(self, slots, layers=2, *, adaptive=False, count=1024, reserve=False, guard=False):
         # A partial four-byte record cannot be used as an extra slot.
         cache = GlobalExpertCache(slots * 4 + 3, 4, count, round_size=layers * 8, adaptive=adaptive)
@@ -50,7 +108,9 @@ class StreamingPolicyTests(unittest.TestCase):
         for layers in (0, -1, True, 2.0):
             with self.assertRaises(ValueError):
                 cache.configure_streaming(layers)
-        for bad in (dict(reserve_round=1), dict(prefill_guard=0), dict(prefill_guard=None)):
+        for bad in (dict(reserve_round=1), dict(prefill_guard=0), dict(prefill_guard=None),
+                    dict(readers=True), dict(readers=3), dict(split_min=False), dict(split_min=9),
+                    dict(cost_aware=1)):
             with self.assertRaises(ValueError):
                 cache.configure_streaming(2, **bad)
         cache.resolve(1, [0], lambda _: None)

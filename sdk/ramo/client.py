@@ -285,13 +285,18 @@ class Grants:
 
 
 class Client:
-    """Create one outbound-only private agent. Use as a context manager."""
+    """Create one outbound-only private agent. Use as a context manager.
+
+    Set persistent=True to use the computer identity enabled in Ramo.
+    Set reconnect=True as well to skip comparison for a paired certificate
+    when the provider still trusts this computer.
+    """
 
     def __init__(self, agent=None, *, persistent=False, reconnect=False):
         if type(persistent) is not bool:
-            raise ValueError("Choose a temporary or persistent SDK identity.")
+            raise ValueError("Choose a temporary identity or this computer's Ramo identity.")
         if type(reconnect) is not bool or (reconnect and not persistent):
-            raise ValueError("Reconnecting to verified providers requires a persistent SDK identity.")
+            raise ValueError("Reconnecting to verified providers requires this computer's Ramo identity.")
         self._reconnect = reconnect
         self._persistent = persistent
         self._owner = (os.getpid(), threading.current_thread())
@@ -331,6 +336,19 @@ class Client:
         self._leases.clear()
         self._pipe.close()
 
+    def _check_mode(self, screen):
+        # Check every reply. A shared certificate never grants the SDK the
+        # desktop's control channel, pairing records or existing leases.
+        if (screen.get("callerPersistent", False) is not self._persistent
+                or screen.get("sdkComputer", False) is not self._persistent
+                or self._persistent and screen.get("supportsReconnect") is not True):
+            raise ProtocolError("The agent did not confirm the requested identity. Update Ramo and the SDK together.")
+        if self._persistent and (screen.get("known") != [] or not {"persistent", "offer", "incoming"} <= screen.keys()):
+            raise ProtocolError("Expected a private outbound agent without desktop pairing records.")
+        if (screen.get("persistent", False) is not False or screen.get("offer", False) is not False
+                or screen.get("incoming") is not None or self._seq == 1 and screen["outgoings"]):
+            raise ProtocolError("Expected a new outbound-only agent.")
+
     def _send(self, op, **fields):
         self._check()
         self._seq += 1
@@ -341,15 +359,14 @@ class Client:
             screen = reply.get("screen")
             if not isinstance(screen, dict) or "outgoings" not in screen:
                 raise ProtocolError("The agent does not support this SDK.")
-            if screen.get("callerPersistent", False) is not self._persistent:
-                raise ProtocolError("The agent could not establish the requested SDK identity.")
-            if screen.get("persistent") or screen.get("offer") or screen.get("incoming"):
-                raise ProtocolError("Expected an outbound-only agent.")
+            self._check_mode(screen)
             if self._seq > 1 and screen.get("fingerprint") != self.fingerprint:
                 raise ProtocolError("The local identity changed during the session.")
             sessions = screen["outgoings"] or []
             if not isinstance(sessions, list) or len(sessions) > 8:
                 raise ProtocolError("Invalid provider list.")
+            if self._persistent and any(s.get("caller") != "sdk" or s.get("known") is not True for s in sessions):
+                raise ProtocolError("This provider is not paired for SDK use. Check the saved devices in Ramo.")
             self._rows = {s["id"]: s for s in sessions}
             if len(self._rows) != len(sessions) or not all(isinstance(k, str) and k for k in self._rows):
                 raise ProtocolError("Invalid provider list.")
@@ -418,6 +435,8 @@ class Client:
         if not isinstance(links, (list, tuple)) or not links or type(browse) is not bool:
             raise ValueError("Select one or more trusted link IDs.")
         if not set(links) <= {l.id for l in self.links}:
+            if self._persistent:
+                raise ValueError("Select this network in Ramo and keep Browse nearby on.")
             raise ValueError("Unknown link.")
         self._send("configure", links=list(dict.fromkeys(links)), browse=browse, offer=False, limit=1024)
         self._scope = object()
@@ -513,7 +532,7 @@ class Client:
             self.refresh()
 
     def request(self, target, terms, *, verify, accept=None, link=""):
-        """Verify the certificate, reusing a matching trusted pin only with reconnect=True."""
+        """Verify the certificate, reusing a trusted desktop pairing only with reconnect=True."""
         self._check()
         if not isinstance(target, Target) or target._scope is not self._scope:
             raise ValueError("This target belongs to another client or link selection.")
@@ -735,6 +754,10 @@ class Lease:
         if (not isinstance(result, dict) or result.get("verified") is not True
                 or result.get("model") != "ramo-mini-moe-v1" or not result.get("results")):
             raise ProtocolError("Missing or unverified benchmark report.")
+        if not isinstance(result["results"], list) or any(
+                not isinstance(plan, dict) or not isinstance(plan.get("trials"), list)
+                or len(plan["trials"]) != repetitions for plan in result["results"]):
+            raise ProtocolError("The benchmark did not report the requested repetitions for each plan.")
         return result
 
 

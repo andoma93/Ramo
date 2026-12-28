@@ -270,7 +270,7 @@ func TestPolicyTemporaryIdentity(t *testing.T) {
 	if a.in.State != "pending" || len(a.me.access) != 0 {
 		t.Fatal("temporary identity retained a grant")
 	}
-	a.sdkPersistent = true
+	a.sdkLinks = map[string]string{}
 	if s := a.snapshot(); s.Persistent || !s.CallerPersistent || s.Hardware.AvailableMiB != s.Budget.AvailableMiB {
 		t.Fatal("incorrect SDK identity or budget fields")
 	}

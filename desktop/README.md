@@ -1,6 +1,6 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.22.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.26.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window ends every session.
 
@@ -67,7 +67,17 @@ The host reserve is the larger of 512 MiB and one eighth of total RAM. The curre
 
 On subsequent requests, the requester can skip **Confirm and request** for a paired computer when Ramo verifies trust on either side of the connection. This applies only to the exact request you just started on an enabled link. The provider independently checks permission and capacity. To allow both directions automatically, trust the other identity on each provider. A changed offer still requires **Accept offer**.
 
-**Pending** distinguishes the saved app identity, a separate saved identity for Ramo tools, and a temporary identity when the requester supplies this information. A temporary identity can use **Allow once**. For repeat access from the SDK, use a persistent identity and verify its own fingerprint when prompted. If a previously trusted computer needs approval again, compare its full fingerprint with the **Trusted** record in **Devices**. The app and SDK can have different fingerprints on the same computer.
+**Pending** shows whether the requester reports a desktop, SDK or temporary caller. A temporary identity can use **Allow once**. Trust follows the verified fingerprint. Older SDKs may still use a separate fingerprint. If a request needs approval again, compare the full fingerprint with the **Trusted** record in **Devices**. Revoke any obsolete approvals you no longer need.
+
+## Use the same computer identity for SDK requests
+
+1. Pair the computers in Ramo. On the provider, choose **Trust computer…** if you want subsequent requests from that fingerprint to run without another approval.
+2. On the requester, select the links to use, enable **Browse nearby** and click **Apply**. Keep Ramo open.
+3. Choose **Devices → Enable SDK & benchmarks…** on the requester. Review this computer's fingerprint and confirm. Use the matching [SDK](../sdk/) with the packaged agent.
+
+This setting starts off and persists across launches. Enabling it lets programs running under your OS account request resources as this computer from paired devices on selected networks. Providers apply the same trust decisions and limits as for the desktop. Each SDK client opens its own outbound sessions. It cannot join desktop sessions or approve incoming work.
+
+Closing Ramo or turning off **Browse nearby** and clicking **Apply** pauses this access. Choose **Devices → Disable SDK & benchmarks** to stop it across launches. Saved computer trust remains in place. To remove the provider's permission, use **Revoke access** on that computer.
 
 ## Review or revoke access
 
@@ -87,7 +97,7 @@ A request labelled **SDK application data** permits blocks supplied by the calli
 
 1. In **Nearby**, select **Mini MoE v1 on both CPUs** and request at least 16 MiB. Select **Adaptive placement** only if you want to test expert moves. Start the request and compare fingerprints.
 2. On each review screen, inspect the amount, duration and workload. Confirm **Use model** and **Use CPU** separately. If adaptive placement was requested, both owners must also consent to **Move experts**. Decline if you do not want that permission. The requester must accept any reduced terms.
-3. Choose **Run benchmark** on the active provider. Use **Cancel** or **Stop sharing** to end the session. A memory-only grant cannot run a model.
+3. In **Borrowing**, select the active CPU provider. Choose **Benchmark repetitions** from 1 to 20 and click **Run benchmark**. Each grant starts at 3 and keeps your choice until it closes, even when you switch providers. Use **Cancel** or **Stop sharing** to end the session. A memory-only grant cannot run a model.
 
 The [synthetic model](../agent/inference/) uses generated weights, eight experts and integer IDs. The experiment compares one pair of CPUs at a time. GPU access is disabled. See the [benchmark notes](../BENCHMARKS.md) for the selection rule and the [separate local backend experiments](../backends/README.md) for MLX and llama.cpp. No trained model is included.
 
@@ -145,4 +155,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths, header mark, memory controls, discovery columns, protocol compatibility, cluster readings, timed and unlimited requests, temporary callers, trusted reconnection, saved limits, safety resets and explicit stop with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, header mark, memory controls, discovery columns, protocol compatibility, cluster readings, timed and unlimited requests, temporary callers, trusted reconnection, local SDK consent, benchmark repetitions, saved limits, safety resets and explicit stop with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

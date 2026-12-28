@@ -184,7 +184,8 @@ class ExpertLayout:
     """One local worker. Mapped bytes and both precisions share the caller's ceiling."""
 
     def __init__(self, backend, *, mapped=0, native=False, mixed=None, packed=None,
-                 reserve_round=False, prefill_guard=False, dynamic_reserve=False, direct_groups=0):
+                 reserve_round=False, prefill_guard=False, dynamic_reserve=False, direct_groups=0,
+                 readers=1, split_min=1, cost_aware=False, read_policy="rows", hint_window=0):
         self.layers = backend.model.model.layers
         self.banks = [block.mlp.switch_mlp for block in self.layers]
         self.mapped = mapped
@@ -195,6 +196,9 @@ class ExpertLayout:
         self.prefill_guard = prefill_guard
         self.dynamic_reserve = dynamic_reserve
         self.direct_groups = direct_groups
+        self.readers, self.split_min, self.cost_aware = readers, split_min, cost_aware
+        self.read_policy = read_policy
+        self.hint_window = hint_window
         if direct_groups and (not packed or mixed or not 1 <= direct_groups <= 8):
             raise ValueError("Direct groups require a packed 4-bit model.")
         direct_rows = mapped * 128 + (len(self.layers) - mapped) * direct_groups * 8
@@ -221,7 +225,9 @@ class ExpertLayout:
         experts = self.mixed.hot if self.mixed else 128 - self.direct_groups * 8
         self.high = _ExpertPool(primary, full, count * experts, round_size=count * 8, **options)
         self.high.cache.configure_streaming(count, reserve_round=self.reserve_round,
-                                            prefill_guard=self.prefill_guard, dynamic_reserve=self.dynamic_reserve)
+                                            prefill_guard=self.prefill_guard, dynamic_reserve=self.dynamic_reserve,
+                                            readers=self.readers, split_min=self.split_min, cost_aware=self.cost_aware,
+                                            read_policy=self.read_policy, hint_window=self.hint_window)
         for i, (block, bank) in enumerate(zip(self.layers, self.banks)):
             if i < self.mapped:
                 check_pressure(snapshot()["pressure_level"])

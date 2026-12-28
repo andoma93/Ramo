@@ -103,6 +103,17 @@ class PairTests(unittest.TestCase):
             self.assertIs(args.persistent, expected)
             self.assertIs(args.unlimited, expected)
 
+    @patch("ramo.expert_trial.LocalModel")
+    @patch("ramo.expert_trial.Client", side_effect=RamoError("No matching agent"))
+    def test_trial_uses_computer_identity_without_silent_retry(self, client, model):
+        flags = ["--link", "test", "--model", "test", "--cpu", "--gpu", "--share-weights", "--share-activations"]
+        for extra, stable in (([], True), (["--temporary"], False)):
+            client.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(flags + extra), 1)
+            client.assert_called_once_with(None, persistent=stable, reconnect=stable)
+        model.assert_not_called()
+
     @patch("ramo.expert_trial.trial")
     def test_permissions_required_before_trial(self, run):
         flags = ["--cpu", "--gpu", "--share-weights", "--share-activations"]

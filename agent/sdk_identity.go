@@ -1,51 +1,207 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
+	"io"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
-
-	"github.com/zalando/go-keyring"
+	"time"
 )
 
-// The SDK remembers only public, verified provider pins under its own
-// outbound identity. These records are never read as desktop access rules.
-func (a *agent) hasProviderPin(pin string) bool {
-	if !a.sdkPersistent || a.sdkPins == "" || !validID(pin, 64) {
+// The desktop keeps custody of the computer key. Each local connection gets a
+// separate outbound-only SDK engine inside this process, never the desktop
+// command stream, credentials, saved permissions or another caller's leases.
+type sdkBridge struct {
+	listener net.Listener
+	lock     *os.File
+	stop     context.CancelFunc
+	links    map[string]string
+	pins     map[string]bool
+}
+
+func (a *agent) sdkAllowed() bool {
+	if a.me.path == "" || a.caller != "desktop" {
 		return false
 	}
-	raw, err := privateFile(filepath.Join(a.sdkPins, pin+".peer"), 129)
-	return err == nil && string(raw) == a.me.fingerprint+" "+pin
+	raw, err := readSettings(a.me.path + ".sdk")
+	return err == nil && string(raw) == "sdk-computer-v1 "+a.me.fingerprint
 }
 
-func (a *agent) saveProviderPin(pin string) bool {
-	if !a.sdkPersistent || a.sdkPins == "" || !validID(pin, 64) || os.MkdirAll(a.sdkPins, 0700) != nil {
-		return false
+func (a *agent) setSDKLocked(c command) {
+	if a.caller != "desktop" || a.me.path == "" || c.SDKEnabled == nil || c.Fingerprint != a.me.fingerprint {
+		return
 	}
-	return a.hasProviderPin(pin) || replacePrivate(filepath.Join(a.sdkPins, pin+".peer"), []byte(a.me.fingerprint+" "+pin))
-}
-
-// An SDK process cannot use the desktop's identity or lend memory.
-// A durable caller is an explicit opt-in shared by local SDK programs
-// running under the same OS account. Never silently change identity.
-func sdkDevice() *identity {
-	return sdkIdentity(keyring.Get, keyring.Set)
-}
-
-func sdkIdentity(get func(string, string) (string, error), put func(string, string, string) error) *identity {
-	const account = "sdk-caller-v1"
-	data, err := get(service, account)
-	if errors.Is(err, keyring.ErrNotFound) {
-		raw, marshalErr := json.Marshal(generate())
-		if marshalErr != nil || put(service, account, string(raw)) != nil {
-			return nil
+	file := a.me.path + ".sdk"
+	if !*c.SDKEnabled {
+		a.closeSDKLocked()
+		a.sdkEnabled = false
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.notice = "SDK stopped. Disabling it could not be saved and it may restart when you reopen Ramo."
+			return
 		}
-		data, err = get(service, account)
+		a.notice = "SDK access disabled. Device trust is unchanged."
+		return
 	}
-	var r record
-	if err != nil || json.Unmarshal([]byte(data), &r) != nil {
+	if !a.settingsReadyLocked() || !replacePrivate(file, []byte("sdk-computer-v1 "+a.me.fingerprint)) || !a.sdkAllowed() {
+		a.notice = "Could not enable the SDK. Check saved pairing decisions and local storage."
+		return
+	}
+	a.sdkEnabled = true
+	a.notice = "SDK & benchmarks enabled for paired providers on selected networks while browsing."
+}
+
+func (a *agent) closeSDKLocked() {
+	if b := a.bridge; b != nil {
+		a.bridge = nil
+		b.stop()
+		b.listener.Close()
+		b.lock.Close()
+	}
+}
+
+// Called on desktop changes and heartbeats. A new scope always gets fresh
+// connections. Stopping discovery, losing a link, blocking or forgetting a
+// peer, a safety reset and quitting all invalidate outstanding clients.
+func (a *agent) syncSDKLocked() {
+	if a.caller != "desktop" || !a.sdkEnabled {
+		return
+	}
+	if !a.sdkAllowed() {
+		a.sdkEnabled = false
+		a.closeSDKLocked()
+		return
+	}
+	if !a.browse || len(a.enabled) == 0 || !a.settingsReadyLocked() {
+		a.closeSDKLocked()
+		return
+	}
+	links := make(map[string]string)
+	for name := range a.enabled {
+		n := a.links[name]
+		if n == nil {
+			a.closeSDKLocked()
+			return
+		}
+		links[name] = n.networkKey(a.me.fingerprint)
+	}
+	if b := a.bridge; b != nil && maps.Equal(b.links, links) && maps.Equal(b.pins, a.known) {
+		return
+	}
+	a.closeSDKLocked()
+	b, err := openSDKBridge(filepath.Dir(a.me.path))
+	if err != nil {
+		a.notice = "SDK paused. Check private app storage and close any other copy of Ramo."
+		return
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	b.stop, b.links, b.pins = stop, links, maps.Clone(a.known)
+	a.bridge = b
+	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
+	go func() {
+		b.serve(ctx, &device, a.worker, a.run)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.bridge == b {
+			a.closeSDKLocked()
+			a.changed()
+		}
+	}()
+}
+
+func openSDKBridge(dir string) (*sdkBridge, error) {
+	path, err := sdkEndpoint(dir, true)
+	if err != nil {
+		return nil, err
+	}
+	// Only the desktop holding this lock can retire a socket left by a crash.
+	lock, err := lockDecisions(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if err := os.Remove(path); err != nil {
+			lock.Close()
+			return nil, err
+		}
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return &sdkBridge{listener: l, lock: lock}, nil
+}
+
+func sdkEndpoint(dir string, create bool) (string, error) {
+	path := filepath.Join(dir, "ipc")
+	if !privateSDKDirectory(path, create) {
+		return "", errIdentity
+	}
+	return filepath.Join(path, "sdk-v1"), nil
+}
+
+func (b *sdkBridge) serve(ctx context.Context, d *identity, worker, run string) {
+	slots := make(chan struct{}, 8)
+	for {
+		c, err := b.listener.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			c.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-slots }()
+			defer c.Close()
+			cancel := context.AfterFunc(ctx, func() { c.Close() })
+			defer cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			child := b.outbound(d, worker, run)
+			child.runSDKContext(ctx, c, c)
+		}()
+	}
+}
+
+// The SDK subprocess relays an isolated stream under the current OS account.
+// No network port, credential-store access, or alternative identity on error.
+func relaySDK(dir string, input io.Reader, output io.Writer) error {
+	path, err := sdkEndpoint(dir, false)
+	if err != nil {
+		return err
+	}
+	c, err := net.DialTimeout("unix", path, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	go func() {
+		io.Copy(c, input)
+		c.Close()
+	}()
+	_, err = io.Copy(output, c)
+	if errors.Is(err, net.ErrClosed) {
 		return nil
 	}
-	return loadRecord(r)
+	return err
+}
+
+func (a *agent) sdkLinkAllowed(name string, n *network) bool {
+	return a.sdkLinks == nil || (n != nil && a.sdkLinks[name] == n.networkKey(a.me.fingerprint))
+}
+
+// A caller shares the desktop certificate and discovery alias but has no
+// persistent storage path. It must ignore the local desktop's announcements.
+func (b *sdkBridge) outbound(d *identity, worker, run string) *agent {
+	child := newAgent(&identity{cert: d.cert, fingerprint: d.fingerprint}, worker)
+	child.run, child.caller = run, "sdk"
+	child.sdkLinks, child.known = b.links, b.pins
+	return child
 }

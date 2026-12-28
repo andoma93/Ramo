@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.22.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.26.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Read the cluster dashboard
 
@@ -15,7 +15,7 @@ The preview uses synthetic sessions. **Borrowed** capacity comes from other comp
 
 The workload counts indicate active grants. Hardware labels show capabilities. Ramo does not infer a CPU or GPU utilization percentage from those counts. A route without measurements displays no speed until a supported data connection has been measured. A nearby computer contributes no capacity until it approves a request.
 
-An SDK caller owns its own agent and permissions. Its sessions appear on a participating desktop provider, outside the requester's desktop agent. To inspect the [local API](sdk/API.md) process use its authenticated `GET /v1/cluster` endpoint.
+Integrated SDK callers use the desktop fingerprint but have independent sessions. These appear on the provider. The requester's dashboard shows its own desktop sessions. To inspect the [local API](sdk/API.md) process use its authenticated `GET /v1/cluster` endpoint.
 
 ## Choose a limit
 
@@ -67,7 +67,11 @@ On the requester, **Stay connected if trusted** is on by default in the desktop 
 
 Only one saved rule applies to each verified requester identity. A new approval from Pending is saved when the worker is ready. Both saved modes survive relaunch until revoked. When a trusted computer reconnects, the app verifies the certificate and checks the current quota and available memory. A request over budget fails without asking you to repeat trust. Reduced terms still need acceptance. A new device identity requires fresh verification. An interface name alone cannot identify a trusted Wi-Fi network.
 
-The desktop and Ramo tools have different fingerprints. On the first request from **each** stable identity, verify it and choose **Trusted** on the provider if you want repeated access. **Once** cannot be reused. A one-time caller cannot save access on matching 0.22.0 builds. Peer commands now reuse the SDK identity. For Python use `Client(persistent=True, reconnect=True)`. The SDK identity lives in the OS credential store. Other programs under the same OS account can use it. Do not grant ongoing access to that identity on a shared or untrusted account. Private keys never enter discovery, the source repository or a release package.
+### SDK and benchmark access
+
+The desktop and integrated tools use the same certificate. If the provider already trusts the requester, no second approval is needed for benchmarks. Pair new devices through the desktop apps first. **Once** remains a single grant and limited rules still apply. The provider can revoke trust once to stop incoming access for that fingerprint.
+
+On the requester, enable **SDK & benchmarks** in **Fingerprint & devices** or **Devices**. Keep Ramo open with **Browse nearby** enabled on the selected links. Programs running under this OS account can then request grants as the computer from paired devices. Turn the switch off to close SDK connections without removing device trust. For Python use `Client(persistent=True, reconnect=True)`. For one-time requests use `--temporary`. Older versions used a separate SDK certificate. Review and revoke unwanted legacy grants separately. See [SDK setup](sdk/README.md#use-one-computer-identity).
 
 ## Use a compatible GPU
 

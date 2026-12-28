@@ -227,6 +227,19 @@ class ServerCacheOptions(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         _input(data | {key: value}, chat, True)
 
+    @patch("ramo.server.LocalModel")
+    @patch("ramo.server.Runtime")
+    @patch("ramo.server.Client", side_effect=RamoError("No matching agent"))
+    def test_delegation_uses_integrated_identity_only_for_peer_requests(self, client, runtime, model):
+        options = ["--stream-experts", "--resident-layers", "10", "--auto-stage", "1",
+                   "--link", "test", "--share-weights", "--share-activations"]
+        for extra, stable in (([], True), (["--temporary"], False)):
+            client.reset_mock()
+            with patch.object(self, "base", ["ramo", *extra, *self.base[1:]]):
+                self.run_cli(options, 1)
+            client.assert_called_once_with(None, persistent=stable, reconnect=stable)
+        runtime.return_value.__enter__.return_value.run.assert_not_called()
+
     @patch("ramo.server.Runtime")
     @patch("ramo.server.Client")
     @patch("ramo.server.LocalModel")

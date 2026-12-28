@@ -181,6 +181,7 @@ private struct TrustScope: View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Automatic access to all current Ramo workloads", systemImage: "checkmark.shield")
                 .fontWeight(.semibold).foregroundStyle(.tint)
+            Text("Trust covers the app and any SDK tools or benchmarks using this fingerprint on the requester’s account.")
             Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
             Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
             Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
@@ -281,7 +282,6 @@ struct SessionCard: View {
     @State private var approval = ApprovalChoice.once
     @State private var trustConfirmed = false
     @State private var editingStageLimit = false
-    @State private var repetitions = 3
     @State private var goal = ScheduleGoal.speed
     @State private var draft: String
     @State private var unit = MemoryUnit.mib
@@ -298,6 +298,10 @@ struct SessionCard: View {
     private var pending: Bool { incoming && session.state == "pending" }
     private var verify: Bool { !incoming && session.state == "verify" && !model.submitted(session) }
     private var granted: Bool { session.granted }
+    var repetitions: Binding<Int> {
+        Binding(get: { model.benchmarkRepetitions(for: session) },
+                set: { model.setBenchmarkRepetitions($0, for: session) })
+    }
     private var savedAccess: DeviceAccess? {
         model.savedPermissions.first { $0.fingerprint == session.fingerprint }?.access
     }
@@ -432,7 +436,8 @@ struct SessionCard: View {
                     }
                 } else if !incoming && session.workload == .moe {
                     scheduler
-                    Stepper("Benchmark repetitions · \(repetitions)", value: $repetitions, in: 1...20)
+                    Stepper("Benchmark repetitions · \(repetitions.wrappedValue)", value: repetitions,
+                            in: DiscoveryModel.repetitionRange)
                         .monospacedDigit()
                 }
                 if !session.result.isEmpty {
@@ -671,7 +676,7 @@ struct SessionCard: View {
                 Button(incoming ? "Stop sharing" : "Stop borrowing") { model.close(session) }
                 if !incoming && session.workload.desktopRequestable {
                     Button(session.workload == .moe ? "Run benchmark" : "Test memory") {
-                        model.test(session, repetitions: repetitions)
+                        model.test(session)
                     }
                     .buttonStyle(.borderedProminent).disabled(session.state != "active")
                     .help(session.workload == .moe ? "Run the built-in CPU benchmark" :
@@ -708,15 +713,19 @@ struct SessionCard: View {
 struct DevicesSheet: View {
     @ObservedObject var model: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
-    @State private var candidate: DeviceInfo?
-    @State private var trustFailed = false
+    private enum Review {
+        case trust(DeviceInfo)
+        case sdk(String)
+    }
+    @State private var review: Review?
+    @State private var reviewFailed = false
 
     var body: some View {
         Group {
-            if let device = candidate {
-                trustReview(device)
-            } else {
-                devices
+            switch review {
+            case .trust(let device): trustReview(device)
+            case .sdk(let fingerprint): sdkReview(fingerprint)
+            case nil: devices
             }
         }
         .padding(24).frame(width: 520)
@@ -729,26 +738,93 @@ struct DevicesSheet: View {
             TrustScope()
             Text("This replaces any existing permission for future requests. Verify the full fingerprint before continuing.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let error = model.accessError {
-                Text(error).foregroundStyle(.orange)
-            } else if !model.canTrust(device) {
-                Text("This device or its permissions changed. Go back and review the current list.")
-                    .foregroundStyle(.orange)
-            } else if trustFailed {
-                Text("Unlock this Mac and bring the Ramo window to the front to continue.")
-                    .foregroundStyle(.orange)
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel") { candidate = nil }.keyboardShortcut(.cancelAction)
-                Button("Trust until revoked") {
-                    if model.trust(device) { candidate = nil }
-                    else { trustFailed = true }
-                }
-                .buttonStyle(.borderedProminent).disabled(!model.canTrust(device))
+            reviewActions("Trust until revoked", available: model.canTrust(device)) {
+                model.trust(device)
             }
         }
+    }
+
+    private func sdkReview(_ fingerprint: String) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Enable SDK & benchmarks?").font(.system(.title2, design: .rounded).bold())
+            Fingerprint(title: "This Mac", value: fingerprint)
+            Text("Any program running under your macOS account can ask paired computers for memory or compute as this Mac.")
+                .fontWeight(.medium)
+            Text("Each provider enforces its own limits and may approve requests automatically if it trusts this fingerprint.")
+            Text("Programs cannot approve incoming requests, join your app sessions or receive your private key through the SDK.")
+            Text("Access works while Ramo is open with Browse nearby on, using only the networks you select. This setting survives restarts.")
+            Text("Turning this off ends integrated SDK sessions and keeps your paired devices and permissions.")
+                .foregroundStyle(.secondary)
+            reviewActions("Enable SDK & benchmarks", available: model.canSetSDK(true, fingerprint: fingerprint)) {
+                model.setSDK(true, fingerprint: fingerprint)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func reviewActions(_ title: String, available: Bool, submit: @escaping () -> Bool) -> some View {
+        if let error = model.accessError {
+            Text(error).foregroundStyle(.orange)
+        } else if !available {
+            Text("This device or its permissions changed. Go back and review the current list.")
+                .foregroundStyle(.orange)
+        } else if reviewFailed {
+            Text("Unlock this Mac and bring the Ramo window to the front to continue.")
+                .foregroundStyle(.orange)
+        }
+        Divider()
+        HStack {
+            Spacer()
+            Button("Cancel") { review = nil }.keyboardShortcut(.cancelAction)
+            Button(title) {
+                if submit() { review = nil }
+                else { reviewFailed = true }
+            }
+            .buttonStyle(.borderedProminent).disabled(!available)
+        }
+    }
+
+    var sdkStatus: String {
+        guard let snapshot = model.snapshot, snapshot.persistent else {
+            return "A saved Ramo identity is required."
+        }
+        guard let enabled = snapshot.sdkEnabled else {
+            return "SDK integration is unavailable with this agent."
+        }
+        if !enabled {
+            return "Off. Enable to use this Mac’s fingerprint in local tools. Built-in tests still work."
+        }
+        if model.configuring { return "Updating SDK access for the selected networks…" }
+        if snapshot.sdkActive == true {
+            return "Active. Turn off to end SDK sessions and keep paired devices."
+        }
+        if model.browsing && !model.enabled.isEmpty {
+            return "Paused. Check your saved settings and close any other copy of Ramo."
+        }
+        return "Paused. Keep Ramo open with Browse nearby on and a network selected."
+    }
+
+    private var sdkControls: some View {
+        let fingerprint = model.snapshot?.fingerprint ?? ""
+        let enabled = model.snapshot?.sdkEnabled == true
+        return HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("SDK & benchmarks").fontWeight(.medium)
+                Text(sdkStatus).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle("SDK & benchmarks", isOn: Binding(get: { enabled }, set: { next in
+                if next {
+                    reviewFailed = false
+                    review = .sdk(fingerprint)
+                } else {
+                    model.setSDK(false, fingerprint: fingerprint)
+                }
+            }))
+            .toggleStyle(.switch).labelsHidden().accessibilityHint(Text(sdkStatus))
+            .disabled(!model.canSetSDK(!enabled, fingerprint: fingerprint))
+        }
+        .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var devices: some View {
@@ -763,8 +839,9 @@ struct DevicesSheet: View {
                 Button("Retry saving") { model.retryAccess() }
             }
             Fingerprint(title: model.alias, value: model.snapshot?.fingerprint ?? "")
-            Text("Compare every group on the other screen. The desktop app and Ramo tools have separate fingerprints. Trust applies only to the one you choose.")
+            Text("Compare every group on the other screen. Trust applies only to the matching fingerprint.")
                 .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+            sdkControls
             Divider()
             if let devices = model.snapshot?.known, !devices.isEmpty {
                 ScrollView {
@@ -780,8 +857,8 @@ struct DevicesSheet: View {
                             HStack {
                                 if !device.blocked && !device.trusted {
                                     Button("Trust…") {
-                                        trustFailed = false
-                                        candidate = device
+                                        reviewFailed = false
+                                        review = .trust(device)
                                     }
                                     .disabled(!model.canTrust(device))
                                     .help("Review permanent access for this computer")

@@ -19,7 +19,7 @@ _MAX_REPLY = 1048576
 _IDLE_SECONDS = 150
 
 
-def _cache_stats(model, budget_mib, asynchronous):
+def _cache_stats(model, budget_mib, can_split):
     # Keep only counters the desktop understands.
     read = getattr(model, "expert_cache_stats", None)
     stats = read() if callable(read) else None
@@ -27,7 +27,7 @@ def _cache_stats(model, budget_mib, asynchronous):
     if (type(stats) is not dict
             or any(type(stats.get(key)) is not int or not 0 <= stats[key] <= sys.maxsize for key in fields)
             or stats["peak_bytes"] > budget_mib * 1024**2
-            or (not asynchronous and stats["overlap_batches"])):
+            or (not can_split and stats["overlap_batches"])):
         raise ValueError("Missing or invalid expert cache measurements.")
     return {key: stats[key] for key in fields}
 
@@ -87,7 +87,8 @@ def _generate(model, request, options, *, session=False):
         if len(times) > 1:
             gaps = sorted((b - a) * 1000 for a, b in zip(times, times[1:]))
             result["gap_p95_ms"] = gaps[math.ceil(0.95 * len(gaps)) - 1]
-        result["expert_cache"] = _cache_stats(model, options["expert_cache_mib"], options["async_experts"])
+        can_split = options["async_experts"] and options.get("split_min") != 8
+        result["expert_cache"] = _cache_stats(model, options["expert_cache_mib"], can_split)
         if options.get("adaptive_cache"):
             active = getattr(model, "active_cache_mib", None)
             if type(active) is not int or not 32 <= active <= options["expert_cache_mib"]:

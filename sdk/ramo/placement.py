@@ -1,10 +1,106 @@
-"""One-shot placement of a contiguous Qwen3 stage within an existing grant."""
+"""One-shot placement checks for Qwen3 within an existing grant."""
 
 from dataclasses import dataclass, replace
 import math
 
 from ._expert_wire import STAGE_GRANTS, StageLayout
 from .client import CHUNK, MAX_GRANT_MIB, MIB, Lease, RamoError, ProtocolError, _count, _integer
+
+
+@dataclass(frozen=True)
+class IndependentPlacement:
+    """Full resident Qwen3-30B-A3B replica, with one active sequence."""
+
+    context: int
+    weight_bytes: int
+    kv_bytes: int
+    workspace_bytes: int | None
+    cache_bytes: int
+    required_mib: int
+    grant_mib: int
+    free_grant_mib: int | None
+    provider_total_mib: int | None
+    provider_budget_mib: int | None
+    capacity_ok: bool
+    blockers: tuple[str, ...]
+    reason: str
+    # No current grant authorizes standalone Qwen3 generation.
+    supported: bool = False
+    remote: bool = False
+
+
+def plan_independent(lease: Lease, *, context=2048, workspace_bytes=None, cache_bytes=0,
+                     provider_budget_mib=None) -> IndependentPlacement:
+    """Check capacity without requesting a grant, attaching a helper or sending data.
+
+    The fixed layout uses affine 4-bit weights (group size 64) and BF16 KV.
+    Supply measured peak workspace and additional cache bytes, excluding the
+    weights and KV already counted. Without workspace, required_mib is a floor.
+    provider_budget_mib is sustainable headroom after the provider's reserve
+    measured for this grant. Neither the rounded profile nor the requester's
+    budget is a substitute. Even a capacity fit grants no execution rights.
+    """
+    if not isinstance(lease, Lease):
+        raise ValueError("Provide a Ramo lease.")
+    _integer(context, 32, 8192)
+    if workspace_bytes is not None and (type(workspace_bytes) is not int or workspace_bytes <= 0):
+        raise ValueError("Provide a positive measured workspace size in bytes.")
+    if type(cache_bytes) is not int or cache_bytes < 0:
+        raise ValueError("Provide nonnegative additional cache bytes.")
+    if provider_budget_mib is not None:
+        _integer(provider_budget_mib, 0, MAX_GRANT_MIB)
+
+    # Untied embedding and output tables each have one BF16 scale and bias
+    # per group of 64 values. The last norm is a single BF16 vector.
+    layers, width = 48, StageLayout.width
+    table = 151_936 * (width // 2 + width // 64 * 4)
+    weights = layers * StageLayout(1).bank_bytes + 2 * table + width * 2
+    # The pinned MLX LM cache grows in 256-token increments. Each layer
+    # stores keys and values for four heads of 128 BF16 elements each.
+    slots = (context + 255) // 256 * 256
+    kv = layers * slots * 2 * 4 * 128 * 2
+    required = (weights + kv + (workspace_bytes or 0) + cache_bytes + MIB - 1) // MIB
+    grant = lease.terms.mib
+    blockers = []
+    total = free = None
+    try:
+        reported = lease.hardware.get("totalMiB")
+        status = lease.status()
+        used = _count(status.get("used"))
+        seconds = _count(status.get("remaining"))
+        if (used > grant * MIB or seconds > lease.terms.seconds
+                or status["unlimited"] and (not status["trusted"] or seconds)
+                or reported is not None and (reported % 1024 or reported > 1 << 30)):
+            raise ProtocolError("Invalid grant or provider profile.")
+        if not status["unlimited"] and not seconds:
+            blockers.append("The approved session has expired.")
+        else:
+            total = reported or None
+            free = (grant * MIB - used) // MIB
+            if free < required:
+                blockers.append(f"The replica needs at least {required} MiB. "
+                                f"The grant has {free} MiB free of {grant} MiB.")
+            if used:
+                blockers.append("The grant is already occupied.")
+    except (ProtocolError, KeyError):
+        blockers.append("The agent returned inconsistent grant or provider measurements.")
+    except RamoError:
+        blockers.append("The approved session is unavailable.")
+
+    # Provider profiles round down to whole GiB.
+    if provider_budget_mib is None:
+        blockers.append("The provider's sustainable memory budget is unknown.")
+    elif total and provider_budget_mib >= total + 1024:
+        blockers.append("The measured budget exceeds the provider's rounded hardware profile.")
+    elif provider_budget_mib < required:
+        blockers.append(f"The provider budget of {provider_budget_mib} MiB is below the {required} MiB minimum.")
+    if workspace_bytes is None:
+        blockers.append("Peak workspace has not been measured.")
+    capacity_ok = not blockers
+    blockers.append("Current grants do not support standalone Qwen3 generation.")
+    return IndependentPlacement(context, weights, kv, workspace_bytes, cache_bytes, required,
+                                grant, free, total, provider_budget_mib, capacity_ok, tuple(blockers),
+                                "Keep independent requests local. " + blockers[0])
 
 
 @dataclass(frozen=True)

@@ -186,7 +186,7 @@ def main(argv=None):
     parser.add_argument("--agent")
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument("--persistent", action="store_true", default=True,
-                          help="Use the stable SDK identity shared by this OS account (default)")
+                          help="Use this computer's paired Ramo identity (default)")
     identity.add_argument("--temporary", action="store_false", dest="persistent",
                           help="Use a one-time identity without saved trust")
     duration = parser.add_mutually_exclusive_group()
@@ -221,7 +221,7 @@ def main(argv=None):
             raise ValueError("Choose a new report file.")
         count = args.stage_layers or args.auto_stage
         if args.persistent:
-            print("Using the stable Ramo tools identity shared by this OS account. Use --temporary for one-time access.")
+            print("Using this computer's Ramo identity. Keep Ramo open. Use --temporary for one-time access.")
         if count:
             print(f"Sharing up to {count} full decoder layers and hidden states with a trusted provider. "
                   f"Inputs can reveal tokens. The provider holds KV state. Requesting {_terms(count).mib} MiB.")

@@ -18,7 +18,7 @@ from ._adaptive import AdaptiveBudget, MIB, check_pressure
 from ._expert_wire import LAYOUTS, MAX_ROWS, STAGE_CONTEXT, STAGE_GRANTS, stage_tensors
 from ._macos_io import snapshot
 from ._read_ahead import ReadAhead, map_weights
-from ._resident import GlobalExpertCache, prefill_priority, validate_cache
+from ._resident import GlobalExpertCache, prefill_priority, read_plan, validate_cache
 
 
 class MLXBackend:
@@ -132,9 +132,11 @@ class MLXBackend:
                     raise ValueError("Unsupported Metal expert layout.")
 
     def accelerate(self, *, mapped_layers=0, native=False, reserve_round=False, prefill_guard=False,
-                   packed_experts=None, dynamic_reserve=False, direct_groups=0):
+                   packed_experts=None, dynamic_reserve=False, direct_groups=0,
+                   readers=1, split_min=1, cost_aware=False, read_policy="rows", hint_window=0):
         """Configure a lossless combination of local expert storage and admission options."""
-        from .model import _streaming_minimum
+        from .model import _streaming_minimum, _validate_reads
+        _validate_reads(native, self._asynchronous, readers, split_min, cost_aware, read_policy, hint_window)
         minimum = _streaming_minimum(mapped_layers, direct_groups, packed_experts, reserve_round, dynamic_reserve)
         self.experimental_decode()
         if (any(type(v) is not bool for v in (native, reserve_round, prefill_guard, dynamic_reserve))
@@ -147,7 +149,9 @@ class MLXBackend:
             self._packed = Packed(packed_experts, self._path, self._advice)
         self._install_layout(mapped=mapped_layers, native=native, packed=self._packed,
                              reserve_round=reserve_round, prefill_guard=prefill_guard,
-                             dynamic_reserve=dynamic_reserve, direct_groups=direct_groups)
+                             dynamic_reserve=dynamic_reserve, direct_groups=direct_groups,
+                             readers=readers, split_min=split_min, cost_aware=cost_aware, read_policy=read_policy,
+                             hint_window=hint_window)
 
     def mixed_decode(self, path):
         """Use the original hot experts and a local validated lower-bit sidecar."""
@@ -578,6 +582,7 @@ class _ExpertPool:
                                        adaptive=adaptive)
         self.layout = [f[3:6] for f in bank.fields]
         self.buffers, self.tensors = [], []
+        self.split_routes = {}
         self.pending = None
         for n, shape, dtype in self.layout:
             data = np.zeros((self.cache.slots, n), dtype=np.uint8)
@@ -600,6 +605,7 @@ class _ExpertPool:
         self.drain()
         self.buffers.clear()
         self.tensors.clear()
+        self.split_routes.clear()
 
 
 class _CachedExperts(_MappedExperts):
@@ -640,11 +646,24 @@ class _CachedExperts(_MappedExperts):
     def _read(self, fresh):
         # No MLX calls on the reader. These slots are disjoint from all hits.
         packed = self.packed_span
-        if self.advice:
-            self.advice.submit([packed] if packed else self.spans, fresh)
+        cache = self.pool.cache
+        profile = cache.profile
+        advised, recent = fresh, 0
+        if cache.recent_reads is not None:
+            advised, recent = cache.recent_reads.select(self.layer, fresh)
+        if profile is not None:
+            profile.batch(len(fresh), recent, len(advised))
+        if self.advice and advised:
+            spans = [packed] if packed else self.spans
+            if profile is None:
+                self.advice.submit(spans, advised)
+            else:
+                profile.time("advice", self.advice.submit, spans, advised)
         if self.native is not None:
-            self.native.read(fresh)
-            return
+            readers, projections = read_plan(cache.readers, cache.read_policy, len(fresh))
+            if profile is not None:
+                return profile.time("copy", self.native.read, fresh, readers, cache.cost_aware, projections)
+            return self.native.read(fresh, readers, cache.cost_aware, projections)
         if packed:
             data, base, size = packed
             for i, slot in fresh.items():
@@ -703,13 +722,30 @@ class _CachedExperts(_MappedExperts):
 
         def dispatch(hits):
             nonlocal split
-            hot, cold = [], []
-            for pos, i in enumerate(route):
-                (hot if i in hits else cold).append(pos)
+            # Only the hit mask determines the merge order. Cache up to
+            # 254 mixed eight-way masks, never slots, activations or weights.
+            mask = tuple(i in hits for i in route)
+            routes = self.pool.split_routes if len(mask) == 8 else None
+            plan = routes.get(mask) if routes is not None else None
+            if plan is None:
+                hot, cold = [], []
+                for pos, hit in enumerate(mask):
+                    (hot if hit else cold).append(pos)
+                order = [0] * len(mask)
+                for index, position in enumerate(hot + cold):
+                    order[position] = index
+                plan = hot, cold, mx.array(order, dtype=mx.int32)
+                if routes is not None:
+                    routes[mask] = plan
+            hot, cold, order = plan
             result = partial(hits, hot)
             self.pool.pending = result
-            mx.async_eval(result)
-            split = result, hot, cold
+            profile = self.pool.cache.profile
+            if profile is None:
+                mx.async_eval(result)
+            else:
+                profile.time("submit", mx.async_eval, result)
+            split = result, cold, order
 
         # Preserve SwitchGLU's sorted prefill. Only split a single routing row.
         if single and self.predictor is not None:
@@ -730,10 +766,9 @@ class _CachedExperts(_MappedExperts):
                 mapping = lookup[slots]
             output = self._run(x, mapping)
         else:
-            result, hot, cold = split
+            result, cold, order = split
             outputs = mx.concatenate([result, partial(records, cold)], axis=-2)
-            order = np.argsort(hot + cold)
-            output = mx.take(outputs, mx.array(order, dtype=mx.int32), axis=-2)
+            output = mx.take(outputs, order, axis=-2)
         self.pool.pending = output
         return output
 
@@ -807,6 +842,10 @@ class _RemoteMLP:
                             for name, key, _, _ in layout.tensors()))
 
     def __call__(self, x):
+        return self.decode(x.shape, [self.evaluate(*request) for request in self.encode(x)])
+
+    def encode(self, x):
+        """Materialize immutable request bytes on the MLX owner thread."""
         if x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != self.layout.width or x.dtype != mx.bfloat16:
             raise ValueError("Expected a BF16 sequence.")
         k = self.layout.top
@@ -819,10 +858,12 @@ class _RemoteMLP:
         inputs = np.asarray(x.view(mx.uint16))[0]
         slots = np.asarray(ids.astype(mx.uint8))[0]
         weights = np.asarray(scores.view(mx.uint16))[0]
-        results = []
         for offset in range(0, x.shape[1], MAX_ROWS):
             section = slice(offset, offset + MAX_ROWS)
             data = inputs[section].tobytes() + slots[section].tobytes() + weights[section].tobytes()
             rows = len(inputs[section])
-            results.append(self.evaluate(rows, data, rows * self.layout.width * 2))
-        return mx.array(np.frombuffer(b"".join(results), dtype=np.uint16)).view(mx.bfloat16).reshape(x.shape)
+            yield rows, data, rows * self.layout.width * 2
+
+    @staticmethod
+    def decode(shape, results):
+        return mx.array(np.frombuffer(b"".join(results), dtype=np.uint16)).view(mx.bfloat16).reshape(shape)

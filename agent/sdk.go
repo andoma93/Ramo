@@ -12,8 +12,8 @@ import (
 	"github.com/andoma93/Ramo/agent/inference"
 )
 
-// One private process per caller, with its own ephemeral key and lease table.
-// There is no local endpoint, shared token or operation to attach to a grant.
+// Each caller has a private command stream and an independent lease table.
+// No operation can attach to a desktop session or approve an incoming request.
 type query struct {
 	command
 	Providers []string `json:"providers,omitempty"`
@@ -39,7 +39,10 @@ type reply struct {
 }
 
 func (a *agent) runSDK(input io.Reader, output io.Writer) {
-	ctx, stop := context.WithCancel(context.Background())
+	a.runSDKContext(context.Background(), input, output)
+}
+func (a *agent) runSDKContext(parent context.Context, input io.Reader, output io.Writer) {
+	ctx, stop := context.WithCancel(parent)
 	defer stop()
 	defer a.action(command{Op: "reset"})
 	commands := make(chan query, 1)
@@ -107,7 +110,7 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.Remember || c.Trust || c.Op == "trust" || c.SaveSettings || c.Op == "restore" {
+	if c.SDKEnabled != nil || c.Op == "setSDK" || c.Remember || c.Trust || c.Op == "trust" || c.SaveSettings || c.Op == "restore" {
 		return errWorkload
 	}
 	switch c.Op {

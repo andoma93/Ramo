@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.22.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
+> **Developer preview 0.26.0 · protocol v3.** Use matching versions for the Mac model screen and SDK. Ramo 0.3.x uses v2 and cannot join. Test on a trusted LAN with generated data. The protocol still needs independent review and broader multi-computer testing. Ramo provides temporary application storage. Other programs see the same system RAM as before.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -42,7 +42,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 ## Mac app
 
-1. On each Apple silicon Mac running macOS 14 or later, download the [0.22.0 DMG](https://github.com/andoma93/Ramo/releases/download/v0.22.0/Ramo-0.22.0-arm64.dmg) or [build from source](#build-on-a-mac).
+1. On each Apple silicon Mac running macOS 14 or later, [build the matching app from source](#build-on-a-mac) or get the matching DMG from [Releases](https://github.com/andoma93/Ramo/releases). The integrated SDK requires a requester running 0.23.0 or later.
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
 3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all & disconnect** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
@@ -127,21 +127,21 @@ Notifications are local. On macOS, **Review** opens the current request and **De
 
 Keep the first lease open and request another computer from **Nearby**. If the first grants 256 MiB and the second offers 128 MiB, accepting the offer gives 384 MiB across two leases. Each block must fit on its own provider. The requester decides where to allocate data. Ramo never moves a block to another provider automatically.
 
-The [Python CLI](sdk/README.md) can keep both blocks open for a read-back check. From the repository root, with a matching agent installed or built in `dist`, run the following using Python 3.10 or later.
+The [Python CLI](sdk/README.md) can keep both blocks open for a read-back check. First [enable SDK & benchmarks and pair the providers](sdk/README.md#use-one-computer-identity). Keep the requester app open and run these commands from the repository root with Python 3.10 or later.
 
 ```sh
 cd sdk
-python3 -m ramo info
+python3 -m ramo --persistent info
 python3 -m ramo demo --providers 2 --mib 256 --partial --hold
 ```
 
-Select a trusted interface, choose two providers and compare the full fingerprints on both screens for each request. At the repeat prompt, revoke the second grant on its provider and answer `yes`. The first 1 MiB test block should remain readable. The remaining grant is 256 MiB. Omit `--partial` to close the batch if any initial request fails.
+Select a trusted interface, choose two providers and compare the full fingerprints on both screens whenever prompted. At the repeat prompt, revoke the second grant on its provider and answer `yes`. The first 1 MiB test block should remain readable. The remaining grant is 256 MiB. Omit `--partial` to close the batch if any initial request fails.
 
 ### Try the CPU benchmark
 
-On a Mac choose **Request… → CPU benchmark**. Grant at least 16 MiB and approve the model and CPU use separately on both computers. Enable **Allow adaptive placement** on both sides only if you want to test expert moves. Complete the same identity and approval flow, then choose **Run benchmark**. The Linux and Windows [controls](desktop/README.md) use the same protocol.
+On a Mac choose **Request… → CPU benchmark**. Request at least 16 MiB and select CPU and model use. The provider reviews the request unless a saved rule covers it. Enable **Allow adaptive placement** to test expert moves with an eligible provider. In the granted session, select 1–20 repetitions and choose **Run benchmark**. Each repetition replays the same 24 test prefixes. The result shows the number completed. The Linux and Windows [controls](desktop/README.md) use the same protocol.
 
-From `sdk`, run a local prediction or a direct two-computer experiment.
+From `sdk`, run a local prediction or a direct two-computer experiment. For the latter, [enable the integrated SDK](sdk/README.md#use-one-computer-identity) first.
 
 ```sh
 python3 -m ramo local 1 2 3
@@ -183,13 +183,15 @@ Coordinator  <------ local discovery ------>  Provider agent
 | Desktop app | Discovery list, requests, notifications, and stop controls | SwiftUI on macOS and Tk on Linux and Windows |
 | Shared core | Device records, permissions, quotas, protocol, and connection policy | Go agent and Rust memory store |
 | Platform adapters | Network interfaces, discovery, credentials, notifications, and memory pressure | Native OS APIs behind narrow interfaces |
-| Local bridge | Let a local app request an approved operation | Private pipes to a dedicated desktop or SDK agent |
+| Local bridge | Let a local app request an approved operation | Private desktop pipes and an optional account-local SDK socket |
 | Memory store | Hold temporary blocks owned by one session | Bounded in-memory allocations in a separate worker |
 | Compute adapter | Run a named operation on data already held by a provider | A supervised Go child running Ramo Mini MoE v1 on CPU |
 
-Only offering peers open a listener for incoming requests. The desktop app owns the consent UI. Disabling offers withdraws the announcement. Applying changed settings stops all sessions in that app. Either owner can end an individual grant at any time.
+Only offering peers listen for incoming network requests. The desktop app owns the consent UI. Disabling offers withdraws the announcement. Applying changed settings stops all sessions in that app. Either owner can end an individual grant at any time.
 
-Each Python client starts an outbound-only agent with private pipes and a temporary identity by default. Ramo peer commands use a separate stable SDK identity by default. Use `--temporary` for a one-time caller. It can neither attach to an existing desktop grant nor approve incoming requests. No private device keys cross the SDK boundary. The provider verifies a fingerprint and workload. The protocol does not attest the calling application's identity.
+The desktop app and integrated SDK use **one computer fingerprint per OS account**. Pair once in the desktop apps. On the requester, enable **SDK & benchmarks** under **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. Keep Ramo open with **Browse nearby** on and select only the networks you intend to use. The provider can reuse its existing desktop trust, including for Qwen3. A one-time or limited approval keeps its original scope.
+
+While enabled, other programs under your OS account can request resources from paired computers. They get isolated sessions and cannot use the SDK to approve requests, edit pairings or obtain the private key. Turning this off ends integrated sessions and preserves computer trust. Peer commands use this mode by default. Python callers opt in with `Client(persistent=True, reconnect=True)`. See [SDK setup and upgrades](sdk/README.md#use-one-computer-identity).
 
 ### Platform choices
 
@@ -251,7 +253,7 @@ The provider enforces the agreed duration. A lost session cannot be resumed. A s
 ### Trust and privacy
 
 - Use a maintained [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) implementation. Keep the first contact restricted to pairing and review. For the prototype, compare the full certificate fingerprints on the two screens in both directions. Store verified public identities locally and require mutual authentication for data transfers. Have the pairing design reviewed before release.
-- Generate each desktop identity locally. Store private material in the OS credential store. Python `Client()` defaults to a temporary identity. Commands that request peer resources reuse the OS account’s separate SDK identity unless the operator chooses `--temporary`. If protected storage is unavailable, disable remembered pairing. Forgetting a device revokes its active leases and removes the saved identity.
+- Store the desktop identity in the OS credential store. If protected storage is unavailable, disable remembered pairing and the integrated SDK. Python `Client()` and the explicit CLI `--temporary` option use fresh one-time identities. Forgetting a device ends its active leases and removes the pairing.
 - Treat providers as trusted with the data they receive. Transport encryption protects traffic in transit. A provider with control of its machine may inspect data in use. Explain this before sending model data or prompts. Revocation cannot retract bytes already delivered.
 - Keep diagnostics local and opt-in. Exclude prompts, payloads, keys, device names, network addresses, and file locations from exported logs. Use synthetic data for public reports.
 
@@ -271,7 +273,7 @@ The preview enforces a payload quota per storage worker. It does not combine RAM
 
 ### Python SDK
 
-See the [API guide](sdk/README.md) and [runnable example](sdk/sample.py). The client verifies every new provider through a callback. Reduced terms need a second decision. After approval, an application can use the following code with a memory lease.
+See the [API guide](sdk/README.md) and [runnable example](sdk/sample.py). The SDK can skip the verification callback when reconnecting with a paired certificate and current provider trust. Reduced terms still need a separate decision. After approval, an application can use the following code with a memory lease.
 
 ```python
 data = bytes(range(256)) * 16
@@ -427,7 +429,7 @@ The [selection rule](agent/inference/benchmark.go) requires at least ten timed t
 
 ### Step 18 — Authorize a peer until revoked
 
-- [x] Keep one-time approval as the default. Save a separate local rule for a verified identity, interface, workload, permissions, memory and maximum session duration. Support a separate stable SDK identity.
+- [x] Keep one-time approval as the default. Save a separate local rule for a verified identity, interface, workload, permissions, memory and maximum session duration. Use the desktop identity for integrated clients.
 - [x] Stop active access on revocation and test a fresh request after restarting the provider. Keep offering off on first launch and recheck memory before every new session.
 
 ### Step 19 — Support larger grants under pressure
@@ -601,18 +603,51 @@ The [decode guide](DECODE.md) covers the optional dynamic reserve and direct gro
 
 On the [M5 test host](DECODE.md#m5-measurements), dynamic reservation raised the minimum from 15.54 to 16.17 tokens/s on 24 short answers at 6,000 MiB. Aggregate decode moved from 23.40 to 23.45. No configuration reached 35 on any of the 228 changing-prompt replies. Six of 12 immediate repeats did so in a separate profiling run.
 
-### Discovery and trust before the next physical test
+### Discovery and computer trust
 
 - [x] Display the Ramo version, platform, OS release, protocol and compatibility on discovered routes. Keep trust out of DNS-SD.
 - [x] Reuse verified trust across desktop restarts and repeated SDK trials. Distinguish temporary callers and enforce revocation.
+- [x] Use the desktop fingerprint for the SDK and benchmarks. Enforce the selected networks and existing pairings. End integrated sessions when disabled.
+- [x] Keep the repetition count across benchmark runs in the same session and report the completed count separately from the prefix count.
 - [x] Restore selected interfaces, browsing, offering and quota on relaunch. Save disabled states and keep safety pauses separate.
 - [ ] Repeat on two updated physical Macs after each app restarts, then disable sharing and check revocation.
 
 ### Step 35.7 — Reduce time spent waiting for cold rows
 
-- [ ] Compare one, two and four simultaneous page reads under the same memory limit. Track read amplification, CPU time and tail latency across both prompt sets.
-- [ ] Measure when splitting a layer between hits and misses is worth the extra Metal submissions. Compare a single dispatch with asynchronous overlap by number of misses.
-- [ ] Compare keeping costly rows against keeping frequently selected rows. Train any thresholds on the first schedule only, then freeze them and alternate run order on the held-out set.
+On the 24 GiB M5, [four readers with immediate overlap](READS.md) finished 22 of 24 short replies faster than one reader. Including prompt processing, throughput rose from **16.13 to 17.65 tokens/s**. Decode alone rose from **24.31 to 25.14 tokens/s** and used 12.26% more process CPU time. In the Mac local model window, choose **Streamlined Metal → Use M5 test settings** to try this configuration. It requires the updated native extension.
+
+- [x] Compare one, two and four simultaneous reads under the same memory limit. Track process reads relative to copied bytes, CPU time and tail latency across both prompt sets.
+- [x] Measure when splitting a layer between hits and misses is worth the extra Metal submissions. Compare a single dispatch with asynchronous overlap by number of misses.
+- [x] Compare keeping costly rows against keeping frequently selected rows. Select settings on the first schedule, freeze them and alternate run order on the held-out set.
+- [ ] Sustain 35 decode tokens/s on every changed prompt while preserving the original token IDs.
+
+### Step 35.8 — Shorten waits on individual misses
+
+The [latency and placement comparison](LATENCY.md) covers three local policies and three ways of sharing work with a trusted M2 Pro. At 5,120 MiB, parallel projections raised M5 decode from 23.85 to 24.01 tokens/s on 24 prompts. Limiting the M2 to prompt processing kept decode at 23.85 tokens/s but increased generation time by 2.9% before uploads. Keep the four-reader Rows preset for now.
+
+- [x] Compare one reader per expert with bounded parallel copies across the three projections of a single missing expert. Keep the same overall reader limit.
+- [x] Measure time waiting in the reader queue separately from read advice, row copies and Metal submission. Test dispatch overhead on already resident pages.
+- [x] Test whether backing off to fewer readers on small batches can keep the first-token gain while reducing CPU time and long token gaps. Repeat on changed prompts and longer replies with exact token checks.
+- [x] Compare a mapped bank, the first streamed bank and selective prompt processing on a trusted peer under the same local cache limit. Measure upload and exchange costs separately.
+- [ ] Reach 35 decode tokens/s on every changed prompt while preserving all token IDs.
+
+### Step 35.9 — Reduce the time an answer spends waiting for weights
+
+The [read and pipeline measurements](PARALLEL.md) show why **Skip repeat hints** defaults to **Off**. Filtering the last 4,096 loaded rows saved 53.8% of hint submissions at 5,120 MiB. Decode rose from 23.11 to 23.26 tokens/s on 24 short answers but fell from 27.59 to 25.55 on longer ones. Generating all answers took longer with the filter.
+
+- [x] Measure advice and copy times by miss count and reuse, including fresh pools and 128-token replies.
+- [x] Separate packing, exchange, provider IPC, transport estimate and conversion in a local timing fixture. Reuse one bank for two sets on the physical M2 Pro. Verify in-flight revocation with isolated identities.
+- [x] Compare prompt-only delegation and overlapping independent requests on both Macs. Check every answer, measure latency and throughput separately and keep the benchmark local when the measured transfer would cost more.
+- [ ] Measure the provider and transport components separately on the physical link with both agents upgraded. The installed v3 agents support ordinary bank evaluation only.
+- [ ] Sustain 35 decode tokens/s per changed prompt and outperform the matched M5 controls on two computers.
+
+With 4,096 MiB of local cache, the M5 finished 24 answers in 60.09 seconds. The fastest two-Mac run finished in 60.79 seconds after a 21.21-second upload over USB networking. Alternating independent answers hid 95.8% of exchange time but took 64.64 seconds before upload costs. The automatic benchmark selected local execution for both latency and throughput.
+
+### Step 35.10 — Test larger units of parallel work
+
+- [ ] Separate the cost of two active KV caches from expert eviction. Measure shared expert IDs, copies and page faults on the same pairs. Test grouping compatible rows in one local dispatch with an exact token check.
+- [ ] Compare independent request placement with splitting one bank per token. Measure the provider's sustainable model capacity first. Keep weights in the approved session, include startup and release them on closure or revocation.
+- [ ] Repeat the strongest local and distributed controls in reverse order at the same active budget. Use updated agents for the timing breakdown and test a verified Thunderbolt IP route separately from USB. Require gains on both prompt sets and report the slowest reply.
 
 ### Step 36 — Evaluate placement on physical computers
 

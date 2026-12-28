@@ -22,8 +22,7 @@ class Terminal(io.StringIO):
 
 class SimulatedAgent(Fake):
     def __init__(self):
-        super().__init__()
-        self.persistent = True
+        super().__init__(stable=True)
         self.main_grants = self.reads = 0
         self.restart = None
         self.final_reason = "The other peer declined or stopped sharing."
@@ -43,7 +42,6 @@ class SimulatedAgent(Fake):
                 self.fail_read = key
         reply = super().exchange(q)
         screen = reply["screen"]
-        screen["callerPersistent"] = self.persistent
         for k, why in screen["ended"].items():
             if why == "Declined by owner.":
                 screen["ended"][k] = self.final_reason
@@ -114,7 +112,6 @@ class PeerTrialTests(unittest.TestCase):
         self.assertTrue(report["peerClosedFinalRequest"])
 
     def test_persistent_manual_with_survivor(self):
-        self.fake.persistent = True
         self.answers = [1, 1, 2, 1, 1]
         self.assertEqual(self.trial("--persistent", "--manual", "--survivor"), 0, self.errors.getvalue())
         self.agent.assert_called_once_with(None, persistent=True)
@@ -127,6 +124,14 @@ class PeerTrialTests(unittest.TestCase):
         self.deny = "OS credential store"
         self.assertEqual(self.trial("--persistent"), 1)
         self.agent.assert_not_called()
+        self.open_file.assert_not_called()
+
+    def test_scope_trial_preserves_existing_computer_trust(self):
+        self.fake.trust = True
+        self.assertEqual(self.trial(), 1)
+        self.assertIn("already trusts this computer", self.errors.getvalue())
+        self.assertFalse(any(q["op"] in ("allocate", "revokeAccess") for q in self.fake.log))
+        self.assertFalse(self.fake.rows)
         self.open_file.assert_not_called()
 
     def test_interactive_terminal_required(self):

@@ -64,7 +64,23 @@ func (a *agent) connect(ctx context.Context, r route, pin string) (*tls.Conn, st
 	if e != nil {
 		return nil, "", e
 	}
-	c := tls.Client(raw, a.me.config(false, pin))
+	cfg := a.me.config(false, pin)
+	if a.sdkLinks != nil {
+		// Check the server against the immutable desktop pairing snapshot
+		// during TLS, before presenting the computer's client certificate.
+		verify := cfg.VerifyConnection
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if err := verify(cs); err != nil {
+				return err
+			}
+			blocked, paired := a.known[fingerprint(cs.PeerCertificates[0].Raw)]
+			if !paired || blocked {
+				return errIdentity
+			}
+			return nil
+		}
+	}
+	c := tls.Client(raw, cfg)
 	c.SetDeadline(time.Now().Add(4 * time.Second))
 	if e = c.HandshakeContext(dial); e != nil {
 		raw.Close()
@@ -280,6 +296,9 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 		}
 		if len(verified) == 0 || a.deniedLocked(pin) {
 			a.notice = "No eligible Ramo peer responded. Check the link, port and version."
+			if a.sdkLinks != nil {
+				a.notice = "No eligible paired provider responded. Pair the device in Ramo and check the selected network."
+			}
 			return
 		}
 		for _, open := range a.out {
@@ -291,8 +310,7 @@ func (a *agent) startReviewLocked(routes []route, request command) {
 		s := a.newSession(pin, verified[0].link, request.Mib, request.Seconds)
 		s.RequestID = request.Id
 		s.wireCaller, s.Caller = wireCaller, a.caller
-		s.savePin = a.sdkPersistent && request.Reconnect
-		s.Reconnect = a.reconnectLocked(s, trustedThere)
+		s.Reconnect = (a.sdkLinks == nil || request.Reconnect) && a.reconnectLocked(s, trustedThere)
 		s.wireTrust, s.RequestedUnlimited = wireTrust, request.Unlimited
 		s.Workload, s.Adaptive, s.Peer = request.Workload, request.Adaptive, verified[0].run
 		s.wire = randomID()

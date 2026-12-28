@@ -40,17 +40,51 @@ enum LocalExpertFile: String {
 
 struct LocalStreamlined: Equatable {
     enum Reserve { case off, fixed, dynamic }
+    enum ReadPolicy: String, CaseIterable {
+        case rows, projections, adaptive
+
+        var explanation: String {
+            switch self {
+            case .rows: return "Each reader loads one complete expert at a time."
+            case .projections: return "When only one expert is missing, readers share its three projections."
+            case .adaptive: return "Use fewer readers for small batches of missing experts."
+            }
+        }
+    }
+
     static let groupRange = 0...8
+    static let readerCounts = [1, 2, 4]
+    static let hintWindows = [0, 2048, 4096, 8192]
+    static let splitRange = 1...8
+    static let m5Budget = "6000"
+    static let m5 = LocalStreamlined(reserveRound: false, prefillGuard: false, mappedLayers: 3,
+                                     nativeMetal: true, readers: 4)
 
     var reserveRound = true
     var prefillGuard = true
     var mappedLayers = 0
-    var nativeMetal = false
+    var nativeMetal = false {
+        didSet { if !nativeMetal { resetReads() } }
+    }
     var packedExperts: URL? {
         didSet { if packedExperts == nil { directGroups = 0 } }
     }
     var dynamicReserve = false
     var directGroups = 0
+    var readers = 1 {
+        didSet { if readers <= 1 { readPolicy = .rows } }
+    }
+    var splitMin = 1
+    var costAware = false
+    var readPolicy: ReadPolicy = .rows
+    var hintWindow = 0
+
+    mutating func resetReads() {
+        readers = 1
+        splitMin = 1
+        costAware = false
+        hintWindow = 0
+    }
 
     var reserve: Reserve {
         get { dynamicReserve ? .dynamic : reserveRound ? .fixed : .off }
@@ -60,9 +94,13 @@ struct LocalStreamlined: Equatable {
         }
     }
 
-    var enabled: Bool {
-        !(reserveRound && dynamicReserve) && (directGroups == 0 || packedExperts != nil) &&
-            (reserveRound || dynamicReserve || prefillGuard || packedExperts != nil)
+    func enabled(asynchronous: Bool) -> Bool {
+        let nativeReads = asynchronous && nativeMetal
+        guard Self.readerCounts.contains(readers), Self.splitRange.contains(splitMin), Self.hintWindows.contains(hintWindow),
+              nativeReads || (readers == 1 && splitMin == 1 && !costAware && hintWindow == 0),
+              readPolicy == .rows || (nativeReads && readers > 1),
+              !(reserveRound && dynamicReserve), directGroups == 0 || packedExperts != nil else { return false }
+        return nativeReads || reserveRound || dynamicReserve || prefillGuard || packedExperts != nil
     }
 
     // Each group of eight experts costs 20.25 MiB per streamed layer.
@@ -108,7 +146,7 @@ struct LocalExpertCache: Equatable {
         let minimum = options?.minimumMiB ?? decode.minimumMiB(layers: layers)
         guard let value = Self.budget(text), value >= minimum,
               (decode == .mapped) == (mappedLayers != nil), (decode == .mixed) == (mixedExperts != nil),
-              (decode == .streamlined || streamlined == nil), options?.enabled != false,
+              (decode == .streamlined || streamlined == nil), options?.enabled(asynchronous: asynchronous) != false,
               mixedExperts.map({ Self.validSidecarPath($0, kind: .mixed) }) ?? true,
               options?.packedExperts.map({ Self.validSidecarPath($0, kind: .packed) }) ?? true else { return nil }
         mib = value
@@ -132,7 +170,7 @@ struct LocalGeneration: Decodable {
 
         func matches(_ cache: LocalExpertCache) -> Bool {
             hits >= 0 && misses >= 0 && (0...cache.mib * 1_048_576).contains(peakBytes) &&
-            overlapBatches >= 0 && (cache.asynchronous || overlapBatches == 0)
+            overlapBatches >= 0 && (overlapBatches == 0 || (cache.asynchronous && cache.streamlined?.splitMin != 8))
         }
     }
 
@@ -199,6 +237,10 @@ final class LocalModelRunner: ObservableObject {
         let reserveRound, dynamicReserve, prefillGuard: Bool?
         let packedExperts: String?
         let directGroups: Int?
+        let readers, splitMin: Int?
+        let costAware: Bool?
+        let readPolicy: String?
+        let hintWindow: Int?
 
         enum CodingKeys: String, CodingKey {
             case backend, path, prompt, limit, stream
@@ -215,6 +257,11 @@ final class LocalModelRunner: ObservableObject {
             case prefillGuard = "prefill_guard"
             case packedExperts = "packed_experts"
             case directGroups = "direct_groups"
+            case readers
+            case splitMin = "split_min"
+            case costAware = "cost_aware"
+            case readPolicy = "read_policy"
+            case hintWindow = "hint_window"
         }
 
         init?(backend: LocalBackend, path: String, prompt: String, limit: Int, stream: Bool,
@@ -243,6 +290,11 @@ final class LocalModelRunner: ObservableObject {
             self.prefillGuard = options?.prefillGuard == true ? true : nil
             self.packedExperts = options?.packedExperts?.path
             self.directGroups = (options?.directGroups ?? 0) > 0 ? options?.directGroups : nil
+            self.readers = options?.readers == 1 ? nil : options?.readers
+            self.splitMin = options?.splitMin == 1 ? nil : options?.splitMin
+            self.costAware = options?.costAware == true ? true : nil
+            self.readPolicy = options?.readPolicy == .rows ? nil : options?.readPolicy.rawValue
+            self.hintWindow = options?.hintWindow == 0 ? nil : options?.hintWindow
         }
 
         var frame: Data? {
@@ -326,7 +378,7 @@ final class LocalModelRunner: ObservableObject {
             panel.message = "Select a trusted local .\(sidecar.rawValue) file prepared for this checkpoint."
             return panel
         }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.22.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.26.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -352,7 +404,7 @@ final class LocalModelRunner: ObservableObject {
         case .mapped:
             return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
         default:
-            return "Expert cache run failed. Check Ramo SDK 0.22.0, the streamed Qwen3 MoE model and available memory."
+            return "Expert cache run failed. Check Ramo SDK 0.26.0, the streamed Qwen3 MoE model and available memory."
         }
     }
 
@@ -707,12 +759,15 @@ struct LocalModelSheet: View {
             revokeConsent()
             resetMode()
         }
+        .onChange(of: asyncExperts) { _, enabled in
+            if !enabled { streamlined.resetReads() }
+        }
         .onDisappear { stop() }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.22.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.26.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)
@@ -818,6 +873,14 @@ struct LocalModelSheet: View {
         if streamlined.prefillGuard { items.append("Prefill guard") }
         if streamlined.mappedLayers > 0 { items.append("\(streamlined.mappedLayers) mapped") }
         if streamlined.nativeMetal { items.append("Native Metal") }
+        if streamlined.readers > 1 { items.append("\(streamlined.readers) parallel reads") }
+        if streamlined.readPolicy == .projections { items.append("Parallel projections") }
+        if streamlined.readPolicy == .adaptive { items.append("Adaptive reads") }
+        if streamlined.hintWindow > 0 { items.append("Skip hints for last \(streamlined.hintWindow.formatted()) rows") }
+        if streamlined.splitMin > 1 {
+            items.append(streamlined.splitMin == 8 ? "No split" : "Split at \(streamlined.splitMin) misses")
+        }
+        if streamlined.costAware { items.append("Favor slow loads") }
         if streamlined.packedExperts != nil { items.append("Packed experts") }
         if streamlined.directGroups > 0 { items.append("\(streamlined.directGroups * 8) direct experts per layer") }
         return items.joined(separator: " · ")
@@ -842,8 +905,71 @@ struct LocalModelSheet: View {
         }
     }
 
+    private var nativeReadOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Picker("Parallel reads", selection: setting($streamlined.readers)) {
+                    ForEach(LocalStreamlined.readerCounts, id: \.self) { count in
+                        Text("\(count)").tag(count)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .help("Choose two or four readers to adjust the read policy.")
+                Spacer(minLength: 0)
+                Picker("Split at", selection: setting($streamlined.splitMin)) {
+                    ForEach(LocalStreamlined.splitRange, id: \.self) { count in
+                        Text(count == 8 ? "Never" : count == 1 ? "1 miss" : "\(count) misses").tag(count)
+                    }
+                }
+                .pickerStyle(.menu).fixedSize()
+                .accessibilityLabel("Minimum cache misses to split a layer")
+            }
+            Text(streamlined.splitMin == 8
+                 ? "Metal waits for all missing experts before processing the layer."
+                 : "At this threshold, Metal can start on cached experts while the rest load.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if streamlined.readers > 1 {
+                Picker("Read policy", selection: setting($streamlined.readPolicy)) {
+                    ForEach(LocalStreamlined.ReadPolicy.allCases, id: \.self) { policy in
+                        Text(policy.rawValue.capitalized).tag(policy)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityHint(Text(streamlined.readPolicy.explanation))
+                Text(streamlined.readPolicy.explanation)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Picker("Skip repeat hints", selection: setting($streamlined.hintWindow)) {
+                ForEach(LocalStreamlined.hintWindows, id: \.self) { count in
+                    Text(count == 0 ? "Off" : count.formatted()).tag(count)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Recently loaded expert rows to skip for read hints")
+            Text(streamlined.hintWindow == 0
+                 ? "Choose how many recently loaded expert rows to exclude from read hints."
+                 : "Skip read hints for the last \(streamlined.hintWindow.formatted()) rows loaded. Missing weights are still copied.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("Favor experts that take longer to load", isOn: setting($streamlined.costAware))
+                .help("Time each load and use its duration to help decide which experts to keep in the cache.")
+        }
+    }
+
     private var streamlinedOptions: some View {
         VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button("Use M5 test settings") {
+                    revokeConsent()
+                    cacheBudget = LocalStreamlined.m5Budget
+                    adaptiveCache = true
+                    asyncExperts = true
+                    streamlined = .m5
+                }
+                .disabled(streamlined == .m5 && asyncExperts && adaptiveCache && cacheBudget == LocalStreamlined.m5Budget)
+                .help("Use Native Metal with three mapped layers, four readers and no packed file. CPU and GPU approval are still required.")
+                Text("Up to 6,000 MiB · 4 parallel reads")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Picker("Decode reserve", selection: setting($streamlined.reserve)) {
                 Text("Off").tag(LocalStreamlined.Reserve.off)
                 Text("Fixed").tag(LocalStreamlined.Reserve.fixed)
@@ -873,10 +999,6 @@ struct LocalModelSheet: View {
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            if !streamlined.enabled {
-                Text("Choose a reserve, prefill protection or a packed file to continue.")
-                    .foregroundStyle(.orange).font(.callout)
-            }
             HStack {
                 Stepper("Mapped layers \(streamlined.mappedLayers)", value: setting($streamlined.mappedLayers),
                         in: 0...LocalMetalDecode.layerRange.upperBound)
@@ -888,6 +1010,16 @@ struct LocalModelSheet: View {
             if streamlined.nativeMetal {
                 Text("Build the optional Metal extension offline in the selected Python environment first.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if asyncExperts {
+                    nativeReadOptions
+                } else {
+                    Text("Turn on asynchronous loading to adjust parallel reads and cache priority.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !streamlined.enabled(asynchronous: asyncExperts) {
+                Text("Choose a reserve, prefill protection, a packed file or Native Metal with asynchronous loading.")
+                    .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

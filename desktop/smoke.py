@@ -209,6 +209,34 @@ def run(root, desktop):
     check(app.known.set(device, "State") == "Trusted" and app.trust.instate(["disabled"]))
     check("Trusted until revoked" in app.access.cget("text"))
     check("No time limit" in app.incoming.status.cget("text") and "s left" not in app.incoming.status.cget("text"))
+    check(app.sdk.instate(["disabled"]))  # Older agent without SDK integration.
+    app.render(dict(state, sdkEnabled=False))
+    check(app.sdk.instate(["!disabled"]) and app.sdk_status.cget("text") == "Off")
+    try:
+        # The offline smoke window is withdrawn. Simulate an active main window.
+        app.sdk_foreground = lambda: True
+        messagebox.askyesno = lambda title, message, **kw: False
+        count = len(stub.commands)
+        app.sdk.invoke()
+        check(len(stub.commands) == count)
+        messagebox.askyesno = lambda title, message, **kw: kw["default"] == messagebox.NO
+        app.sdk.invoke()
+        check(stub.commands[-1] == dict(op="setSDK", fingerprint=state["fingerprint"], sdkEnabled=True))
+        check(app.sdk_status.cget("text") == "Off")
+        # A saved choice does not prove that the local SDK bridge is listening.
+        app.render(dict(state, sdkEnabled=True))
+        check(app.sdk_status.cget("text") == "On · Paused")
+        app.render(dict(state, sdkEnabled=True, sdkActive=False))
+        check(app.sdk_status.cget("text") == "On · Paused")
+        app.render(dict(state, sdkEnabled=True, sdkActive=True))
+        check(app.sdk_status.cget("text") == "On")
+        app.render(dict(state, sdkEnabled=True, browse=False))
+        check("Browse nearby is off" in app.sdk_status.cget("text"))
+        app.sdk.invoke()
+        check(stub.commands[-1] == dict(op="setSDK", fingerprint=state["fingerprint"], sdkEnabled=False))
+    finally:
+        del app.sdk_foreground
+        messagebox.askyesno = confirm
     for phase in ("offer", "active"):
         trusted = dict(session, state=phase, trusted=True, requestedUnlimited=True,
                        unlimited=True, remaining=30 if phase == "offer" else 0)
@@ -289,12 +317,34 @@ def run(root, desktop):
          w.cget("text") == "Run scheduler").invoke()
     check(stub.commands[-1] == dict(op="schedule", id="three", goal="throughput", workload="moe",
                                     model=True, cpu=True, adaptive=True))
+
+    def repetition_choice():
+        return next(w for w in widgets(app.pages[2]) if isinstance(w, ttk.Combobox)
+                    and len(w.cget("values")) == 20)
+
+    check(repetition_choice().get() == "3")
+    repetition_choice().current(9)
+    action(app.pages[2], "Run benchmark").invoke()
+    check(stub.commands[-1] == dict(op="test", id="three", repetitions=10))
     state["outgoings"][1]["state"] = "testing"
     app.render(state)
     check(not any(w.cget("text") == "Run scheduler" for w in widgets(app.pages[2])
                   if isinstance(w, ttk.Button)))
+    state["outgoings"][1]["state"] = "active"
+    app.render(state)
+    check(repetition_choice().get() == "10")
+    app.selection.current(0)
+    app.show_provider()
+    action(app.pages[2], "Test memory").invoke()
+    check(stub.commands[-1] == dict(op="test", id="one"))
+    app.selection.current(1)
+    app.show_provider()
+    check(repetition_choice().get() == "10")
+    action(app.pages[2], "Run benchmark").invoke()
+    check(stub.commands[-1] == dict(op="test", id="three", repetitions=10))
     state["outgoings"] = [state["outgoings"][0]]
     app.render(state)
+    check(not app.repetitions)
     check(app.selection.current() == 0)
     check(cluster.sessions.get_children() == ("out-one",))
     check(cluster.sessions.set("out-one", "RTT ms") == "—")

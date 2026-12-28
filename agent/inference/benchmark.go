@@ -75,9 +75,17 @@ func (r Report) Summary() string {
 	if !r.Verified || len(r.Results) == 0 {
 		return "No verified model result."
 	}
+	// Prefixes describe one trace. Each timed repetition replays the same
+	// trace, and the unmeasured warm-up is excluded from Trials.
+	repetitions := len(r.Results[0].Trials)
+	label := "repetitions"
+	if repetitions == 1 {
+		label = "repetition"
+	}
+	summary := fmt.Sprintf("Mini MoE CPU · %d prefixes verified · %d %s", len(r.Prefix), repetitions, label)
 	local := float64(r.Results[0].MedianNS) / 1e6
 	if len(r.Results) == 1 {
-		return fmt.Sprintf("Mini MoE CPU · %d prefixes verified · local %.3f ms", len(r.Prefix), local)
+		return fmt.Sprintf("%s · local %.3f ms", summary, local)
 	}
 	var fixed, proposal int64
 	for _, plan := range r.Results {
@@ -92,7 +100,7 @@ func (r Report) Summary() string {
 	if proposal != 0 {
 		optional = fmt.Sprintf(" · adaptive %.3f ms", float64(proposal)/1e6)
 	}
-	return fmt.Sprintf("Mini MoE CPU · %d prefixes verified · median local %.3f ms · %s %.3f ms%s · expert choice %s. %s", len(r.Prefix), local, r.BestFixed, float64(fixed)/1e6, optional, r.Selected, r.Decision)
+	return fmt.Sprintf("%s · median local %.3f ms · %s %.3f ms%s · expert choice %s. %s", summary, local, r.BestFixed, float64(fixed)/1e6, optional, r.Selected, r.Decision)
 }
 
 // Local validates an unsplit run on the same prefixes used by Benchmark.
