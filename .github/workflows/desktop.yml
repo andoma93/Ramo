@@ -9,7 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Check release inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      build: ${{ steps.scope.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the release and look for a tested commit
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/desktop-scope.sh
+
   desktop:
+    needs: plan
+    if: needs.plan.outputs.build != 'false'
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -26,7 +48,8 @@ jobs:
             exe: '.exe'
             archive: Ramo-windows-x64.zip
           - label: macOS arm64 tests
-            runner: macos-15
+            # Use a second supported Apple silicon image on a GitHub re-run.
+            runner: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-15' }}
             exe: ''
             archive: ''
     defaults:

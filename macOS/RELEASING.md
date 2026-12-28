@@ -29,9 +29,15 @@ The last step uses Sparkle's [release tools](https://sparkle-project.org/documen
 
 ## Publish in order
 
-1. Commit and push the source after reviewing the diff. Leave the existing feed unchanged. Check all three desktop CI jobs at the exact source commit. For cross-platform releases, download both archives as raw artifacts and compare their SHA-256 digests with GitHub before attaching them. Include all desktop packages in the checksum list.
+1. Commit and push the source after reviewing the diff. Leave the existing feed unchanged. Wait for all three desktop CI jobs at the exact source commit. For cross-platform releases, download both archives as raw artifacts and compare their SHA-256 digests with GitHub before attaching them. Include all desktop packages in the checksum list.
 2. Create a GitHub release tagged with a lowercase `v` followed by the short version. Attach the versioned ARM64 DMG, versioned ARM64 ZIP, the signed XML and checksums from the same build. The DMG is for first installs. Sparkle uses the ZIP.
-3. Confirm unauthenticated downloads match the local SHA-256 checksums. Then publish the matching [appcast](../updates/appcast.xml) on the main branch. This order keeps a feed from pointing at a missing update.
+3. Confirm unauthenticated downloads match the local SHA-256 checksums. Then publish only the matching [appcast](../updates/appcast.xml) in a separate commit directly on top of the tested source on the main branch. This order keeps a feed from pointing at a missing update.
 4. Verify the feed at the URL embedded in the installed app. Check for updates in the released build. Exercise the upgrade on a separate older copy before claiming end-to-end update support.
 
 The feed is a single preview channel. A GitHub prerelease included in the feed is available to every Ramo user who opted into checks. Publish a higher build number for a corrective release. Keep older download URLs intact.
+
+## Desktop checks
+
+The [Desktop workflow](../.github/workflows/desktop.yml) checks a tag against its exact commit and a feed-only push against its parent. It reuses an earlier push only when all three platform jobs passed. The release check also verifies the signed feed and version on a feed-only push. Use the original run for the Linux and Windows archives. Pull requests and manual runs always build all three platforms.
+
+If GitHub cannot assign a hosted Mac, choose **Re-run failed jobs**. The first attempt uses macOS 26 and a re-run requests macOS 15. Both use Apple silicon. Check the job annotations before retrying. A test failure requires investigation.
