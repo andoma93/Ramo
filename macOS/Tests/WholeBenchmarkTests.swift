@@ -24,6 +24,7 @@ extension ModelTests {
     }
 
     @MainActor static func wholeBenchmarkTests() async throws {
+        try providerBenchmarkTests()
         let data = try wholeFixture()
         let report = WholeBenchmarkReport.parse(data)!
         precondition(report.totalNs == 840 && report.orders[1].groups[2].kvBytes == 16023552)
@@ -98,5 +99,106 @@ extension ModelTests {
             precondition(current.report == nil && current.error != nil)
         }
         precondition(agent.commands.isEmpty)
+    }
+}
+
+extension ModelTests {
+    @MainActor static func providerBenchmarkTests() throws {
+        let agent = FakeAgent()
+        var foreground = false
+        let model = DiscoveryModel(agent: agent, canApproveFromSheet: { foreground }, metalName: "Metal",
+                                   macOSMajor: 15, expertHelperAvailable: { true })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let qwen = ClusterModel(id: WholeBenchmarkReport.modelID, bytes: 42, enabled: true, state: "ready", done: 42)
+        let disabled = ClusterModel(id: qwen.id, bytes: 42, enabled: false, state: "ready", done: 42)
+        let memory = MemoryBudget(availableMiB: 8192, totalMiB: 16384, lowMiB: 2048,
+                                  recommendedMiB: 4096, maximumMiB: 6144, reserveMiB: 2048)
+        let trusted = DeviceAccess(workload: .blocks, adaptive: false, mib: 0, seconds: 0, link: "", trusted: true)
+        let peer = DeviceInfo(fingerprint: peerKey, blocked: false, access: trusted)
+        let second = DeviceInfo(fingerprint: newKey, blocked: false, access: trusted)
+        func snapshot(_ known: [DeviceInfo], _ active: Session? = nil, offer: Bool = true, limit: Int = 4096,
+                      room: MemoryBudget? = nil, devices: [ClusterModel]? = nil) -> Snapshot {
+            var value = screen(active, offer: offer, known: known, limit: limit, persistent: true, budget: room ?? memory)
+            value.clusterModels = devices ?? [qwen]
+            return value
+        }
+        func allow(_ key: String, approved: Bool = true) -> Bool {
+            model.armWholeBenchmark(fingerprint: ourKey, targetFingerprint: key, approved: approved)
+        }
+        func checkCommand(_ op: String, _ target: String? = nil) throws {
+            let data = try JSONEncoder().encode(agent.take(op))
+            let wire = try JSONSerialization.jsonObject(with: data) as! [String: String]
+            var expected = ["op": op, "fingerprint": ourKey]
+            expected["targetFingerprint"] = target
+            precondition(wire == expected)
+        }
+
+        let ready = snapshot([peer, second])
+        update(ready)
+        precondition(model.benchmarkRequesters == [peerKey, newKey])
+        precondition(!allow(peerKey) && !model.providingBenchmark)
+        foreground = true
+        precondition(!allow("") && !allow(peerKey, approved: false))
+        precondition(!model.armWholeBenchmark(fingerprint: peerKey, targetFingerprint: newKey, approved: true))
+        let scoped = DeviceAccess(workload: .blocks, adaptive: false, mib: 4096, seconds: 300, link: "wifi")
+        let untrusted = DeviceInfo(fingerprint: peerKey, blocked: false, access: scoped)
+        let blocked = DeviceInfo(fingerprint: peerKey, blocked: true, access: trusted)
+        let selfEntry = DeviceInfo(fingerprint: ourKey, blocked: false, access: trusted)
+        let duplicate = DeviceInfo(fingerprint: peerKey.lowercased(), blocked: false, access: trusted)
+        let malformed = DeviceInfo(fingerprint: "bad", blocked: false, access: trusted)
+        let smallHost = MemoryBudget(availableMiB: 5632, totalMiB: 8192, lowMiB: 1800,
+                                     recommendedMiB: 3200, maximumMiB: 4608, reserveMiB: 1024)
+        for value in [snapshot([second]), snapshot([peer, duplicate]), snapshot([untrusted]), snapshot([blocked]),
+                      snapshot([peer], room: smallHost),
+                      snapshot([selfEntry, malformed, duplicate]), snapshot([peer], offer: false), snapshot([peer], limit: 4095),
+                      snapshot([peer], room: sampleBudget), snapshot([peer], devices: [disabled]),
+                      snapshot([peer], session("busy", "active"))] {
+            update(value)
+            precondition(!allow(peerKey) && !allow(ourKey) && !allow("bad") && !allow(peerKey.lowercased()))
+        }
+        precondition(agent.commands.isEmpty && !model.providingBenchmark)
+        update(ready)
+        model.setLocalRunActive(true)
+        precondition(!allow(peerKey))
+        model.setLocalRunActive(false)
+        precondition(allow(newKey) && model.wholeBenchmarkPending && !allow(peerKey))
+        precondition(!model.canRequest && !LocalModelRunner.available(model))
+        try checkCommand("armWholeBenchmark", newKey)
+        precondition(model.stopWholeBenchmark(fingerprint: ourKey))
+        try checkCommand("stopWholeBenchmark")
+        update(ready)
+        precondition(!model.providingBenchmark && !model.stopWholeBenchmark(fingerprint: ourKey))
+        precondition(allow(peerKey))
+        try checkCommand("armWholeBenchmark", peerKey)
+
+        let wire = """
+        {"alias":"Test","fingerprint":"\(ourKey)","persistent":true,"browse":false,"offer":false,
+         "links":[],"peers":[],"known":[],"limit":4096,"outgoings":[],"notice":"",
+         "wholeBenchmark":{"fingerprint":"\(peerKey)","seconds":600,"orders":2}}
+        """
+        let decoded = try JSONDecoder().decode(Snapshot.self, from: Data(wire.utf8))
+        precondition(!decoded.idle && decoded.wholeBenchmark?.status == "2 orders available · 10:00 left")
+        var active = ready
+        active.wholeBenchmark = decoded.wholeBenchmark
+        update(active)
+        precondition(!model.wholeBenchmarkPending && model.providingBenchmark && !allow(newKey))
+        precondition(!WholeBenchmark.permitted(active, fingerprint: ourKey))
+        precondition(!model.canChangeClusterModel(qwen, .prepare, fingerprint: ourKey))
+        precondition(model.canChangeClusterModel(qwen, .disable, fingerprint: ourKey))
+        precondition(model.trustedComputers == [peer, second])
+        foreground = false
+        var stopping = snapshot([blocked], session("last", "active"), offer: false, limit: 512, devices: [disabled])
+        stopping.wholeBenchmark = WholeBenchmarkPermit(fingerprint: peerKey, seconds: 12, orders: 0)
+        stopping.accessError = "Saving access paused"
+        update(stopping)
+        precondition(model.snapshot?.wholeBenchmark?.status == "Final order running · 0:12 left")
+        precondition(!model.stopWholeBenchmark(fingerprint: peerKey))
+        precondition(model.stopWholeBenchmark(fingerprint: ourKey))
+        try checkCommand("stopWholeBenchmark")
+        update(ready)
+        precondition(!model.providingBenchmark && model.trustedComputers == [peer, second])
+        precondition(!model.stopWholeBenchmark(fingerprint: ourKey) && agent.commands.isEmpty)
     }
 }

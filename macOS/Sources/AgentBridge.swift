@@ -240,6 +240,7 @@ struct Session: Decodable, Identifiable {
     var metrics: [LinkMetric]?
     var automatic: Bool?
     var workerRSSBytes: Int?
+    var wholeJob: Bool?
     var requestedUnlimited: Bool?
     var trusted: Bool?
     var unlimited: Bool?
@@ -366,6 +367,18 @@ enum ClusterModelAction {
     }
 }
 
+struct WholeBenchmarkPermit: Decodable, Equatable {
+    let fingerprint: String
+    let seconds, orders: Int
+
+    var status: String {
+        guard (1...600).contains(seconds), (0...2).contains(orders) else { return "Check benchmark access" }
+        let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
+        if orders == 0 { return "Final order running · \(time) left" }
+        return "\(orders == 1 ? "1 order" : "2 orders") available · \(time) left"
+    }
+}
+
 struct Snapshot: Decodable {
     let alias, fingerprint: String
     let persistent, browse, offer: Bool
@@ -387,10 +400,11 @@ struct Snapshot: Decodable {
     var sdkEnabled: Bool?
     var sdkActive: Bool?
     var clusterModels: [ClusterModel]?
+    var wholeBenchmark: WholeBenchmarkPermit?
 
     var idle: Bool {
         !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty &&
-        clusterModels?.contains(where: \.busy) != true
+        clusterModels?.contains(where: \.busy) != true && wholeBenchmark == nil
     }
 }
 
@@ -425,6 +439,7 @@ struct AgentCommand: Encodable {
     var catalogID: String?
     var modelEnabled: Bool?
     var importFolder: String?
+    var targetFingerprint: String?
 }
 
 @MainActor

@@ -28,11 +28,12 @@ const (
 // The fixed bank size is charged in full as soon as initialization succeeds.
 // Runtime, transfer buffers, and accelerator overhead are additional.
 type expertBank struct {
-	coords          string // Immutable layer/expert byte pairs in physical slot order.
-	catalog         byte
-	slots           int
-	size, remaining int
-	width, top      int
+	wholeOrder, wholePhase byte
+	coords                 string // Immutable layer/expert byte pairs in physical slot order.
+	catalog                byte
+	slots                  int
+	size, remaining        int
+	width, top             int
 	// A stage owns complete layers and an ordered KV cache. The existing
 	// expert-only bank has neither.
 	layers, nextOffset int
@@ -54,6 +55,9 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 		return bank, 0, errProtocol
 	}
 	if work == "catalog" {
+		if body[0] == wholeOp || bank.wholePhase != 0 {
+			return bank.planWhole(body)
+		}
 		switch body[0] {
 		case cachePrepare, cacheLoad, cacheRows, cacheTimedRows, cachePatch:
 			return bank.planCached(body)
@@ -272,6 +276,10 @@ func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	if s.Workload == "catalog" && (!s.Trusted || !s.Unlimited || s == a.in && (!s.catalogApproved || !a.authorizedLocked(s))) {
 		return expertBank{}, 0, errWorkload
 	}
+	if len(body) > 0 && body[0] == wholeOp && (s.Mib != wholeBudgetMiB ||
+		!a.catalog.allowed(qwenModel) || (s != a.in && (a.caller != "sdk" || a.sdkLinks == nil))) {
+		return expertBank{}, 0, errWorkload
+	}
 	next, n, err := s.bank.plan(s.Workload, body)
 	if err != nil {
 		return expertBank{}, 0, err
@@ -330,6 +338,10 @@ func (a *agent) serveExperts(c net.Conn, s *session) {
 			return
 		}
 		var reply []byte
+		if body[0] == wholeOp {
+			a.serveWhole(c, in, s, body)
+			return
+		}
 		if s.Workload == "catalog" {
 			reply, err = a.catalogReply(s, body, expected)
 		} else {
@@ -353,7 +365,11 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	if err := a.ensureData(s); err != nil {
 		return nil, err
 	}
-	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(expertStep+timeout)))
+	limit := expertStep + timeout
+	if body[0] == wholeOp {
+		limit = 90 * time.Second
+	}
+	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(limit)))
 	var start time.Time
 	timed := timedHelperOp(body[0]) != 0
 	if timed {

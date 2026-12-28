@@ -252,6 +252,7 @@ func (a *agent) changeCatalogLocked(cmd command) {
 	ok := a.catalog.change(cmd)
 	a.notice = ""
 	if disabling || cmd.Op == "cancelClusterModel" {
+		a.stopWholeLocked()
 		if a.in != nil && a.in.Workload == "catalog" {
 			a.endLocked(a.in, "Cluster model access stopped.")
 		}

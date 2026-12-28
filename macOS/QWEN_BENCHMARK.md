@@ -1,11 +1,11 @@
 # Offline Qwen benchmark for Apple silicon
 
-This 0.28.0 preview measures how quickly one Mac can complete the background work of a two-computer experiment. It does not measure a second computer or a network. You do not need Python, a developer account, a cable, a trusted peer or an active memory offer.
+This benchmark, introduced in 0.28.0, measures how quickly one Mac can complete the background work of a two-computer experiment. It does not measure a second computer or a network. You do not need Python, a developer account, a cable, a trusted peer or an active memory offer.
 
 ## Run on a Mac
 
 1. Use an Apple silicon Mac with Metal and macOS 15 or later. Connect power. For a comparison run, charge the battery to at least 50%, turn off Low Power Mode and finish other model jobs.
-2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.28.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.28.0). The app is ad hoc signed and has no Apple notarization. The earlier manual 0.28.0 preview already contains the same build.
+2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.29.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.29.0). The app is ad hoc signed and has no Apple notarization.
 3. Open **Cluster models** and review the permission for **Qwen3 30B A3B · 4-bit**. Model permission also covers the normal cluster features, including preparation by approved callers. You can leave sharing and SDK access off for this local benchmark.
 4. Choose **Import** for the exact local checkpoint, or **Prepare now** for a download of about 16 GiB. Keep an extra 5 GiB free. If you already have this revision, verify it again. Wait until it is ready.
 5. Choose **Benchmark…** and **Run 24 public prompts**. Keep the panel open. Cancel to stop. If the run reports insufficient memory, wait until the system has enough headroom. The memory-sharing slider does not control this local job.
@@ -23,4 +23,4 @@ Run from the directory containing the preview app. The command requires the veri
 ./Ramo.app/Contents/MacOS/ramo-agent --benchmark-qwen --allow-public-prompts
 ```
 
-The packaged benchmark is local. It never uses an existing trust decision to share text. A separate prototype for transferring prompt IDs exists only in Go tests and uses an in-memory connection.
+The packaged benchmark is local. It never uses an existing trust decision to share text. Version 0.29.0 adds a separate [paired benchmark](PAIRED_BENCHMARK.md) using only built-in group identifiers and an explicit temporary permission.

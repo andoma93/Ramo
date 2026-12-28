@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/andoma93/Ramo/agent/hardware"
@@ -121,6 +122,8 @@ type wholeStats struct {
 
 var errWholeCapacity = errors.New("insufficient memory for the native Qwen worker")
 
+func wholeReserveMiB(total int) int { return max(2048, total/8) }
+
 func (s *wholeStats) check(available int, normal bool, footprint uint64, startup bool) error {
 	room := available - s.ReserveMiB
 	if !normal || room < 0 || footprint > wholeBudgetMiB*MiB || startup && room < wholeBudgetMiB {
@@ -136,7 +139,7 @@ func (s *wholeStats) check(available int, normal bool, footprint uint64, startup
 
 // During exec there may not yet be a task to inspect. Once the helper has
 // announced readiness, missing footprint measurements terminate the run.
-func (s *wholeStats) sample(child *os.Process, ready <-chan struct{}) error {
+func (s *wholeStats) sample(child *os.Process, ready <-chan struct{}, normal bool) error {
 	live := false
 	select {
 	case <-ready:
@@ -147,7 +150,7 @@ func (s *wholeStats) sample(child *os.Process, ready <-chan struct{}) error {
 	if live && size == 0 {
 		return errWholeCapacity
 	}
-	return s.check(hardware.AvailableMiB(), wholeNormalPressure(), size, false)
+	return s.check(hardware.AvailableMiB(), normal, size, false)
 }
 
 // Only the local store and the packaged helper are inputs to this launcher.
@@ -158,28 +161,50 @@ func runWholeQwen(ctx context.Context, root, worker string, groups []wholeGroup)
 }
 
 func runWholeSession(parent context.Context, root, worker string, groups []wholeGroup, ready chan struct{}) ([]wholeResult, wholeStats, error) {
-	var stats wholeStats
 	if err := validateWholeGroups(groups); err != nil {
+		return nil, wholeStats{}, err
+	}
+	w, err := openWholeWorker(parent, root, worker)
+	if err != nil {
+		return nil, wholeStats{}, err
+	}
+	close(ready)
+	results := make([]wholeResult, 0, len(groups))
+	for _, g := range groups {
+		result, err := w.Run(g)
+		if err != nil {
+			stats, _ := w.Close()
+			return nil, stats, err
+		}
+		results = append(results, result)
+	}
+	stats, err := w.Close()
+	if err != nil {
 		return nil, stats, err
 	}
+	return results, stats, nil
+}
+
+func (w *wholeWorker) launch(parent context.Context, root, worker string, normal func() bool) (wholeStats, error) {
+	var stats wholeStats
 	if err := parent.Err(); err != nil {
-		return nil, stats, err
+		return stats, err
 	}
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !validExpertHelper(worker) {
-		return nil, stats, errWorkload
+		return stats, errWorkload
 	}
 	limit, stop := context.WithTimeout(parent, 5*time.Minute)
 	defer stop()
 	ctx, cancel := context.WithCancelCause(limit)
 	defer cancel(nil)
-	stats.ReserveMiB = max(2048, hardware.Detect().TotalMiB/8)
-	if err := stats.check(hardware.AvailableMiB(), wholeNormalPressure(), 0, true); err != nil {
-		return nil, stats, err
+	stats.ReserveMiB = wholeReserveMiB(hardware.Detect().TotalMiB)
+	if err := stats.check(hardware.AvailableMiB(), normal(), 0, true); err != nil {
+		return stats, err
 	}
 	start := time.Now()
 	store := modelstore.New(root)
 	if _, err := store.Prepare(ctx, qwenModel, false, nil); err != nil {
-		return nil, stats, err
+		return stats, err
 	}
 	cmd := exec.CommandContext(ctx, worker, "--whole-qwen")
 	cmd.Dir, cmd.Env = "/", []string{}
@@ -190,7 +215,7 @@ func runWholeSession(parent context.Context, root, worker string, groups []whole
 	} {
 		f, err := store.OpenVerified(ctx, qwenModel, name)
 		if err != nil {
-			return nil, stats, err
+			return stats, err
 		}
 		defer f.Close()
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
@@ -198,20 +223,28 @@ func runWholeSession(parent context.Context, root, worker string, groups []whole
 	stats.VerifyNs = time.Since(start).Nanoseconds()
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, stats, err
+		return stats, err
 	}
 	defer in.Close()
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, stats, err
+		return stats, err
 	}
 	defer out.Close()
-	if err := stats.check(hardware.AvailableMiB(), wholeNormalPressure(), 0, true); err != nil {
-		return nil, stats, err
+	if err := stats.check(hardware.AvailableMiB(), normal(), 0, true); err != nil {
+		return stats, err
 	}
 	start = time.Now()
 	if err := cmd.Start(); err != nil {
-		return nil, stats, err
+		return stats, err
+	}
+	// Check at each group boundary as well as throughout startup, inference
+	// and idle gaps. The monitor must be able to interrupt a blocked pipe.
+	var sampling sync.Mutex
+	check := func() error {
+		sampling.Lock()
+		defer sampling.Unlock()
+		return stats.sample(cmd.Process, w.ready, normal())
 	}
 	done, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -225,19 +258,22 @@ func runWholeSession(parent context.Context, root, worker string, groups []whole
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if err := stats.sample(cmd.Process, ready); err != nil {
+				if err := check(); err != nil {
 					cancel(err)
 					return
 				}
 			}
 		}
 	}()
-	results, setup, runErr := wholeExchange(in, out, groups, start, ready)
+	setup, runErr := wholeReady(out, start, w.ready)
+	if runErr == nil {
+		runErr = w.serve(ctx, in, out, check, wholeIdle)
+	}
 	close(done)
 	<-stopped
 	stats.SetupNs = setup
 	if runErr == nil {
-		runErr = stats.sample(cmd.Process, ready)
+		runErr = check()
 	}
 	if runErr != nil {
 		cancel(runErr)
@@ -247,33 +283,29 @@ func runWholeSession(parent context.Context, root, worker string, groups []whole
 	waitErr := cmd.Wait()
 	stats.CloseNs = time.Since(start).Nanoseconds()
 	if err := context.Cause(ctx); err != nil {
-		return nil, stats, err
+		return stats, err
 	}
 	if closeErr != nil || waitErr != nil {
-		return nil, stats, errUnavailable
+		return stats, errUnavailable
 	}
-	return results, stats, nil
+	return stats, nil
 }
 
-func wholeExchange(in io.Writer, out io.Reader, groups []wholeGroup, started time.Time, loaded chan struct{}) ([]wholeResult, int64, error) {
+func wholeReady(out io.Reader, started time.Time, loaded chan struct{}) (int64, error) {
 	var ready [1]byte
 	if _, err := io.ReadFull(out, ready[:]); err != nil || ready[0] != 1 {
-		return nil, 0, errUnavailable
+		return 0, errUnavailable
 	}
 	setup := time.Since(started).Nanoseconds()
 	close(loaded)
-	results := make([]wholeResult, 0, len(groups))
-	for _, g := range groups {
-		frame := wholeFrame(g)
-		start := time.Now()
-		if n, err := in.Write(frame); err != nil || n != len(frame) {
-			return nil, setup, errUnavailable
-		}
-		reply, err := wholeReply(out, g, start)
-		if err != nil {
-			return nil, setup, err
-		}
-		results = append(results, reply)
+	return setup, nil
+}
+
+func wholeEvaluate(in io.Writer, out io.Reader, g wholeGroup) (wholeResult, error) {
+	frame := wholeFrame(g)
+	start := time.Now()
+	if n, err := in.Write(frame); err != nil || n != len(frame) {
+		return wholeResult{}, errUnavailable
 	}
-	return results, setup, nil
+	return wholeReply(out, g, start)
 }

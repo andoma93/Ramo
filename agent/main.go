@@ -27,6 +27,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	whole           *wholePermit
 	catalog         *clusterCache
 	hardware        hardware.Profile
 	pressureSamples int
@@ -61,6 +62,8 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
+	whole           *wholePermit
+	wholeSent       bool
 	catalogApproved bool
 	profileSent     bool
 	timing          cpuTiming
@@ -123,6 +126,14 @@ func (a *agent) endLocked(s *session, reason string) {
 		return
 	}
 	if s == a.in {
+		if s.whole != nil && s.whole == a.whole {
+			if s.wholeSent {
+				reason = "Public benchmark order completed. Memory released."
+			}
+			if a.whole.used == 3 || !s.wholeSent {
+				a.whole = nil
+			}
+		}
 		a.in = nil
 	} else {
 		index := slices.Index(a.out, s)
@@ -178,6 +189,7 @@ func (a *agent) snapshot() screen {
 	v.ConfigID = a.configID
 	if a.caller == "desktop" {
 		v.ClusterModels = a.catalog.view()
+		v.WholeBenchmark = a.wholeViewLocked()
 	}
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
@@ -235,6 +247,7 @@ func (a *agent) snapshot() screen {
 			return nil
 		}
 		u := s.sessionView
+		u.WholeJob = s.whole != nil
 		if u.State != "active" && u.State != "testing" && u.State != "offer" {
 			u.Unlimited = false
 		}
@@ -262,6 +275,9 @@ func (a *agent) tick() {
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.applyPressureLocked(available)
+	if a.whole != nil && (!a.wholeAllowedLocked() || a.pressureSamples != 0) {
+		a.stopWholeLocked()
+	}
 	if a.in != nil && (a.in.Automatic || a.in.Trusted) && !a.me.current() {
 		a.disableAccessLocked("Saved decisions changed. Automatic access stopped. Reopen Ramo to review.")
 	}
@@ -285,6 +301,9 @@ func (a *agent) action(c command) {
 	defer a.changed()
 	defer a.syncSDKLocked()
 	switch c.Op {
+	case "armWholeBenchmark", "stopWholeBenchmark":
+		a.changeWholeLocked(c)
+		return
 	case "setClusterModel", "prepareClusterModel", "importClusterModel", "cancelClusterModel", "removeClusterModel":
 		a.changeCatalogLocked(c)
 		return
@@ -332,6 +351,9 @@ func (a *agent) action(c command) {
 	case "forget", "block", "revokeAccess":
 		if !validID(c.Fingerprint, 64) {
 			return
+		}
+		if a.whole != nil && a.whole.pin == c.Fingerprint {
+			a.stopWholeLocked()
 		}
 		for _, s := range append([]*session{a.in}, a.out...) {
 			if s != nil && s.Fingerprint == c.Fingerprint && (s == a.in || c.Op != "revokeAccess") {

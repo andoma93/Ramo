@@ -9,6 +9,7 @@ final class DiscoveryModel: ObservableObject {
     @Published private(set) var pressure = false
     @Published private(set) var idle = false
     @Published private(set) var localRunActive = false
+    @Published private(set) var wholeBenchmarkPending = false
     @Published private(set) var review = 0
     @Published var notificationWarning = false
     @Published private var message = ""
@@ -103,6 +104,55 @@ final class DiscoveryModel: ObservableObject {
     var savedPermissions: [DeviceInfo] { snapshot?.known.filter { !$0.blocked && $0.access != nil } ?? [] }
     var trustedComputers: [DeviceInfo] { savedPermissions.filter(\.trusted) }
 
+    var providingBenchmark: Bool { wholeBenchmarkPending || snapshot?.wholeBenchmark != nil }
+
+    private static func validFingerprint(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.uppercased() == value && value.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    // A remembered workload and a nearby advertisement are not trust grants.
+    // An ambiguous or stale identity must never become the default choice.
+    var benchmarkRequesters: [String] {
+        guard let snapshot else { return [] }
+        let byKey = Dictionary(grouping: snapshot.known, by: { $0.fingerprint.lowercased() })
+        return trustedComputers.map(\.fingerprint).filter {
+            Self.validFingerprint($0) && $0.lowercased() != snapshot.fingerprint.lowercased() &&
+                byKey[$0.lowercased()]?.count == 1
+        }.sorted()
+    }
+
+    func benchmarkIssue(fingerprint: String) -> String? {
+        guard ready, let snapshot, Self.validFingerprint(fingerprint), snapshot.fingerprint == fingerprint,
+              remembersSettings else { return "Check this Mac’s identity and saved access settings." }
+        if providingBenchmark { return "Waiting for the benchmark permission to end." }
+        if let issue = WholeBenchmark.issue(self, fingerprint: fingerprint) { return issue }
+        guard snapshot.offer, enabled.contains(where: { $0.port > 0 }) else {
+            return "Select a network and turn on Offer memory before allowing a peer."
+        }
+        guard snapshot.limit >= 4096 else { return "Set Sharing limit to at least 4,096 MiB." }
+        guard budget.ceiling >= 4096, budget.availableMiB >= 4096 + max(2048, budget.totalMiB / 8)
+        else { return "This Mac needs 4,096 MiB available beyond the benchmark reserve." }
+        guard !benchmarkRequesters.isEmpty else { return "No trusted requester is available. Review Fingerprint & devices." }
+        return nil
+    }
+
+    @discardableResult
+    func armWholeBenchmark(fingerprint: String, targetFingerprint: String, approved: Bool) -> Bool {
+        guard approved, benchmarkIssue(fingerprint: fingerprint) == nil,
+              benchmarkRequesters.contains(targetFingerprint), canApproveFromSheet() else { return false }
+        wholeBenchmarkPending = true
+        send(AgentCommand(op: "armWholeBenchmark", fingerprint: fingerprint, targetFingerprint: targetFingerprint))
+        return true
+    }
+
+    @discardableResult
+    func stopWholeBenchmark(fingerprint: String) -> Bool {
+        // Revocation also works while configuration, trust or capacity is changing.
+        guard ready, providingBenchmark, snapshot?.fingerprint == fingerprint else { return false }
+        send(AgentCommand(op: "stopWholeBenchmark", fingerprint: fingerprint))
+        return true
+    }
+
     func canTrust(_ device: DeviceInfo) -> Bool {
         guard ready, !configuring, !localRunActive, let snapshot, snapshot.persistent,
               accessError == nil, snapshot.retryAccess != true,
@@ -144,7 +194,7 @@ final class DiscoveryModel: ObservableObject {
         // Progress changes do not prevent stopping an in-flight transfer.
         if action == .cancel { return current.state == "preparing" }
         if action == .disable { return current.enabled && current.state != "removing" }
-        guard remembersSettings, !configuring, !localRunActive, current.purpose != nil,
+        guard remembersSettings, !configuring, !localRunActive, !providingBenchmark, current.purpose != nil,
               ["idle", "ready", "failed"].contains(current.state) else { return false }
         switch action {
         case .enable: return !current.enabled
@@ -188,7 +238,7 @@ final class DiscoveryModel: ObservableObject {
         return "\(alias) · \(session.fingerprint.prefix(8))"
     }
     var ready: Bool { started && snapshot != nil && !resetting && !pressure }
-    var canRequest: Bool { ready && !configuring && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
+    var canRequest: Bool { ready && !configuring && !providingBenchmark && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
     var accessError: String? { snapshot?.accessError.flatMap { $0.isEmpty ? nil : $0 } }
     var notice: String { accessError ?? (message.isEmpty ? (snapshot?.notice ?? "") : message) }
     var pending: Session? {
@@ -229,6 +279,7 @@ final class DiscoveryModel: ObservableObject {
         events?.stop()
         events = nil
         agent.stop()
+        wholeBenchmarkPending = false
         desired = nil
         configID = 0
         requested = nil
@@ -255,6 +306,7 @@ final class DiscoveryModel: ObservableObject {
         lastSnapshotTime = ProcessInfo.processInfo.systemUptime
         let previous = snapshot
         snapshot = next
+        if wholeBenchmarkPending { wholeBenchmarkPending = false }
         if configuring { desired = nil }
         idle = next.idle && !localRunActive
         if previous?.incoming?.id != next.incoming?.id || (previous?.outgoings ?? []).map(\.id) != next.outgoings.map(\.id) {
@@ -288,6 +340,7 @@ final class DiscoveryModel: ObservableObject {
         guard started else { return }
         wifiTest = false
         resetting = true
+        wholeBenchmarkPending = false
         desired = nil
         configID += 1
         requested = nil

@@ -60,7 +60,7 @@ private struct MeasuredLinks: View {
     }
 }
 
-private struct Fingerprint: View {
+struct Fingerprint: View {
     let title: String
     let value: String
 
@@ -413,7 +413,10 @@ struct SessionCard: View {
                 if let metrics = session.metrics, !metrics.isEmpty {
                     MeasuredLinks(model: model, metrics: metrics)
                 }
-                if session.workload.usesMetalHelper {
+                if session.wholeJob == true {
+                    Text("4,096 MiB process budget including the 2,048 MiB expert cache")
+                        .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                } else if session.workload.usesMetalHelper {
                     Text("\(session.used.formatted()) bytes of weights reserved · \(session.mib) MiB grant plus helper and Metal overhead")
                         .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                 } else if session.workload == .moe {
@@ -636,10 +639,16 @@ struct SessionCard: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .catalog:
-            Label(Workload.catalog.title, systemImage: "cpu").fontWeight(.medium)
-            Text(pending ? "Decline this request. Cluster models require prior trust and separate permission on this Mac." :
-                "CPU and Metal GPU · Verified model files on this Mac · Routed inputs can reveal prompt information.")
-                .font(.callout).foregroundStyle(.secondary)
+            if session.wholeJob == true {
+                Label("Public Qwen3 benchmark", systemImage: "speedometer").fontWeight(.medium)
+                Text("CPU and Metal GPU · Verified local weights · Only the three built-in groups for this order")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Label(Workload.catalog.title, systemImage: "cpu").fontWeight(.medium)
+                Text(pending ? "Decline this request. Cluster models require prior trust and separate permission on this Mac." :
+                    "CPU and Metal GPU · Verified model files on this Mac · Routed inputs can reveal prompt information.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         case .stage:
             Label(Workload.stage.title, systemImage: "square.stack.3d.up").fontWeight(.medium)
             if pending {
@@ -847,9 +856,11 @@ struct DevicesSheet: View {
                     ProgressView().controlSize(.small)
                 } else if item.enabled {
                     if WholeBenchmark.eligible(item) {
-                        Button("Benchmark…") { review = .benchmark(fingerprint) }
-                            .disabled(model.localRunActive || model.configuring || model.hasSessions ||
-                                      model.snapshot?.connecting == true)
+                        Button(model.providingBenchmark ? "Benchmark access…" : "Benchmark…") {
+                            review = .benchmark(fingerprint)
+                        }
+                        .disabled(!model.providingBenchmark && (model.localRunActive || model.configuring ||
+                                  model.hasSessions || model.snapshot?.connecting == true))
                     }
                     if item.state != "ready" {
                         Button("Import…") {
@@ -882,7 +893,11 @@ struct DevicesSheet: View {
     private var clusterModels: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Cluster models").font(.system(.title2, design: .rounded).bold())
-            Text("Choose which models this Mac can download and run. Computer trust alone does not grant model access.")
+            if model.providingBenchmark {
+                WholeBenchmarkStatus(model: model)
+            } else {
+                Text("Choose which models this Mac can download and run. Computer trust alone does not grant model access.")
+            }
             if let snapshot = model.snapshot, let items = snapshot.clusterModels, !items.isEmpty {
                 ForEach(items) { item in clusterRow(item, fingerprint: snapshot.fingerprint) }
             } else {
@@ -976,6 +991,7 @@ struct DevicesSheet: View {
     private var devices: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Fingerprint & devices").font(.system(.title2, design: .rounded).bold())
+            if model.providingBenchmark { WholeBenchmarkStatus(model: model) }
             if let error = model.accessError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)

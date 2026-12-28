@@ -166,6 +166,7 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 }
 
 func (a *agent) resetLocked(reason string) {
+	a.whole = nil
 	a.closeSDKLocked()
 	if a.connecting != nil {
 		a.connecting()

@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.28.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.29.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.28.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.29.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -246,3 +246,11 @@ The SDK requires canonical layer order for the full-bank path. For sparse evalua
 These source extensions require compatible agents and a matching sandboxed helper. Use the existing trusted catalog lease and a locally enabled revision. Operation 11 takes the same arguments as operation 10. The provider includes a big-endian unsigned 64-bit duration in nanoseconds after the success marker. The requester adds its socket duration for the SDK. Neither duration changes the row contents.
 
 Operation 12 takes the model and revision header used by operation 9 followed by one or more byte triples in slot, layer, expert order. The request names only new coordinates and distinct occupied slots. Both agents validate against the current mapping. The provider streams the nine selected planes from verified files directly into the reserved allocation. The worker accepts only upload chunks until that operation finishes. A failed transfer ends the session. A successful response commits the new mapping on each side. The [measurement guide](../RETENTION.md) covers opt-in flags and compatibility.
+
+### Paired public benchmark
+
+Version 0.29.0 adds operation 13 for a single verified Qwen revision. Both peers need a trusted integrated SDK catalog session, the enabled model and a 4,096 MiB grant. The [provider](../macOS/PAIRED_BENCHMARK.md) must also select the trusted requester in the foreground and explicitly allow two public orders. This permission is volatile, separate from the saved computer trust and valid for at most ten minutes.
+
+The fixed 24-byte body contains operation 13, model 1, the 20-byte revision, one byte for the order (0 or 1) and one for the phase. Each order needs a fresh grant. Phase 0 opens an empty bank, reserves the budget and verifies the local files. Phases 1 through 3 each run the next four bundled prompts in the same process. Phase 4 releases the budget. The sequence accepts no additional data, retries, arbitrary input or changes of order. Both agents validate the sequence.
+
+Each success begins with byte 1. Phase 0 has no payload. Each group returns four unsigned 64-bit values (first token and elapsed nanoseconds, logical KV bytes and peak bytes), followed by 128 unsigned 32-bit token IDs in lane order. Phase 4 returns seven unsigned 64-bit values (verification, setup and shutdown nanoseconds, reserve, initial and minimum headroom in MiB, peak observed bytes). All integers use big-endian encoding. Any missing reply, mismatched output, interrupted session or invalid frame invalidates the run.

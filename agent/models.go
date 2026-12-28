@@ -3,38 +3,40 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
-	ImportFolder string   `json:"importFolder,omitempty"` // Local desktop input only.
-	CatalogID    string   `json:"catalogID,omitempty"`
-	ModelEnabled *bool    `json:"modelEnabled,omitempty"`
-	SDKEnabled   *bool    `json:"sdkEnabled,omitempty"`
-	SaveSettings bool     `json:"saveSettings,omitempty"`
-	Reconnect    bool     `json:"reconnect,omitempty"` // SDK only. Reuse a verified computer pairing.
-	ConfigID     int      `json:"configID,omitempty"`
-	Remember     bool     `json:"remember,omitempty"` // Local approval only.
-	Trust        bool     `json:"trust,omitempty"`    // Local approval only.
-	Unlimited    bool     `json:"unlimited,omitempty"`
-	Goal         string   `json:"goal,omitempty"`
-	Workload     string   `json:"workload"`
-	Adaptive     bool     `json:"adaptive"`
-	Model        bool     `json:"model"`
-	Cpu          bool     `json:"cpu"`
-	Gpu          bool     `json:"gpu"`
-	Repetitions  int      `json:"repetitions"`
-	Op           string   `json:"op"`
-	Id           string   `json:"id"`
-	Peer         string   `json:"peer"`
-	Link         string   `json:"link"`
-	Address      string   `json:"address"`
-	Port         int      `json:"port"`
-	Links        []string `json:"links,omitempty"`
-	Browse       bool     `json:"browse"`
-	Offer        bool     `json:"offer"`
-	Limit        int      `json:"limit"`
-	Mib          int      `json:"mib"`
-	Seconds      int      `json:"seconds"`
-	Fingerprint  string   `json:"fingerprint"`
+	TargetFingerprint string   `json:"targetFingerprint,omitempty"`
+	ImportFolder      string   `json:"importFolder,omitempty"` // Local desktop input only.
+	CatalogID         string   `json:"catalogID,omitempty"`
+	ModelEnabled      *bool    `json:"modelEnabled,omitempty"`
+	SDKEnabled        *bool    `json:"sdkEnabled,omitempty"`
+	SaveSettings      bool     `json:"saveSettings,omitempty"`
+	Reconnect         bool     `json:"reconnect,omitempty"` // SDK only. Reuse a verified computer pairing.
+	ConfigID          int      `json:"configID,omitempty"`
+	Remember          bool     `json:"remember,omitempty"` // Local approval only.
+	Trust             bool     `json:"trust,omitempty"`    // Local approval only.
+	Unlimited         bool     `json:"unlimited,omitempty"`
+	Goal              string   `json:"goal,omitempty"`
+	Workload          string   `json:"workload"`
+	Adaptive          bool     `json:"adaptive"`
+	Model             bool     `json:"model"`
+	Cpu               bool     `json:"cpu"`
+	Gpu               bool     `json:"gpu"`
+	Repetitions       int      `json:"repetitions"`
+	Op                string   `json:"op"`
+	Id                string   `json:"id"`
+	Peer              string   `json:"peer"`
+	Link              string   `json:"link"`
+	Address           string   `json:"address"`
+	Port              int      `json:"port"`
+	Links             []string `json:"links,omitempty"`
+	Browse            bool     `json:"browse"`
+	Offer             bool     `json:"offer"`
+	Limit             int      `json:"limit"`
+	Mib               int      `json:"mib"`
+	Seconds           int      `json:"seconds"`
+	Fingerprint       string   `json:"fingerprint"`
 }
 type screen struct {
+	WholeBenchmark    *wholeView        `json:"wholeBenchmark,omitempty"`
 	ClusterModels     []clusterModel    `json:"clusterModels,omitempty"`
 	SDKEnabled        *bool             `json:"sdkEnabled,omitempty"`
 	SDKActive         bool              `json:"sdkActive,omitempty"`
@@ -86,6 +88,7 @@ type person struct {
 	Access      *accessView `json:"access,omitempty"`
 }
 type sessionView struct {
+	WholeJob  bool   `json:"wholeJob,omitempty"`
 	RequestID string `json:"requestID,omitempty"`
 	Reconnect bool   `json:"reconnect,omitempty"`
 	Caller    string `json:"caller,omitempty"`

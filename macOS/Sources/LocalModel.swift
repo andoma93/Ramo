@@ -378,7 +378,7 @@ final class LocalModelRunner: ObservableObject {
             panel.message = "Select a trusted local .\(sidecar.rawValue) file prepared for this checkpoint."
             return panel
         }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.28.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.29.0 installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -404,12 +404,12 @@ final class LocalModelRunner: ObservableObject {
         case .mapped:
             return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
         default:
-            return "Expert cache run failed. Check Ramo SDK 0.28.0, the streamed Qwen3 MoE model and available memory."
+            return "Expert cache run failed. Check Ramo SDK 0.29.0, the streamed Qwen3 MoE model and available memory."
         }
     }
 
     static func available(_ model: DiscoveryModel) -> Bool {
-        model.ready && !model.configuring && !model.hasSessions && model.snapshot?.connecting != true &&
+        model.ready && !model.configuring && !model.hasSessions && !model.providingBenchmark && model.snapshot?.connecting != true &&
             model.snapshot?.budget?.pauseReason != "pressure"
     }
 
@@ -483,7 +483,7 @@ final class LocalModelRunner: ObservableObject {
         // Observe resets directly. SwiftUI can coalesce a reset and the next idle snapshot.
         model.$snapshot.dropFirst().sink { [weak self] value in
             if value == nil || value?.incoming != nil || value?.outgoings.isEmpty != true ||
-                value?.connecting == true || value?.budget?.pauseReason == "pressure" {
+                value?.connecting == true || value?.wholeBenchmark != nil || value?.budget?.pauseReason == "pressure" {
                 self?.cancel()
             }
         }.store(in: &monitors)
@@ -767,7 +767,7 @@ struct LocalModelSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.28.0 and the matching backend. Only open models you trust.")
+            Text("Choose a trusted Python environment with Ramo SDK 0.29.0 and the matching backend. Only open models you trust.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker("Backend", selection: $backend) {
                 Text("GGUF · llama.cpp").tag(LocalBackend.llama)

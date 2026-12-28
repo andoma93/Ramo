@@ -48,6 +48,10 @@ func TestCatalogLoopbackSelection(t *testing.T) {
 }
 
 func loopbackCatalog(t *testing.T, model modelShape) (*agent, *agent, string) {
+	return loopbackCatalogGrant(t, model, false)
+}
+
+func loopbackCatalogGrant(t *testing.T, model modelShape, whole bool) (*agent, *agent, string) {
 	t.Helper()
 	root, helper, worker := os.Getenv("RAMO_TEST_CLUSTER_ROOT"), os.Getenv("RAMO_TEST_EXPERT"), os.Getenv("RAMO_WORKER")
 	if root == "" || helper == "" || worker == "" || !expertSupported {
@@ -110,6 +114,30 @@ func loopbackCatalog(t *testing.T, model modelShape) (*agent, *agent, string) {
 	}
 	req := expertCommand("request", randomID())
 	req.Workload, req.Unlimited, req.Reconnect = "catalog", true, true
+	if whole {
+		if model.id != qwenModel {
+			t.Fatal("Expected Qwen.")
+		}
+		b.mu.Lock()
+		b.limit = wholeBudgetMiB
+		b.mu.Unlock()
+		req.Mib = wholeBudgetMiB
+		start := time.Now()
+		for {
+			status, _ := b.catalog.prepare(t.Context(), qwenModel)
+			if status == 2 {
+				break
+			}
+			if status == 0 || time.Since(start) > 90*time.Second {
+				t.Fatal("Offline provider preflight failed.")
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		b.action(command{Op: "armWholeBenchmark", Fingerprint: owner.fingerprint, TargetFingerprint: user.fingerprint})
+		if v := b.snapshot().WholeBenchmark; v == nil || v.Orders != 2 {
+			t.Fatal("Check provider memory and explicit public job approval.")
+		}
+	}
 	a.mu.Lock()
 	a.startReviewLocked([]route{r}, req)
 	a.mu.Unlock()
@@ -119,6 +147,7 @@ func loopbackCatalog(t *testing.T, model modelShape) (*agent, *agent, string) {
 	}
 	confirm := expertCommand("confirm", out.Id)
 	confirm.Workload = "catalog"
+	confirm.Mib = req.Mib
 	invoke(t, a, query{command: confirm})
 	out = waitFor(t, a, func(v screen) bool { return v.Outgoing == nil || v.Outgoing.State == "active" }).Outgoing
 	in := b.snapshot().Incoming
@@ -145,7 +174,7 @@ func TestCatalogPythonLoopback(t *testing.T) {
 	if !ok {
 		t.Fatal("Select a supported RAMO_TEST_CLUSTER_MODEL.")
 	}
-	a, b, id := loopbackCatalog(t, model)
+	a, b, id := loopbackCatalogGrant(t, model, os.Getenv("RAMO_TEST_WHOLE_PAIR") == "1")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 	defer cancel()
 	// Reproduce two desktops whose model stores are already verified.

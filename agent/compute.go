@@ -251,7 +251,11 @@ func (a *agent) startCompute(s *session) bool {
 	s.compute = engine
 	go func() {
 		<-engine.done
-		a.end(s, "Inference worker stopped or expired.")
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if s.compute == engine {
+			a.endLocked(s, "Inference worker stopped or expired.")
+		}
 	}()
 	return true
 }

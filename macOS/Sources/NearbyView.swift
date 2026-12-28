@@ -213,7 +213,9 @@ struct NearbyView: View {
                     }
                     Divider()
                     HStack {
-                        if workspace == .nearby, let pending = model.pending, pending.workload == .stage, model.accessError == nil {
+                        if model.providingBenchmark {
+                            WholeBenchmarkStatus(model: model)
+                        } else if workspace == .nearby, let pending = model.pending, pending.workload == .stage, model.accessError == nil {
                             Text("Review the checks above, then scroll down.")
                             Spacer()
                             Button {
@@ -328,7 +330,8 @@ struct NearbyView: View {
                 Button { panel = .local } label: {
                     Label("Local model…", systemImage: "text.bubble")
                 }
-                .disabled(!model.ready || model.configuring || model.hasSessions || model.localRunActive || model.snapshot?.connecting == true)
+                .disabled(!model.ready || model.configuring || model.hasSessions || model.localRunActive ||
+                          model.providingBenchmark || model.snapshot?.connecting == true)
                 .help(model.hasSessions ? "End all sessions to run a local model" :
                           "Generate text on this Mac using a trusted Python environment")
                 if let items = model.snapshot?.clusterModels, !items.isEmpty {
