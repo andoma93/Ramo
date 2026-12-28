@@ -638,16 +638,25 @@ The [read and pipeline measurements](PARALLEL.md) show why **Skip repeat hints**
 - [x] Measure advice and copy times by miss count and reuse, including fresh pools and 128-token replies.
 - [x] Separate packing, exchange, provider IPC, transport estimate and conversion in a local timing fixture. Reuse one bank for two sets on the physical M2 Pro. Verify in-flight revocation with isolated identities.
 - [x] Compare prompt-only delegation and overlapping independent requests on both Macs. Check every answer, measure latency and throughput separately and keep the benchmark local when the measured transfer would cost more.
-- [ ] Measure the provider and transport components separately on the physical link with both agents upgraded. The installed v3 agents support ordinary bank evaluation only.
+- [ ] Measure the provider and transport components separately on the physical link with both agents upgraded. The older provider supports ordinary bank evaluation only.
 - [ ] Sustain 35 decode tokens/s per changed prompt and outperform the matched M5 controls on two computers.
 
 With 4,096 MiB of local cache, the M5 finished 24 answers in 60.09 seconds. The fastest two-Mac run finished in 60.79 seconds after a 21.21-second upload over USB networking. Alternating independent answers hid 95.8% of exchange time but took 64.64 seconds before upload costs. The automatic benchmark selected local execution for both latency and throughput.
 
 ### Step 35.10 — Test larger units of parallel work
 
-- [ ] Separate the cost of two active KV caches from expert eviction. Measure shared expert IDs, copies and page faults on the same pairs. Test grouping compatible rows in one local dispatch with an exact token check.
-- [ ] Compare independent request placement with splitting one bank per token. Measure the provider's sustainable model capacity first. Keep weights in the approved session, include startup and release them on closure or revocation.
-- [ ] Repeat the strongest local and distributed controls in reverse order at the same active budget. Use updated agents for the timing breakdown and test a verified Thunderbolt IP route separately from USB. Require gains on both prompt sets and report the slowest reply.
+- [x] Measure shared expert IDs, copies and page faults on the same pairs. Separate a second live KV cache from interleaving and group compatible expert rows while checking every output token.
+- [x] Check the provider's capacity before placing an independent request. Compare one remote bank on one lane with the same bank on both. Reuse weights within the grant, include startup and verify release.
+- [x] Repeat local, hybrid and grouped remote trials in reverse order on verified USB networking. Compare both prompt sets at the same cache budget, including the slowest answer.
+- [ ] Verify a Thunderbolt IP route with two updated agents. Separate provider work from transport and require a gain on both prompt sets in both orders.
+
+The [paired measurements](PAIRS.md) show that keeping two attention caches alive added 24 MiB. Alternating the two answers increased copies into the expert pool from 204 to 349 GiB. Grouping local expert work raised total throughput by 9–12% on the repeated local controls, but slowed individual answers. The M2 Pro's physical memory cannot hold a second resident copy of this checkpoint with a 2,048-token context. Its sustainable budget was unavailable. The benchmark keeps a request local when it cannot verify capacity or a speed advantage.
+
+### Step 35.11 — Reduce the work per answer
+
+- [ ] Test expert reuse across adjacent decode steps on the M5. Compare time waiting for rows, copies, page faults and the slowest individual reply at fixed memory. Keep the 35 tokens/s target per changed prompt.
+- [ ] Measure whether moving a larger contiguous unit of work to the M2 Pro saves more local work than it adds in synchronization. Check capacity and token parity before timing. Include the first upload and reuse within the same approved session.
+- [ ] Repeat with both agents on 0.26.0 or later, first on USB and then on a verified Thunderbolt bridge. Compare each route with fresh local controls. Keep the benchmark local until both prompt sets and the complete processes finish faster in both orders.
 
 ### Step 36 — Evaluate placement on physical computers
 

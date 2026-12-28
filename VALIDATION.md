@@ -11,7 +11,15 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
 
-## Version 0.26.0 development results
+## Version 0.26.0 release checks
+
+The [source build](https://github.com/andoma93/Ramo/actions/runs/52252949515) passed on Apple silicon macOS, Linux x64 and Windows x64. The final SDK test runs reported 389 tests with 12 skips in the base environment and 427 with four skips under MLX. The 54 example tests passed under MLX and five were skipped in the base environment. The desktop suite reported 27 tests with one skip. All 33 SDK source files matched the installed test environment and the wheel.
+
+The [developer preview](https://github.com/andoma93/Ramo/releases/tag/v0.26.0) is signed ad hoc and has not been notarized. The Mac disk image and application signature passed verification. All seven public release assets matched their local copies. The published Sparkle feed matched the signed release feed. An isolated update check using the 0.22.0 host and its Sparkle framework detected 0.26.0 (build 27). This check stopped before installation. The M5 was updated locally from 0.23.0, retained its paired identity and reconnected using the desktop SDK.
+
+See the [paired controls](PAIRS.md) for the additional step 35.10 measurements, including checks of the physical IP route, release after each trial and timing limits with an older provider.
+
+### Earlier 0.26.0 development results
 
 The [read-hint comparison](PARALLEL.md) covers 144 full-model M5 answers at 5,120 MiB. The 96 short answers, 24 longer answers and 24 instrumented answers matched all 6,912 reference tokens by length and digest. An earlier 6,000 MiB trial changed capacity and was excluded. The optional filter remains off because longer replies and overall generation did not improve.
 
@@ -21,7 +29,7 @@ The Swift model runner used a simulated discovery connection with the real MLX w
 
 Two 0.26.0 agents and a real native helper completed 32 timed loopback calls on a small synthetic layout. An isolated revocation test interrupted an active request and verified cleanup. The tests used temporary identities and left the paired computers' trust intact.
 
-Swift, Go and 36 Rust tests passed. Python discovery reported 374 base SDK tests with 12 skips, 412 MLX SDK tests with four skips and 27 desktop tests with one skip. All 41 example tests and nine separate native tests passed. The 33 Python and native SDK files matched the built wheel and installed test environment. The local Apple silicon app build 27 passed strict ad hoc signature and DMG verification. It is unnotarized. In-place installation and update delivery were not tested.
+Swift, Go and 36 Rust tests passed. Python discovery reported 374 base SDK tests with 12 skips, 412 MLX SDK tests with four skips and 27 desktop tests with one skip. All 41 example tests and nine separate native tests passed. These counts precede the paired experiments and release checks above.
 
 ## Version 0.25.0 development results
 
