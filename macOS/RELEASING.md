@@ -40,4 +40,4 @@ The feed is a single preview channel. A GitHub prerelease included in the feed i
 
 The [Desktop workflow](../.github/workflows/desktop.yml) checks a tag against its exact commit and a feed-only push against its parent. It reuses an earlier push only when all three platform jobs passed. The release check also verifies the signed feed and version on a feed-only push. Use the original run for the Linux and Windows archives. Pull requests and manual runs always build all three platforms.
 
-If GitHub cannot assign a hosted Mac, choose **Re-run failed jobs**. The first attempt uses macOS 26 and a re-run requests macOS 15. Both use Apple silicon. Check the job annotations before retrying. A test failure requires investigation.
+The first attempt uses macOS 26. A re-run requests macOS 15. Both use Apple silicon. For repository pushes, [runner recovery](../.github/workflows/retry-mac.yml) requests one retry if GitHub confirms that no Mac was assigned, no step ran and all other jobs passed. The original failure can still trigger a GitHub notification. For a pull request, use **Re-run failed jobs** after checking the annotations. A test failure requires investigation.
