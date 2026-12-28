@@ -179,10 +179,11 @@ private enum ApprovalChoice {
 private struct TrustScope: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Automatic access to all current Ramo workloads", systemImage: "checkmark.shield")
+            Label("Automatic access to enabled Ramo workloads", systemImage: "checkmark.shield")
                 .fontWeight(.semibold).foregroundStyle(.tint)
             Text("Trust covers the app and any SDK tools or benchmarks using this fingerprint on the requester’s account.")
             Text("Includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
+            Text("Cluster models also require separate permission for each model on this Mac.")
             Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
             Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
         }
@@ -444,7 +445,7 @@ struct SessionCard: View {
                     Text(verbatim: session.result).textSelection(.enabled)
                 }
             }
-            if pending {
+            if pending && session.workload != .catalog {
                 if session.workload.usesMetalHelper {
                     if let issue = model.expertIssue {
                         Label(issue, systemImage: "exclamationmark.triangle")
@@ -634,6 +635,11 @@ struct SessionCard: View {
                 Text("Built-in Metal helper · CPU and GPU · In-memory weights and derived inputs")
                     .font(.callout).foregroundStyle(.secondary)
             }
+        case .catalog:
+            Label(Workload.catalog.title, systemImage: "cpu").fontWeight(.medium)
+            Text(pending ? "Decline this request. Cluster models require prior trust and separate permission on this Mac." :
+                "CPU and Metal GPU · Verified model files on this Mac · Routed inputs can reveal prompt information.")
+                .font(.callout).foregroundStyle(.secondary)
         case .stage:
             Label(Workload.stage.title, systemImage: "square.stack.3d.up").fontWeight(.medium)
             if pending {
@@ -684,7 +690,7 @@ struct SessionCard: View {
                 }
             } else {
                 Button(pending || session.state == "offer" ? "Decline" : "Cancel") { model.close(session) }
-                if pending {
+                if pending && session.workload != .catalog {
                     Button(approvalTitle) {
                         if let amount, let duration, approval != .trusted || trustConfirmed {
                             model.allow(session, mib: amount, seconds: duration, compared: compared,
@@ -716,16 +722,26 @@ struct DevicesSheet: View {
     private enum Review {
         case trust(DeviceInfo)
         case sdk(String)
+        case cluster(ClusterModel, ClusterModelAction, String)
     }
     @State private var review: Review?
     @State private var reviewFailed = false
+    @State private var showingModels: Bool
+    @State private var importFailed = false
+
+    init(model: DiscoveryModel, showingModels: Bool = false) {
+        self.model = model
+        _showingModels = State(initialValue: showingModels)
+    }
 
     var body: some View {
         Group {
             switch review {
             case .trust(let device): trustReview(device)
             case .sdk(let fingerprint): sdkReview(fingerprint)
-            case nil: devices
+            case .cluster(let item, let action, let fingerprint): clusterReview(item, action, fingerprint)
+            case nil:
+                if showingModels { clusterModels } else { devices }
             }
         }
         .padding(24).frame(width: 520)
@@ -762,7 +778,129 @@ struct DevicesSheet: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    @ViewBuilder private func reviewActions(_ title: String, available: Bool, submit: @escaping () -> Bool) -> some View {
+    private func clusterReview(_ item: ClusterModel, _ action: ClusterModelAction, _ fingerprint: String) -> some View {
+        let remove = action == .remove
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(remove ? "Remove model files?" : "Enable this cluster model?")
+                .font(.system(.title2, design: .rounded).bold())
+            Label(item.title, systemImage: "cpu").fontWeight(.semibold)
+            Text("\(item.purpose ?? item.id) · \(item.size) on disk").foregroundStyle(.secondary)
+            if remove {
+                Text("Ramo will delete its local copy, including any completed parts. You can import or download the files again later.")
+            } else {
+                Text("The local SDK or any trusted computer can trigger an automatic download of this exact revision from Hugging Face.")
+                    .fontWeight(.medium)
+                Text("Trusted computers can use this model with the CPU and Metal GPU while Offer memory is on. Experts may stay in memory during a session within your sharing limit.")
+                Text("Ramo verifies the files and keeps at least 5 GiB of disk space free during download. Routed inputs can reveal prompt information.")
+                Text("Permission survives restarts for this revision. Disable it here to stop access. Removing files is a separate action.")
+                    .foregroundStyle(.secondary)
+            }
+            reviewActions(remove ? "Remove files" : "Enable model",
+                          available: model.canChangeClusterModel(item, action, fingerprint: fingerprint),
+                          destructive: remove) {
+                model.changeClusterModel(item, action, fingerprint: fingerprint)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func clusterRow(_ item: ClusterModel, fingerprint: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).fontWeight(.semibold)
+                    Text("\(item.purpose ?? "Unavailable") · \(item.size)").font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle(item.title, isOn: Binding(get: { item.enabled }, set: { enabled in
+                    if enabled {
+                        reviewFailed = false
+                        review = .cluster(item, .enable, fingerprint)
+                    } else {
+                        model.changeClusterModel(item, .disable, fingerprint: fingerprint)
+                    }
+                }))
+                .toggleStyle(.switch).labelsHidden()
+                .disabled(!model.canChangeClusterModel(item, item.enabled ? .disable : .enable, fingerprint: fingerprint))
+            }
+            if item.state == "preparing" && item.bytes > 0 {
+                let fraction = Double(min(item.bytes, max(0, item.done))) / Double(item.bytes)
+                ProgressView(value: fraction)
+                    .accessibilityLabel("Preparing \(item.title)")
+            }
+            HStack {
+                if item.state == "preparing" {
+                    let bytes = min(max(0, item.done), max(0, item.bytes))
+                    Text("Preparing · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary))")
+                        .monospacedDigit()
+                } else {
+                    Text(item.status).foregroundStyle(item.state == "failed" ? Color.orange : Color.secondary)
+                }
+                Spacer()
+                if item.state == "preparing" {
+                    Button("Cancel") { model.changeClusterModel(item, .cancel, fingerprint: fingerprint) }
+                        .disabled(!model.canChangeClusterModel(item, .cancel, fingerprint: fingerprint))
+                } else if item.state == "removing" {
+                    ProgressView().controlSize(.small)
+                } else if item.enabled {
+                    if item.state != "ready" {
+                        Button("Import…") {
+                            let panel = LocalModelRunner.selectionPanel(environment: false, folder: true)
+                            panel.message = "Select the original local folder for \(item.title). Ramo will verify and copy its model files without a download."
+                            panel.prompt = "Import"
+                            if panel.runModal() == .OK, let url = panel.url {
+                                importFailed = !model.changeClusterModel(item, .importFolder, fingerprint: fingerprint, source: url)
+                            }
+                        }
+                        .disabled(!model.canChangeClusterModel(item, .importFolder, fingerprint: fingerprint))
+                    }
+                    Button(item.state == "ready" ? "Verify again" : "Prepare now") {
+                        model.changeClusterModel(item, .prepare, fingerprint: fingerprint)
+                    }
+                    .disabled(!model.canChangeClusterModel(item, .prepare, fingerprint: fingerprint))
+                } else {
+                    Button("Remove files…", role: .destructive) {
+                        reviewFailed = false
+                        review = .cluster(item, .remove, fingerprint)
+                    }
+                    .disabled(!model.canChangeClusterModel(item, .remove, fingerprint: fingerprint))
+                }
+            }
+            .font(.callout)
+        }
+        .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var clusterModels: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Cluster models").font(.system(.title2, design: .rounded).bold())
+            Text("Choose which models this Mac can download and run. Computer trust alone does not grant model access.")
+            if let snapshot = model.snapshot, let items = snapshot.clusterModels, !items.isEmpty {
+                ForEach(items) { item in clusterRow(item, fingerprint: snapshot.fingerprint) }
+            } else {
+                Text("Cluster models are unavailable with this agent.").foregroundStyle(.secondary)
+            }
+            if importFailed {
+                Text("Choose a local folder while this model is enabled and Ramo is in front.").foregroundStyle(.orange)
+            }
+            Text("Import copies matching files from disk. Prepare now downloads missing or damaged files. Keep 5 GiB free beyond the model size.")
+            Text("Disabling a model or cancelling preparation ends cluster model access and integrated SDK sessions. Disable the model before removing files.")
+                .font(.callout).foregroundStyle(.secondary)
+            if !model.notice.isEmpty {
+                Text(verbatim: model.notice).lineLimit(3).foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                Button("Fingerprint & devices") { showingModels = false }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func reviewActions(_ title: String, available: Bool, destructive: Bool = false,
+                                            submit: @escaping () -> Bool) -> some View {
         if let error = model.accessError {
             Text(error).foregroundStyle(.orange)
         } else if !available {
@@ -776,7 +914,7 @@ struct DevicesSheet: View {
         HStack {
             Spacer()
             Button("Cancel") { review = nil }.keyboardShortcut(.cancelAction)
-            Button(title) {
+            Button(title, role: destructive ? .destructive : nil) {
                 if submit() { review = nil }
                 else { reviewFailed = true }
             }
@@ -888,6 +1026,14 @@ struct DevicesSheet: View {
                 Text("No saved devices.").foregroundStyle(.secondary)
             }
             HStack {
+                if let items = model.snapshot?.clusterModels, !items.isEmpty {
+                    Button { showingModels = true } label: {
+                        Label("Cluster models…", systemImage: "cpu")
+                    }
+                    if items.contains(where: \.busy) {
+                        ProgressView().controlSize(.small).accessibilityLabel("Updating cluster models")
+                    }
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }

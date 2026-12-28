@@ -134,12 +134,45 @@ final class DiscoveryModel: ObservableObject {
         return true
     }
 
+    func canChangeClusterModel(_ item: ClusterModel, _ action: ClusterModelAction, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent,
+              fingerprint == snapshot.fingerprint, fingerprint.utf8.count == 64,
+              fingerprint.allSatisfy(\.isHexDigit),
+              let entries = snapshot.clusterModels?.filter({ $0.id == item.id }), entries.count == 1,
+              let current = entries.first, current.bytes == item.bytes, current.bytes > 0,
+              current.enabled == item.enabled, current.state == item.state else { return false }
+        // Progress changes do not prevent stopping an in-flight transfer.
+        if action == .cancel { return current.state == "preparing" }
+        if action == .disable { return current.enabled && current.state != "removing" }
+        guard remembersSettings, !configuring, !localRunActive, current.purpose != nil,
+              ["idle", "ready", "failed"].contains(current.state) else { return false }
+        switch action {
+        case .enable: return !current.enabled
+        case .prepare, .importFolder: return current.enabled
+        case .remove: return !current.enabled
+        case .cancel, .disable: return false
+        }
+    }
+
+    @discardableResult
+    func changeClusterModel(_ item: ClusterModel, _ action: ClusterModelAction, fingerprint: String,
+                            source: URL? = nil) -> Bool {
+        guard (action == .importFolder) == (source != nil) else { return false }
+        if let source, !LocalModelRunner.validCheckpoint(source, for: .mlx) { return false }
+        guard canChangeClusterModel(item, action, fingerprint: fingerprint),
+              action == .disable || action == .cancel || canApproveFromSheet() else { return false }
+        let enabled: Bool? = action == .enable ? true : action == .disable ? false : nil
+        send(AgentCommand(op: action.operation, fingerprint: fingerprint, catalogID: item.id,
+                          modelEnabled: enabled, importFolder: source?.path))
+        return true
+    }
+
     func grantLimit(_ request: Session) -> Int {
         min(request.mib, sharingLimit ?? 0, budget.ceiling)
     }
 
     func canRemember(_ session: Session) -> Bool {
-        accessError == nil && snapshot?.retryAccess != true && snapshot?.persistent == true &&
+        session.workload != .catalog && accessError == nil && snapshot?.retryAccess != true && snapshot?.persistent == true &&
         session.matches(pending) && session.automatic != true && session.canSaveCaller &&
         enabled.contains(where: { $0.id == session.route }) && (!session.workload.usesMetalHelper || expertIssue == nil)
     }

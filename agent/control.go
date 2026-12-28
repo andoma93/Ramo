@@ -134,7 +134,16 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		s.Workload, s.Adaptive = p.Workload, p.Adaptive
 		s.wire = p.Id
 		s.State = "pending"
+		if s.Workload == "catalog" {
+			s.catalogApproved = s.Caller == "sdk" && s.wireTrust && s.RequestedUnlimited && a.catalog.allowed("") && a.trustsLocked(pin)
+		}
 		approval, automatic := a.savedApprovalLocked(s)
+		if s.Workload == "catalog" && (!automatic || !approval.Trust || !s.catalogApproved) {
+			s.cancel()
+			a.mu.Unlock()
+			send(c, packet{Op: "busy"})
+			return
+		}
 		if !automatic && time.Since(a.lastPrompt) < 3*time.Second {
 			s.cancel()
 			a.mu.Unlock()
@@ -209,7 +218,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		defer stop()
 		if send(c, packet{Op: "data"}) == nil {
 			switch s.Workload {
-			case "qwen", "stage":
+			case "qwen", "stage", "catalog":
 				a.serveExperts(c, s)
 			case "moe":
 				a.serveCompute(c, s)

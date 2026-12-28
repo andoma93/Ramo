@@ -22,6 +22,7 @@ The desktop reports `sdkEnabled` and `sdkActive` separately. The bridge accepts 
 | `blocks` | SDK allocation, sequential write, read and release | Application data, memory and duration |
 | `moe` | Fixed CPU predictions, independent jobs or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
 | `qwen` | Evaluate one uploaded 4-bit MLX expert bank at a time | Model, CPU, Metal GPU, at least 384 MiB and duration. Adaptive placement disabled |
+| `catalog` (source preview) | Load selected pinned experts from the provider's disk | Existing trusted integrated SDK, open-ended grant, separate local permission for the selected revision, CPU, Metal GPU and at least 384 MiB |
 | `stage` | Run one to four consecutive Qwen3 decoder layers with attention, routing and a KV cache | Separate model, CPU and Metal GPU approval, at least 448 MiB and duration. Adaptive placement disabled |
 
 Each grant has one workload. Only `qwen` and `stage` allow GPU use. A one-time or limited approval for either workload cannot authorize the other. Trusting a computer allows separate requests for both. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
@@ -223,3 +224,25 @@ Explicit network or quota changes, **Stop all** and desktop safety resets on det
 ## Scope
 
 This prototype trusts both owners with the data their machines receive. Process separation cannot prevent OS swapping or crash dumps. Anyone controlling an endpoint may inspect data there. First-use pairing and platform protections require independent review. Use trusted links only. See [validation](../VALIDATION.md) for limitations.
+
+## Prepared model protocol
+
+The [cluster preview](../CLUSTER_MODELS.md) adds an optional workload on protocol v3 with revision `pinned-experts-v1`. Legacy peers cannot approve it. A trusted computer needs the provider's additional local opt-in. The desktop stores the model permission against the owner's public identity, model ID and revision. Desktop-only commands enable or disable a model, prepare it now, import a selected local folder, cancel an operation or remove the disabled model. The SDK cannot issue those commands. Only its local `prepareLocalModel` reply can include the requester's verified path.
+
+The existing authenticated expert transport uses the following body formats. Code 1 selects Qwen3 and code 2 selects DeepSeek V2 Lite. A model header consists of an operation byte, one model byte and 20 revision bytes. The [manifest](modelstore/manifest.json) independently fixes SHA-256 for each complete asset. Normal successful replies start with byte 1.
+
+| Operation | Request after the operation byte | Reply after success byte |
+| --- | --- | --- |
+| 8 | Model and revision | One status byte, 0 for unavailable, 1 for preparing or 2 for ready |
+| 9 | Model and revision, then distinct pairs of one layer byte and one expert byte | Empty after reserving the selected rows |
+| 10 | Count, distinct slot bytes in assignment order as requested by the router, one little-endian 2,048-element activation | One raw 4,096-byte vector per selected slot in request order |
+| 3 or 7 | Existing Qwen batch format on a complete 128-slot bank | Reduced answer, with timing for operation 7 |
+| 4 | Empty | Empty after releasing the selection |
+
+The SDK requires canonical layer order for the full-bank path. For sparse evaluation it resolves coordinates to slots from one layer per call, up to eight BF16 rows on Qwen or six FP16 rows on DeepSeek. The provider reads the approved rows through verified file descriptors and streams local chunks to its bundled helper. A grant holds at most 128 Qwen or 64 DeepSeek rows. The SDK can release and reload without closing the grant. Operations for uploading weights, storage and decoder stages are rejected on this workload.
+
+### Catalog timing and replacement
+
+These source extensions require compatible agents and a matching sandboxed helper. Use the existing trusted catalog lease and a locally enabled revision. Operation 11 takes the same arguments as operation 10. The provider includes a big-endian unsigned 64-bit duration in nanoseconds after the success marker. The requester adds its socket duration for the SDK. Neither duration changes the row contents.
+
+Operation 12 takes the model and revision header used by operation 9 followed by one or more byte triples in slot, layer, expert order. The request names only new coordinates and distinct occupied slots. Both agents validate against the current mapping. The provider streams the nine selected planes from verified files directly into the reserved allocation. The worker accepts only upload chunks until that operation finishes. A failed transfer ends the session. A successful response commits the new mapping on each side. Slot replacement requires a matching development SDK.

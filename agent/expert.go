@@ -28,6 +28,9 @@ const (
 // The fixed bank size is charged in full as soon as initialization succeeds.
 // Runtime, transfer buffers, and accelerator overhead are additional.
 type expertBank struct {
+	coords          string // Immutable layer/expert byte pairs in physical slot order.
+	catalog         byte
+	slots           int
 	size, remaining int
 	width, top      int
 	// A stage owns complete layers and an ordered KV cache. The existing
@@ -48,6 +51,24 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 	stage := work == "stage"
 	if !mlxWorkload(work) || len(body) == 0 || len(body) > chunk+1 ||
 		(bank.size != 0 && (bank.layers != 0) != stage) {
+		return bank, 0, errProtocol
+	}
+	if work == "catalog" {
+		switch body[0] {
+		case cachePrepare, cacheLoad, cacheRows, cacheTimedRows, cachePatch:
+			return bank.planCached(body)
+		case 3, expertTimed:
+			if bank.catalog != 1 || bank.slots != 128 {
+				return bank, 0, errProtocol
+			}
+		case 4:
+			if bank.catalog == 0 {
+				return bank, 0, errProtocol
+			}
+		default:
+			return bank, 0, errProtocol
+		}
+	} else if bank.catalog != 0 {
 		return bank, 0, errProtocol
 	}
 	switch body[0] {
@@ -205,14 +226,27 @@ func (e *engine) expert(body []byte, expected int) ([]byte, error) {
 	return reply, err
 }
 
+// Timed envelopes are stripped before the frame reaches the native helper.
+func timedHelperOp(op byte) byte {
+	switch op {
+	case expertTimed:
+		return 3
+	case cacheTimedRows:
+		return cacheRows
+	default:
+		return 0
+	}
+}
+
 // Only the provider sees the two endpoints of this monotonic interval.
 // Include pipe I/O and helper execution, excluding network I/O. The helper
 // always receives the original opcode and never supplies timing metadata.
 func (e *engine) expertReply(body []byte, expected int) ([]byte, error) {
-	if body[0] != expertTimed {
+	op := timedHelperOp(body[0])
+	if op == 0 {
 		return e.expert(body, expected)
 	}
-	body[0] = 3 // This validated frame belongs to the provider.
+	body[0] = op // This validated frame belongs to the provider.
 	start := time.Now()
 	reply, err := e.expert(body, expected-expertTimingBytes)
 	elapsed := time.Since(start)
@@ -233,6 +267,9 @@ func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.live(s) || s.State != "active" || !mlxWorkload(s.Workload) || !validWork(s.Workload, s.Adaptive, s.Mib) {
+		return expertBank{}, 0, errWorkload
+	}
+	if s.Workload == "catalog" && (!s.Trusted || !s.Unlimited || s == a.in && (!s.catalogApproved || !a.authorizedLocked(s))) {
 		return expertBank{}, 0, errWorkload
 	}
 	next, n, err := s.bank.plan(s.Workload, body)
@@ -292,7 +329,12 @@ func (a *agent) serveExperts(c net.Conn, s *session) {
 		if err != nil {
 			return
 		}
-		reply, err := s.compute.expertReply(body, expected)
+		var reply []byte
+		if s.Workload == "catalog" {
+			reply, err = a.catalogReply(s, body, expected)
+		} else {
+			reply, err = s.compute.expertReply(body, expected)
+		}
 		if err != nil || !a.commitExpert(s, bank) {
 			return
 		}
@@ -313,7 +355,8 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	}
 	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(expertStep+timeout)))
 	var start time.Time
-	if body[0] == expertTimed {
+	timed := timedHelperOp(body[0]) != 0
+	if timed {
 		start = time.Now()
 	}
 	if err := writeExpert(s.data, body); err != nil {
@@ -323,7 +366,7 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if body[0] == expertTimed {
+	if timed {
 		// The requester measures the enclosing socket exchange on its own
 		// clock. Only the local SDK sees this second duration.
 		elapsed := time.Since(start)

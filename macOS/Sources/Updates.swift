@@ -86,7 +86,7 @@ struct UpdateSettings: View {
                 Toggle("Restart Ramo when idle", isOn: Binding(
                     get: { updates.automaticRestart }, set: updates.setRestart))
                     .disabled(!updates.automaticDownloads || !updates.automaticChecks)
-                Text("Automatic restarts wait until discovery and all requests, checks, local model runs and sessions have stopped. Otherwise, Sparkle can install a downloaded update when you quit.")
+                Text("Automatic restarts wait until discovery and all requests, checks, model transfers, local model runs and sessions have stopped. Otherwise, Sparkle can install a downloaded update when you quit.")
                     .font(.callout).foregroundStyle(.secondary)
                 if updates.pendingRestart {
                     Label("Update ready. Quit Ramo to install now.", systemImage: "arrow.down.circle")

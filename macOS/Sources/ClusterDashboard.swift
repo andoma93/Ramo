@@ -75,7 +75,7 @@ struct ClusterReport {
         switch session.workload {
         case .memory, .blocks: storageCount += 1
         case .moe: cpuCount += 1
-        case .stage, .qwen: metalCount += 1
+        case .stage, .qwen, .catalog: metalCount += 1
         }
     }
 

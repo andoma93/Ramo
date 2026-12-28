@@ -782,6 +782,84 @@ struct ModelTests {
         precondition(model.savedPermissions.isEmpty && agent.commands.isEmpty)
     }
 
+    @MainActor static func clusterModelTests() throws {
+        let agent = FakeAgent()
+        var foreground = false
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, canApproveFromSheet: { foreground },
+                                   metalName: "Metal", macOSMajor: 15, expertHelperAvailable: { true })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let json = """
+        {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":true,"browse":false,"offer":false,
+         "links":[],"peers":[],"known":[],"limit":512,"outgoings":[],"notice":"",
+         "clusterModels":[{"id":"qwen3-30b-a3b-4bit","enabled":false,"bytes":17179869184,"done":0,"state":"idle"},
+                          {"id":"deepseek-v2-lite-chat-4bit","enabled":false,"bytes":9000000000,"done":0,"state":"idle"}]}
+        """
+        var local = try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8))
+        let item = local.clusterModels![0]
+        precondition(item.size.contains("GiB") && item.purpose == "Qwen3 inference")
+        precondition(local.clusterModels![1].purpose?.contains("only") == true)
+        update(screen(persistent: true))
+        precondition(!model.canChangeClusterModel(item, .enable, fingerprint: ourKey))
+        update(local)
+        precondition(!model.changeClusterModel(item, .enable, fingerprint: peerKey))
+        precondition(!model.changeClusterModel(item, .enable, fingerprint: ourKey))
+        foreground = true
+        precondition(!model.changeClusterModel(item, .prepare, fingerprint: ourKey))
+        precondition(model.changeClusterModel(item, .enable, fingerprint: ourKey))
+        func check(_ op: String, enabled: Bool? = nil) throws {
+            let data = try JSONEncoder().encode(agent.take(op))
+            let wire = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(wire.count == (enabled == nil ? 3 : 4) && wire["catalogID"] as? String == item.id &&
+                         wire["fingerprint"] as? String == ourKey && wire["modelEnabled"] as? Bool == enabled)
+        }
+        try check("setClusterModel", enabled: true)
+        precondition(!model.browsing && !model.offering && model.savedPermissions.isEmpty)
+        let enabled = ClusterModel(id: item.id, bytes: item.bytes, enabled: true, state: "idle", done: 0)
+        local.clusterModels = [enabled]
+        update(local)
+        precondition(!model.changeClusterModel(item, .remove, fingerprint: ourKey))
+        precondition(!model.changeClusterModel(enabled, .remove, fingerprint: ourKey))
+        precondition(model.changeClusterModel(enabled, .prepare, fingerprint: ourKey))
+        try check("prepareClusterModel")
+        precondition(!model.changeClusterModel(enabled, .importFolder, fingerprint: ourKey))
+        let localFolder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        precondition(!model.changeClusterModel(enabled, .prepare, fingerprint: ourKey, source: localFolder))
+        precondition(model.changeClusterModel(enabled, .importFolder, fingerprint: ourKey, source: localFolder))
+        let imported = agent.take("importClusterModel")
+        precondition(imported.importFolder == localFolder.path && imported.catalogID == item.id)
+        let busy = ClusterModel(id: item.id, bytes: item.bytes, enabled: true, state: "preparing", done: 9)
+        local.clusterModels = [ClusterModel(id: item.id, bytes: item.bytes, enabled: true, state: "preparing", done: 42)]
+        local.retryAccess = true
+        update(local)
+        precondition(!model.idle)
+        foreground = false
+        precondition(!model.changeClusterModel(enabled, .prepare, fingerprint: ourKey))
+        precondition(model.changeClusterModel(busy, .cancel, fingerprint: ourKey))
+        try check("cancelClusterModel")
+        precondition(model.changeClusterModel(busy, .disable, fingerprint: ourKey))
+        try check("setClusterModel", enabled: false)
+        local.retryAccess = false
+        local.clusterModels = [item]
+        update(local)
+        precondition(model.idle)
+        precondition(!model.changeClusterModel(item, .remove, fingerprint: ourKey))
+        foreground = true
+        precondition(model.changeClusterModel(item, .remove, fingerprint: ourKey))
+        try check("removeClusterModel")
+        precondition(!Workload.catalog.desktopRequestable && Workload.catalog.usesMetalHelper &&
+                     Workload.catalog.minimumMiB == 384)
+        let request = session("model", "pending", known: true, mib: 384, workload: .catalog)
+        update(screen(request, limit: 512, persistent: true))
+        let permissions = ComputeConsent(cpu: true, model: true, gpu: true)
+        precondition(!model.canRemember(request) && !permissions.allows(.catalog, adaptive: false))
+        model.allow(request, mib: 384, seconds: 60, compared: true, permissions: permissions,
+                    remember: true, trust: true)
+        model.request("a", link: "", mib: 384, seconds: 60, workload: .catalog, permissions: permissions)
+        precondition(agent.commands.isEmpty)
+    }
+
     @MainActor static func sdkAccessTests() throws {
         let agent = FakeAgent()
         var foregroundSheet = false
@@ -1755,6 +1833,7 @@ struct ModelTests {
         budgetTests()
         try accessTests()
         try sdkAccessTests()
+        try clusterModelTests()
         try trustTests()
         reconnectTests()
         try dashboardTests()
@@ -1777,6 +1856,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK access and storage, hardware, routes, CPU benchmark repetitions, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK access and storage, cluster model permissions, hardware, routes, CPU benchmark repetitions, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

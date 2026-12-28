@@ -45,6 +45,11 @@ func trustedApproval(s *session) (command, bool) {
 	case "", "blocks":
 	case "moe":
 		c.Cpu, c.Model = true, true
+	case "catalog":
+		if !s.catalogApproved {
+			return command{}, false
+		}
+		c.Cpu, c.Model, c.Gpu = true, true, true
 	case "qwen", "stage":
 		c.Cpu, c.Model, c.Gpu = true, true, true
 	default:

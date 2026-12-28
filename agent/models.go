@@ -3,6 +3,9 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	ImportFolder string   `json:"importFolder,omitempty"` // Local desktop input only.
+	CatalogID    string   `json:"catalogID,omitempty"`
+	ModelEnabled *bool    `json:"modelEnabled,omitempty"`
 	SDKEnabled   *bool    `json:"sdkEnabled,omitempty"`
 	SaveSettings bool     `json:"saveSettings,omitempty"`
 	Reconnect    bool     `json:"reconnect,omitempty"` // SDK only. Reuse a verified computer pairing.
@@ -32,6 +35,7 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
+	ClusterModels     []clusterModel    `json:"clusterModels,omitempty"`
 	SDKEnabled        *bool             `json:"sdkEnabled,omitempty"`
 	SDKActive         bool              `json:"sdkActive,omitempty"`
 	SDKComputer       bool              `json:"sdkComputer,omitempty"`

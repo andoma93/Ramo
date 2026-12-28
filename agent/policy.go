@@ -77,6 +77,9 @@ func (a *agent) savedApprovalLocked(s *session) (command, bool) {
 		!r.valid() || !a.me.current() {
 		return command{}, false
 	}
+	if s.Workload == "catalog" && (!s.catalogApproved || !r.Trusted || !a.catalog.allowed("")) {
+		return command{}, false
+	}
 	if r.Trusted {
 		return trustedApproval(s)
 	}
@@ -90,6 +93,9 @@ func (a *agent) savedApprovalLocked(s *session) (command, bool) {
 }
 
 func (a *agent) approveLocked(s *session, c command, automatic bool) {
+	if s.Workload == "catalog" && (!automatic || !c.Trust || !s.catalogApproved) {
+		return
+	}
 	if s != a.in || !a.live(s) || s.State != "pending" || c.Id != s.Id || !a.offer || !a.enabled[s.controlLink] ||
 		!validTerms(c.Mib, c.Seconds) || !c.permits(s.Workload, s.Adaptive, c.Mib) ||
 		c.Mib > s.Mib || c.Seconds > s.Seconds || c.Mib > a.limit || a.deniedLocked(s.Fingerprint) {

@@ -24,7 +24,7 @@ var errWorkload = errors.New("workload not approved for this operation")
 
 // Shared transport and GPU requirements. Each workload still needs its own
 // explicit, matching approval and wire revision.
-func mlxWorkload(work string) bool { return work == "qwen" || work == "stage" }
+func mlxWorkload(work string) bool { return work == "qwen" || work == "stage" || work == "catalog" }
 
 // A grant has exactly one purpose. A model lease can never become storage,
 // and a memory grant has no way to start a model.
@@ -34,7 +34,7 @@ func validWork(work string, adaptive bool, mib int) bool {
 		return !adaptive
 	case "moe":
 		return mib >= inference.MinMiB
-	case "qwen":
+	case "qwen", "catalog":
 		return !adaptive && mib >= expertMinMiB
 	case "stage":
 		return !adaptive && mib >= stageMinMiB
@@ -47,6 +47,9 @@ func (c command) permits(work string, adaptive bool, mib int) bool {
 		c.Cpu == compute && c.Model == compute && c.Gpu == mlxWorkload(work)
 }
 func revision(work string) string {
+	if work == "catalog" {
+		return "pinned-experts-v1"
+	}
 	if work == "qwen" {
 		return "qwen3-mlx-q4-v1"
 	}

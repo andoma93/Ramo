@@ -27,15 +27,17 @@ type query struct {
 	Tokens    []int    `json:"tokens,omitempty"`
 }
 type reply struct {
-	Schedule *scheduleReport   `json:"schedule,omitempty"`
-	Provider *int              `json:"provider,omitempty"`
-	Seq      uint64            `json:"seq"`
-	Error    string            `json:"error"`
-	Screen   screen            `json:"screen"`
-	Block    uint64            `json:"block,omitempty"`
-	Data     []byte            `json:"data,omitempty"`
-	Tokens   []int             `json:"tokens,omitempty"`
-	Report   *inference.Report `json:"report,omitempty"`
+	ModelPath   string            `json:"modelPath,omitempty"`
+	ModelStatus byte              `json:"modelStatus,omitempty"`
+	Schedule    *scheduleReport   `json:"schedule,omitempty"`
+	Provider    *int              `json:"provider,omitempty"`
+	Seq         uint64            `json:"seq"`
+	Error       string            `json:"error"`
+	Screen      screen            `json:"screen"`
+	Block       uint64            `json:"block,omitempty"`
+	Data        []byte            `json:"data,omitempty"`
+	Tokens      []int             `json:"tokens,omitempty"`
+	Report      *inference.Report `json:"report,omitempty"`
 }
 
 func (a *agent) runSDK(input io.Reader, output io.Writer) {
@@ -110,7 +112,12 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.SDKEnabled != nil || c.Op == "setSDK" || c.Remember || c.Trust || c.Op == "trust" || c.SaveSettings || c.Op == "restore" {
+	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
+		return errWorkload
+	}
+	switch c.Op {
+	case "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
+		"setSDK", "trust", "restore":
 		return errWorkload
 	}
 	switch c.Op {
@@ -182,6 +189,24 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	if s.State != "active" {
 		a.mu.Unlock()
 		return errUnavailable
+	}
+	if c.Op == "prepareLocalModel" {
+		if a.caller != "sdk" || a.sdkLinks == nil || s.Workload != "catalog" || !s.Trusted || !s.Unlimited || s.Used != 0 || !a.catalog.allowed(c.CatalogID) || c.CatalogID == "" {
+			a.mu.Unlock()
+			return errWorkload
+		}
+		a.mu.Unlock()
+		r.ModelStatus, _ = a.catalog.prepare(s.ctx, c.CatalogID)
+		if r.ModelStatus == 2 {
+			verifyCtx, cancel := context.WithTimeout(s.ctx, expertStep)
+			defer cancel()
+			path, err := a.catalog.verified(verifyCtx, c.CatalogID)
+			if err != nil {
+				return err
+			}
+			r.ModelPath = path
+		}
+		return nil
 	}
 	if c.Op == "probeStage" {
 		// Reuse the normal authenticated, one-time data attachment. The

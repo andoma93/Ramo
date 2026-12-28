@@ -160,9 +160,10 @@ enum Workload: String, Codable {
     case moe
     case qwen
     case stage
+    case catalog
 
     var desktopRequestable: Bool { self == .memory || self == .moe }
-    var usesMetalHelper: Bool { self == .qwen || self == .stage }
+    var usesMetalHelper: Bool { self == .qwen || self == .stage || self == .catalog }
 
     // The grant bounds the number of layers. The requester chooses the actual range.
     static let stageMinimums = [448, 768, 1120, 1440]
@@ -183,7 +184,7 @@ enum Workload: String, Codable {
         switch self {
         case .memory, .blocks: 1
         case .moe: 16
-        case .qwen: 384
+        case .qwen, .catalog: 384
         case .stage: Self.stageMinimums[0]
         }
     }
@@ -195,6 +196,7 @@ enum Workload: String, Codable {
         case .moe: "Ramo Mini MoE v1"
         case .qwen: "Qwen3 · 4-bit expert bank"
         case .stage: "Qwen3 · Complete decoder layers"
+        case .catalog: "Cluster model · Resident experts"
         }
     }
 
@@ -205,6 +207,7 @@ enum Workload: String, Codable {
         case .moe: "CPU benchmark request"
         case .qwen: "CPU and Metal GPU request"
         case .stage: "Qwen3 decoder request · CPU and Metal GPU"
+        case .catalog: "Cluster model request · CPU and Metal GPU"
         }
     }
 }
@@ -220,6 +223,7 @@ struct ComputeConsent: Equatable {
         case .memory, .blocks: self == ComputeConsent() && !adaptive
         case .moe: cpu && model && !gpu && self.adaptive == adaptive
         case .qwen, .stage: cpu && model && gpu && !self.adaptive && !adaptive
+        case .catalog: false // No per-session approval can substitute for trust and local model access.
         }
     }
 }
@@ -301,8 +305,63 @@ struct Session: Decodable, Identifiable {
                               "A synthetic CPU benchmark requests \(terms)."
         case .qwen:
             return "A nearby app requests \(terms) to run Qwen3 experts with Ramo’s built-in Metal helper."
+        case .catalog:
+            return "A cluster model requires a trusted computer and permission for that model on this Mac."
         case .stage:
             return "\(Workload.stageScope(mib: mib)) · \(terms). Early hidden states can reveal input tokens."
+        }
+    }
+}
+
+struct ClusterModel: Decodable, Identifiable, Equatable {
+    let id: String
+    let bytes: Int
+    let enabled: Bool
+    let state: String
+    let done: Int
+
+    var title: String {
+        switch id {
+        case "qwen3-30b-a3b-4bit": "Qwen3 30B A3B · 4-bit"
+        case "deepseek-v2-lite-chat-4bit": "DeepSeek V2 Lite Chat · 4-bit"
+        default: id
+        }
+    }
+
+    var purpose: String? {
+        switch id {
+        case "qwen3-30b-a3b-4bit": "Qwen3 inference"
+        case "deepseek-v2-lite-chat-4bit": "Experimental expert computation only"
+        default: nil
+        }
+    }
+
+    var size: String {
+        (Double(bytes) / 1_073_741_824).formatted(.number.precision(.fractionLength(1))) + " GiB"
+    }
+    var busy: Bool { state == "preparing" || state == "removing" }
+    var status: String {
+        switch state {
+        case "idle": enabled ? "On demand" : "Off"
+        case "preparing": "Preparing"
+        case "ready": enabled ? "Verified" : "Saved on disk"
+        case "failed": "Stopped · Check storage and connection"
+        case "removing": "Removing files"
+        default: "Unavailable"
+        }
+    }
+}
+
+enum ClusterModelAction {
+    case enable, disable, prepare, importFolder, cancel, remove
+
+    var operation: String {
+        switch self {
+        case .enable, .disable: "setClusterModel"
+        case .prepare: "prepareClusterModel"
+        case .importFolder: "importClusterModel"
+        case .cancel: "cancelClusterModel"
+        case .remove: "removeClusterModel"
         }
     }
 }
@@ -327,8 +386,12 @@ struct Snapshot: Decodable {
     // alone does not mean that the agent is accepting requests.
     var sdkEnabled: Bool?
     var sdkActive: Bool?
+    var clusterModels: [ClusterModel]?
 
-    var idle: Bool { !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty }
+    var idle: Bool {
+        !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty &&
+        clusterModels?.contains(where: \.busy) != true
+    }
 }
 
 struct AgentCommand: Encodable {
@@ -359,6 +422,9 @@ struct AgentCommand: Encodable {
     var configID: Int?
     var saveSettings: Bool?
     var sdkEnabled: Bool?
+    var catalogID: String?
+    var modelEnabled: Bool?
+    var importFolder: String?
 }
 
 @MainActor

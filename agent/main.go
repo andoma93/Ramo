@@ -27,6 +27,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	catalog         *clusterCache
 	hardware        hardware.Profile
 	pressureSamples int
 	sdkEnabled      bool
@@ -60,8 +61,9 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
-	profileSent bool
-	timing      cpuTiming
+	catalogApproved bool
+	profileSent     bool
+	timing          cpuTiming
 	sessionView
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -174,6 +176,9 @@ func (a *agent) snapshot() screen {
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
 	v.Hardware.AvailableMiB = v.Budget.AvailableMiB
 	v.ConfigID = a.configID
+	if a.caller == "desktop" {
+		v.ClusterModels = a.catalog.view()
+	}
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
 	if a.caller == "desktop" && a.me.path != "" {
@@ -279,6 +284,11 @@ func (a *agent) action(c command) {
 	defer a.mu.Unlock()
 	defer a.changed()
 	defer a.syncSDKLocked()
+	switch c.Op {
+	case "setClusterModel", "prepareClusterModel", "importClusterModel", "cancelClusterModel", "removeClusterModel":
+		a.changeCatalogLocked(c)
+		return
+	}
 	if c.Op == "setSDK" {
 		a.setSDKLocked(c)
 		return
@@ -494,6 +504,7 @@ func main() {
 	if a.me.path == "" {
 		a.caller = "temporary"
 	}
+	a.catalog = newClusterCache(a.me, a.changed)
 	a.sdkEnabled = a.sdkAllowed()
 	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)

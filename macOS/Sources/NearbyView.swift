@@ -61,11 +61,12 @@ private struct NetworkIllustration: View {
 }
 
 private enum Panel: Identifiable {
-    case devices, quota, local, request(PeerInfo?)
+    case devices, clusterModels, quota, local, request(PeerInfo?)
 
     var id: String {
         switch self {
         case .devices: "devices"
+        case .clusterModels: "clusterModels"
         case .quota: "quota"
         case .local: "local"
         case .request(let peer): peer?.id ?? "manual"
@@ -266,6 +267,7 @@ struct NearbyView: View {
         }) { item in
             switch item {
             case .devices: DevicesSheet(model: model)
+            case .clusterModels: DevicesSheet(model: model, showingModels: true)
             case .quota: QuotaSheet(model: model)
             case .local: LocalModelSheet(model: model)
             case .request(let peer): RequestSheet(model: model, peer: peer, queuedRequest: $queuedRequest)
@@ -329,6 +331,18 @@ struct NearbyView: View {
                 .disabled(!model.ready || model.configuring || model.hasSessions || model.localRunActive || model.snapshot?.connecting == true)
                 .help(model.hasSessions ? "End all sessions to run a local model" :
                           "Generate text on this Mac using a trusted Python environment")
+                if let items = model.snapshot?.clusterModels, !items.isEmpty {
+                    Button { panel = .clusterModels } label: {
+                        HStack {
+                            Label("Cluster models…", systemImage: "square.stack.3d.up")
+                            if items.contains(where: \.busy) {
+                                Spacer()
+                                ProgressView().controlSize(.small).accessibilityLabel("Updating cluster models")
+                            }
+                        }
+                    }
+                    .help("Manage local model files and access for the SDK and trusted computers")
+                }
                 Button { panel = .devices } label: {
                     HStack {
                         Label("Fingerprint & devices…", systemImage: "checkmark.shield")

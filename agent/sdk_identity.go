@@ -15,6 +15,7 @@ import (
 // separate outbound-only SDK engine inside this process, never the desktop
 // command stream, credentials, saved permissions or another caller's leases.
 type sdkBridge struct {
+	catalog  *clusterCache
 	listener net.Listener
 	lock     *os.File
 	stop     context.CancelFunc
@@ -98,6 +99,7 @@ func (a *agent) syncSDKLocked() {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	b.stop, b.links, b.pins = stop, links, maps.Clone(a.known)
+	b.catalog = a.catalog
 	a.bridge = b
 	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
 	go func() {
@@ -201,6 +203,7 @@ func (a *agent) sdkLinkAllowed(name string, n *network) bool {
 // persistent storage path. It must ignore the local desktop's announcements.
 func (b *sdkBridge) outbound(d *identity, worker, run string) *agent {
 	child := newAgent(&identity{cert: d.cert, fingerprint: d.fingerprint}, worker)
+	child.catalog = b.catalog
 	child.run, child.caller = run, "sdk"
 	child.sdkLinks, child.known = b.links, b.pins
 	return child

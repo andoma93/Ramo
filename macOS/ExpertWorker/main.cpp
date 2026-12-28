@@ -150,6 +150,14 @@ struct Tensor {
 
 class Provider {
     std::optional<Layout> layout;
+    Byte catalog = 0;
+    mx::Dtype scalar() const { return catalog == 2 ? mx::float16 : mx::bfloat16; }
+
+    void validatePlane(Input bytes) const {
+        if (catalog != 2) return finite(bytes);
+        require(bytes.size() % 2 == 0);
+        for (std::size_t i = 1; i < bytes.size(); i += 2) require((bytes[i] & 0x7c) != 0x7c);
+    }
     std::size_t remaining = 0;
     std::size_t offset = 0;
     std::vector<Tensor> fields;
@@ -170,13 +178,19 @@ class Provider {
             if (count) shape.push_back(count);
             shape.push_back(outputs);
             shape.push_back(inputs / (i == 0 ? 8 : 64));
-            describe(shape, i == 0 ? mx::uint32 : mx::bfloat16);
+            describe(shape, i == 0 ? mx::uint32 : scalar());
         }
     }
 
     void begin(Input body) {
-        require(body.size() == 2);
-        if (body[0] == 5) {
+        require(body.size() == (body[0] == 8 ? 3 : 2));
+        if (body[0] == 8) {
+            // Local agent only. Inputs already contain the selected rows in slot order.
+            catalog = body[1];
+            require(catalog == 1 || catalog == 2);
+            require(body[2] >= 1 && body[2] <= (catalog == 1 ? 128 : 64));
+            layout = Layout{int(body[2]), 2048, catalog == 1 ? 768 : 1408, catalog == 1 ? 8 : 6};
+        } else if (body[0] == 5) {
             require(body[1] >= 1 && body[1] <= maxLayers);
             layout = qwen;
             caches.resize(body[1]);
@@ -209,8 +223,55 @@ class Provider {
         tensors.emplace_back(mx::allocator::malloc(tensor.bytes), tensor.shape, tensor.type);
     }
 
+    // A fixed bank is quiescent between requests. A patch overwrites
+    // selected slots in existing allocations in plane-major order. While
+    // bytes are pending only upload frames are legal. A failed transfer
+    // terminates this helper, so no partial bank is visible to an evaluator.
+    Bytes targets;
+    std::size_t patchRow = 0;
+
+    void beginPatch(Input slots) {
+        require(catalog && !slots.empty() && slots.size() <= std::size_t(layout->experts));
+        require(fields.size() == 9 && tensors.size() == fields.size() && !offset && !remaining);
+        std::array<bool, 128> seen{};
+        for (auto slot : slots) {
+            require(slot < layout->experts && !seen[slot]);
+            seen[slot] = true;
+        }
+        mx::synchronize();
+        targets.assign(slots.begin(), slots.end());
+        patchRow = 0;
+        remaining = targets.size() * (layout->bankBytes() / layout->experts);
+    }
+
+    void patch(Input data) {
+        while (!data.empty()) {
+            const auto plane = patchRow / targets.size();
+            require(plane < tensors.size());
+            auto& field = tensors[plane];
+            const auto stride = field.nbytes() / layout->experts;
+            const auto slot = targets[patchRow % targets.size()];
+            auto* row = field.data<Byte>() + slot * stride;
+            const auto part = std::min(data.size(), stride - offset);
+            std::memcpy(row + offset, data.data(), part);
+            offset += part;
+            remaining -= part;
+            data = data.subspan(part);
+            if (offset == stride) {
+                if (field.dtype() == scalar()) validatePlane({row, stride});
+                offset = 0;
+                ++patchRow;
+            }
+        }
+        if (!remaining) {
+            require(!offset && patchRow == fields.size() * targets.size());
+            targets.clear();
+        }
+    }
+
     void upload(Input data) {
         require(remaining && data.size() == std::min(chunk, remaining));
+        if (!targets.empty()) return patch(data);
         while (!data.empty()) {
             if (offset == 0) nextTensor();
             auto& field = tensors.back();
@@ -220,7 +281,7 @@ class Provider {
             remaining -= part;
             data = data.subspan(part);
             if (offset == field.nbytes()) {
-                if (field.dtype() == mx::bfloat16) finite({field.data<Byte>(), field.nbytes()});
+                if (field.dtype() == scalar()) validatePlane({field.data<Byte>(), field.nbytes()});
                 offset = 0;
             }
         }
@@ -329,6 +390,36 @@ class Provider {
         return reply;
     }
 
+    // Return unweighted per-expert results. The owner performs the original
+    // reduction in router order, including experts evaluated on that machine.
+    Bytes selected(Input body) const {
+        require(catalog && body.size() >= 2 && body[1] && body[1] <= layout->top);
+        const int n = body[1], width = layout->width;
+        require(body.size() == std::size_t(2 + n + width * 2));
+        auto slots = body.subspan(2, n);
+        for (int i = 0; i < n; ++i) {
+            require(slots[i] < layout->experts);
+            for (int j = 0; j < i; ++j) require(slots[i] != slots[j]);
+        }
+        auto input = body.subspan(2 + n);
+        validatePlane(input);
+        mx::array x(mx::allocator::malloc(input.size()), {1, 1, 1, 1, width}, scalar());
+        std::memcpy(x.data<Byte>(), input.data(), input.size());
+        auto ids = mx::array(slots.data(), {1, 1, n}, mx::uint32);
+        auto project = [&](const mx::array& value, int i) {
+            return mx::gather_qmm(value, tensors[i], tensors[i + 1], tensors[i + 2],
+                                  std::nullopt, ids, true, 64, 4, "affine", std::nullopt, false);
+        };
+        auto y = mx::contiguous(project(swiglu(project(x, 0), project(x, 3)), 6));
+        y.eval();
+        require(y.dtype() == scalar() && y.flags().row_contiguous && y.nbytes() == std::size_t(n * width * 2));
+        validatePlane({y.data<Byte>(), y.nbytes()});
+        Bytes result(1 + y.nbytes());
+        result[0] = ok;
+        std::memcpy(result.data() + 1, y.data<Byte>(), y.nbytes());
+        return result;
+    }
+
     Bytes forward(Input body) const {
         require(body.size() >= 2 && body[1] >= 1 && body[1] <= maxRows);
         const int rows = body[1];
@@ -356,7 +447,12 @@ public:
         } else if (remaining) {
             require(body[0] == 2);
             upload(body.subspan(1));
+        } else if (body[0] == 12 && catalog) {
+            beginPatch(body.subspan(1));
+        } else if (body[0] == 10 && catalog) {
+            return selected(body);
         } else if (body[0] == 3 && caches.empty()) {
+            require(!catalog || (catalog == 1 && layout->experts == qwen.experts));
             return forward(body);
         } else if (body[0] == 6 && !caches.empty()) {
             return stage(body);
@@ -367,6 +463,7 @@ public:
             fields.clear();
             tensors.clear();
             layout.reset();
+            catalog = 0;
             mx::synchronize();
             mx::clear_cache();
         }
