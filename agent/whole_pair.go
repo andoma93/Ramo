@@ -149,6 +149,81 @@ func wholeAnswer(f wholeFixture, r wholeResult) ([]byte, error) {
 	return reply, nil
 }
 
+// A digest covers an entire public answer, not individual tokens.
+func wholeMismatchLane(f wholeFixture, r wholeResult) int {
+	if len(f.Hashes) == 4 && len(f.Prompts) == 4 && len(r.Tokens) == 4 {
+		for i, ids := range r.Tokens {
+			if !wholeLaneMatches(ids, f.Output, f.Hashes[i]) {
+				return i + 1
+			}
+		}
+	}
+	return 0
+}
+
+// Each side renders its own text. The 24 names follow the public provider
+// schedule in examples/whole_requests.py, in order, group and lane order.
+func wholeMismatchNotice(order byte, phase, lane int) string {
+	names := [2][3][4]string{
+		{{"A5", "A6", "A7", "A8"}, {"B1", "B2", "B3", "B4"}, {"B9", "B10", "B11", "B12"}},
+		{{"B8", "B7", "B6", "B5"}, {"A12", "A11", "A10", "A9"}, {"A4", "A3", "A2", "A1"}},
+	}
+	if int(order) < len(names) && phase >= 1 && phase <= len(names[order]) && lane >= 1 && lane <= 4 {
+		return fmt.Sprintf("Qwen3 order %d, group %d, lane %d (%s) differed from the public reference. No group result was sent.",
+			order+1, phase, lane, names[order][phase-1][lane-1])
+	}
+	return wholeFailureNotice(order, phase, errWholeMismatch)
+}
+
+const (
+	// Reasons 1..4 identify a mismatched public lane.
+	wholeWorkerStopped = 5
+	wholeMemoryStopped = 6
+	wholeReasonCount   = 6
+)
+
+// The only extension to "closed" is a fixed code 1..36 bound to the TLS
+// grant. The last committed phase points to the still unacknowledged group.
+func (s *session) wholeFailureCode(reason int) byte {
+	b := s.bank
+	if s.State != "active" || s.Workload != "catalog" || s.Caller != "sdk" || !s.Trusted || !s.Unlimited ||
+		s.Mib != wholeBudgetMiB || !validID(s.wire, 32) || b.size != wholeBudgetMiB*MiB ||
+		b.wholeOrder > 1 || b.wholePhase < 1 || b.wholePhase > 3 || reason < 1 || reason > wholeReasonCount {
+		return 0
+	}
+	return (b.wholeOrder*3+b.wholePhase-1)*wholeReasonCount + byte(reason)
+}
+
+func (a *agent) finishWholeFailure(s *session, notice string, reason int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if reason != 0 && s.whole != nil && s.whole == a.whole && s.whole.pin == s.Fingerprint &&
+		a.wholeAllowedLocked() && a.authorizedLocked(s) {
+		s.wholeFailure = s.wholeFailureCode(reason)
+	}
+	a.endLocked(s, notice)
+}
+
+func (a *agent) wholeCloseNoticeLocked(s *session, p packet) string {
+	if a.caller != "sdk" || a.sdkLinks == nil || !a.live(s) || s == a.in || s.wholePending == 0 ||
+		s.wholePending != s.bank.wholePhase || !a.catalog.allowed(qwenModel) || p.QwenFailure == 0 {
+		return ""
+	}
+	reason := int((p.QwenFailure-1)%wholeReasonCount) + 1
+	if p != (packet{Op: "closed", Id: s.wire, QwenFailure: s.wholeFailureCode(reason)}) {
+		return ""
+	}
+	order, phase := s.bank.wholeOrder, int(s.bank.wholePhase)
+	switch reason {
+	case wholeMemoryStopped:
+		return fmt.Sprintf("The provider stopped Qwen3 order %d, group %d to protect memory.", order+1, phase)
+	case wholeWorkerStopped:
+		return fmt.Sprintf("The provider's Qwen3 worker stopped during order %d, group %d.", order+1, phase)
+	default:
+		return wholeMismatchNotice(order, phase, reason)
+	}
+}
+
 // Listen for loss of the data channel while verification or generation
 // runs. The control channel and desktop revocation independently cancel s.ctx.
 func readWholeCommands(ctx context.Context, c net.Conn, in *bufio.Reader, out chan<- []byte, stop context.CancelFunc) {
@@ -174,8 +249,8 @@ func readWholeCommands(ctx context.Context, c net.Conn, in *bufio.Reader, out ch
 	}
 }
 
-// Only show fixed messages on the provider. Never send process output,
-// paths, or partial results to the requester.
+// Only a fixed public group failure code may leave the provider. Never send
+// process output, paths, or partial results to the requester.
 func wholeFailureNotice(order byte, phase int, cause error) string {
 	switch {
 	case errors.Is(cause, errWholeCapacity):
@@ -211,9 +286,10 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	// Reap the worker before ending the grant. Keep the existing reason
 	// if the control channel has already cancelled this session.
 	var notice string
+	var failure int
 	defer func() {
 		if notice != "" && ctx.Err() == nil {
-			a.end(s, notice)
+			a.finishWholeFailure(s, notice, failure)
 		}
 	}()
 	cancel := context.AfterFunc(ctx, func() { c.Close() })
@@ -257,12 +333,17 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 			f := orders[order][phase-1]
 			result, err := worker.Run(f.wholeGroup)
 			if err != nil {
+				failure = wholeWorkerStopped
+				if errors.Is(err, errWholeCapacity) {
+					failure = wholeMemoryStopped
+				}
 				notice = wholeFailureNotice(order, phase, err)
 				return
 			}
 			reply, err = wholeAnswer(f, result)
 			if err != nil {
-				notice = wholeFailureNotice(order, phase, errWholeMismatch)
+				failure = wholeMismatchLane(f, result)
+				notice = wholeMismatchNotice(order, phase, failure)
 				return
 			}
 		}

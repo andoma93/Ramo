@@ -3,7 +3,8 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
-	DiagnosticsEnabled *bool `json:"diagnosticsEnabled,omitempty"`
+	RemoteUpdatesEnabled *bool `json:"remoteUpdatesEnabled,omitempty"`
+	DiagnosticsEnabled   *bool `json:"diagnosticsEnabled,omitempty"`
 
 	TargetFingerprint string   `json:"targetFingerprint,omitempty"`
 	ImportFolder      string   `json:"importFolder,omitempty"` // Local desktop input only.
@@ -38,7 +39,9 @@ type command struct {
 	Fingerprint       string   `json:"fingerprint"`
 }
 type screen struct {
-	DiagnosticsEnabled *bool `json:"diagnosticsEnabled,omitempty"`
+	RemoteUpdatesEnabled *bool             `json:"remoteUpdatesEnabled,omitempty"`
+	RemoteUpdate         *remoteUpdateView `json:"remoteUpdate,omitempty"`
+	DiagnosticsEnabled   *bool             `json:"diagnosticsEnabled,omitempty"`
 
 	WholeBenchmark    *wholeView        `json:"wholeBenchmark,omitempty"`
 	ClusterModels     []clusterModel    `json:"clusterModels,omitempty"`
@@ -122,7 +125,8 @@ type sessionView struct {
 	Result             string        `json:"result"`
 }
 type packet struct {
-	Capacity *capacitySnapshot `json:"capacity,omitempty"`
+	QwenFailure byte              `json:"qwenFailure,omitempty"` // Only on a failed public benchmark's final close.
+	Capacity    *capacitySnapshot `json:"capacity,omitempty"`
 
 	Caller    string        `json:"caller,omitempty"`
 	TrustV1   bool          `json:"trustV1,omitempty"`

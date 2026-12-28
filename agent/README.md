@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.30.1.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.31.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.30.1` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.31.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -102,6 +102,8 @@ Legacy pairing files grant no automatic access. Older agents reject the versione
 If saving fails, `accessError` stays visible and automatic approval pauses. The desktop still shows the previous decisions. A revocation stops the incoming session immediately. When `retryAccess` is true, use **Retry saving** before quitting. This retries outstanding removals and blocks only. Pending changes are held in memory, so a restart can bring back earlier permissions if saving never succeeds.
 
 ### Provider memory budget
+
+From 0.31.0, [a trusted requester can ask a Mac to check for a signed update](../macOS/REMOTE_UPDATES.md). The provider must separately enable this in Settings. The integrated SDK uses a fresh authenticated connection on one paired route. The provider issues a single-use challenge before queueing a check. The desktop rechecks local permissions and reserves the restart window only while idle. There is no remote URL, version, installer or arbitrary command. Acknowledgment means queued only.
 
 From 0.30.0 a provider can opt in to [trusted memory diagnostics](../macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory). The separate `capacitySnapshot` request is scoped to the current discovery run and selected link over mutually authenticated TLS. It requires the provider's saved opt-in, an active offer and existing trust in that requester. The desktop SDK checks the paired provider certificate. It never uses a manual endpoint or falls back to asking for a grant. Older or unavailable providers yield no reading. The only fields in the snapshot are `availableMiB`, `reserveMiB`, `maximumMiB`, `limitMiB` and `pressure`. They are absent from discovery and normal profile replies.
 
@@ -250,6 +252,8 @@ These source extensions require compatible agents and a matching sandboxed helpe
 Operation 12 takes the model and revision header used by operation 9 followed by one or more byte triples in slot, layer, expert order. The request names only new coordinates and distinct occupied slots. Both agents validate against the current mapping. The provider streams the nine selected planes from verified files directly into the reserved allocation. The worker accepts only upload chunks until that operation finishes. A failed transfer ends the session. A successful response commits the new mapping on each side. The [measurement guide](../RETENTION.md) covers opt-in flags and compatibility.
 
 ### Paired public benchmark
+
+Since 0.31.0 an authorized provider can report why an active public group was rejected. The authenticated `closed` packet carries the grant ID and a fixed `qwenFailure` code. Each group has six codes, one for each of the four mismatched public lanes, one for worker failure and one for the memory guard. The requester checks the grant, order and outstanding group and renders its own message. No error strings or rejected answers cross the network. A lost control connection can still leave the reason unknown.
 
 Version 0.29.0 adds operation 13 for a single verified Qwen revision. Both peers need a trusted integrated SDK catalog session, the enabled model and a 4,096 MiB grant. The [provider](../macOS/PAIRED_BENCHMARK.md) must also select the trusted requester in the foreground and explicitly allow two public orders. This permission is volatile, separate from the saved computer trust and valid for at most ten minutes.
 

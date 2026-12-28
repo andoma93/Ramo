@@ -27,6 +27,13 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	remoteUpdateCapable  bool
+	remoteUpdatesEnabled bool
+	remoteUpdate         *remoteUpdate
+	nextRemoteUpdate     time.Time
+	sdkUsers             int
+	sdkSource            *sdkBridge
+
 	diagnosticsEnabled bool
 
 	whole           *wholePermit
@@ -66,6 +73,8 @@ type agent struct {
 type session struct {
 	whole           *wholePermit
 	wholeSent       bool
+	wholePending    byte // Requester is waiting for this public group.
+	wholeFailure    byte // Provider sets this just before cancelling the grant.
 	catalogApproved bool
 	profileSent     bool
 	timing          cpuTiming
@@ -196,6 +205,15 @@ func (a *agent) snapshot() screen {
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
 	if a.caller == "desktop" && a.me.path != "" {
+		if a.remoteUpdateCapable {
+			a.checkRemoteUpdateLocked()
+			enabled := a.remoteUpdatesEnabled
+			v.RemoteUpdatesEnabled = &enabled
+			if u := a.remoteUpdate; u != nil {
+				view := u.remoteUpdateView
+				v.RemoteUpdate = &view
+			}
+		}
 		diagnostics := a.diagnosticsEnabled
 		v.DiagnosticsEnabled = &diagnostics
 		enabled := a.sdkEnabled
@@ -290,6 +308,7 @@ func (a *agent) tick() {
 	}
 	a.refreshLocked()
 	a.resumeNetworksLocked()
+	a.checkRemoteUpdateLocked()
 	a.syncSDKLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
@@ -307,7 +326,21 @@ func (a *agent) action(c command) {
 	defer a.mu.Unlock()
 	defer a.changed()
 	defer a.syncSDKLocked()
+	defer a.checkRemoteUpdateLocked()
+	if a.remoteRestartReadyLocked() {
+		switch c.Op {
+		case "request", "manual", "armWholeBenchmark", "prepareClusterModel", "importClusterModel", "removeClusterModel":
+			a.notice = "Ramo is preparing to restart. Try again after the update."
+			return
+		}
+	}
 	switch c.Op {
+	case "setRemoteUpdates":
+		a.setRemoteUpdatesLocked(c)
+		return
+	case "beginRemoteUpdate", "prepareRemoteRestart", "finishRemoteUpdate":
+		a.advanceRemoteUpdateLocked(c)
+		return
 	case "setDiagnostics":
 		a.setDiagnosticsLocked(c)
 		return
@@ -541,6 +574,8 @@ func main() {
 	a.catalog = newClusterCache(a.me, a.changed)
 	a.sdkEnabled = a.sdkAllowed()
 	a.diagnosticsEnabled = a.diagnosticsAllowed()
+	a.remoteUpdateCapable = runtime.GOOS == "darwin"
+	a.remoteUpdatesEnabled = a.remoteUpdatesAllowed()
 	a.expert = bundledExpert(path)
 	a.runDesktop(os.Stdin, os.Stdout)
 }

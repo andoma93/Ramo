@@ -20,6 +20,13 @@ enum MacSafety {
         return unlocked
     }
 
+    // The Settings window can be key while the discovery window stays main.
+    @MainActor static var canApproveSettings: Bool {
+        guard NSApp.isActive, let window = NSApp.keyWindow, window.sheetParent == nil,
+              window.attachedSheet == nil, window.isVisible, !window.isMiniaturized else { return false }
+        return unlocked
+    }
+
     // A pressure event may arrive after launch. Check the current level before
     // resuming the user's saved network choices, even if the app opened idle.
     static var canRestore: Bool {

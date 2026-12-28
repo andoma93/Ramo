@@ -397,7 +397,7 @@ private struct WholeBenchmarkProvider: View {
                 if !selected.isEmpty { Fingerprint(title: "Check against the requesting Mac", value: selected) }
             }
             Text("Only published benchmark IDs are accepted. This Mac runs Qwen3 on CPU and Metal with up to 4,096 MiB. Each of two orders has three groups of four public prompts.")
-            Text("The peer receives public replies, timings, peak worker memory, host reserve, available headroom and KV cache size.")
+            Text("The peer receives verified public replies, timings, peak memory, reserve, headroom and KV cache size. It can identify a worker or memory stop and the first mismatched public prompt.")
                 .foregroundStyle(.secondary)
             if !model.providingBenchmark {
                 Text("Allow before the peer connects. Access ends after 10 minutes, both orders, revocation or disabling the model or offer. Existing trust stays unchanged.")
@@ -406,7 +406,11 @@ private struct WholeBenchmarkProvider: View {
                     Text(issue).foregroundStyle(.orange)
                 } else if failed {
                     Text("Check the selected requester and keep this sheet in front to approve.").foregroundStyle(.orange)
-                } else if !model.notice.isEmpty {
+                }
+                if let notice = model.snapshot?.notice, notice.hasPrefix("Qwen3 ") || notice.hasPrefix("The Qwen3 ") {
+                    Text(verbatim: notice).fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled).foregroundStyle(.secondary)
+                } else if issue == nil && !failed && !model.notice.isEmpty {
                     Text(verbatim: model.notice).lineLimit(2).foregroundStyle(.secondary)
                 }
                 Toggle("I approve only these public groups for this requester.",

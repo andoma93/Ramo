@@ -6,7 +6,7 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.30.1 · protocol v3.** In Ramo, choose **Check for Updates…**. For a first install, use the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.30.1). Run the [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) on one Mac with the app alone. To [allow a paired benchmark](macOS/PAIRED_BENCHMARK.md), use a separate temporary permission on the provider and the matching development runner on the requester. The older SDK in this tag cannot use the cluster checkpoint protocol. The offline benchmark runs without the SDK. Use a trusted LAN and public test data for sharing.
+> **Developer preview 0.31.0 · protocol v3.** In Ramo, choose **Check for Updates…**. For a first install, use the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.31.0). Run the [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) on one Mac with the app alone. To [allow a paired benchmark](macOS/PAIRED_BENCHMARK.md), use a separate temporary permission on the provider and the matching development runner on the requester. The public SDK in this tag does not include the experimental cluster checkpoint runner. The offline benchmark runs without the SDK. Use a trusted LAN and public test data for sharing.
 
 To [check memory on a trusted Mac](macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory), enable **Sharing limit → Share memory diagnostics** on the provider. The optional reading works before a grant, even when a benchmark cannot start.
 
@@ -66,13 +66,15 @@ The first build downloads the pinned [Sparkle](https://sparkle-project.org/) arc
 
 ## Updates
 
-Use **Ramo → Check for Updates…** to check on demand. **Ramo → Settings…** offers three independent choices in order.
+Use **Ramo → Check for Updates…** to check on demand. **Ramo → Settings…** offers three options for automatic updates.
 
 1. Check for new versions daily while the app runs.
 2. Automatically download and install available updates. Sparkle normally completes installation when the app quits.
 3. Let Ramo restart once discovery, connection attempts and all sessions have stopped. If a restart is pending, quitting also lets installation proceed.
 
 All three choices start off. Check and download settings are stored by Sparkle. The restart preference stays on this Mac. Checks contact GitHub over HTTPS. Discovery is independent of GitHub. Sparkle verifies the signed appcast and the signed update archive. The first download still requires a trusted source.
+
+From 0.31.0, you can separately [allow a trusted computer to request a signed update](macOS/REMOTE_UPDATES.md). Enable **Allow signed updates and relaunch** on the receiving Mac. This stays off until you choose it. Only Ramo can restart. The other computer cannot choose an installer or interrupt an active job.
 
 See the [release guide](macOS/RELEASING.md) to publish a new build or configure an independent fork.
 

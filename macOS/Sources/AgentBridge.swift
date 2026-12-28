@@ -379,6 +379,10 @@ struct WholeBenchmarkPermit: Decodable, Equatable {
     }
 }
 
+struct RemoteUpdateRequest: Decodable, Equatable {
+    let id, fingerprint, state: String
+}
+
 struct Snapshot: Decodable {
     let alias, fingerprint: String
     let persistent, browse, offer: Bool
@@ -402,12 +406,14 @@ struct Snapshot: Decodable {
     // Missing on older agents and temporary identities. Only the agent's
     // explicit true value can turn on diagnostics in the interface.
     var diagnosticsEnabled: Bool?
+    var remoteUpdatesEnabled: Bool?
+    var remoteUpdate: RemoteUpdateRequest?
     var clusterModels: [ClusterModel]?
     var wholeBenchmark: WholeBenchmarkPermit?
 
     var idle: Bool {
         !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty &&
-        clusterModels?.contains(where: \.busy) != true && wholeBenchmark == nil
+        clusterModels?.contains(where: \.busy) != true && wholeBenchmark == nil && remoteUpdate == nil
     }
 }
 
@@ -440,6 +446,7 @@ struct AgentCommand: Encodable {
     var saveSettings: Bool?
     var sdkEnabled: Bool?
     var diagnosticsEnabled: Bool?
+    var remoteUpdatesEnabled: Bool?
     var catalogID: String?
     var modelEnabled: Bool?
     var importFolder: String?

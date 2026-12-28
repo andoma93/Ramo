@@ -8,8 +8,8 @@
   <key>CFBundleIconFile</key><string>Ramo.icns</string>
   <key>CFBundleIdentifier</key><string>org.ramo.local.discovery</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.30.1</string>
-  <key>CFBundleVersion</key><string>32</string>
+  <key>CFBundleShortVersionString</key><string>0.31.0</string>
+  <key>CFBundleVersion</key><string>33</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>

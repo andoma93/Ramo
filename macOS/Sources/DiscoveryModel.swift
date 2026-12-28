@@ -18,6 +18,7 @@ final class DiscoveryModel: ObservableObject {
 
     private let agent: AgentConnection
     private let canApprove: @MainActor () -> Bool
+    private let canApproveSettings: @MainActor () -> Bool
     private let canApproveFromSheet: @MainActor () -> Bool
     private let availableMiB: () -> Int
     let metalName: String?
@@ -29,6 +30,8 @@ final class DiscoveryModel: ObservableObject {
     private var wifiTest = false
     private var diagnosticLaunch = false
     private var lastSnapshotTime = 0.0
+    private var canceledUpdateID: String?
+    @Published private(set) var restartingForUpdate = false
     // A single identification can be in flight while earlier providers remain
     // connected. Bind each subsequent confirmation to its own local selection.
     private struct Review {
@@ -56,11 +59,13 @@ final class DiscoveryModel: ObservableObject {
 
     init(agent: AgentConnection? = nil, canApprove: @escaping @MainActor () -> Bool = { MacSafety.canApprove },
          canApproveFromSheet: @escaping @MainActor () -> Bool = { MacSafety.canApproveFromSheet },
+         canApproveSettings: @escaping @MainActor () -> Bool = { MacSafety.canApproveSettings },
          availableMiB: @escaping () -> Int = { MacSafety.availableMiB }, metalName: String? = MacSafety.metalName,
          macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
          expertHelperAvailable: @escaping () -> Bool = { AgentBridge.hasExpertHelper(for: Bundle.main.executableURL) }) {
         self.agent = agent ?? AgentBridge()
         self.canApprove = canApprove
+        self.canApproveSettings = canApproveSettings
         self.canApproveFromSheet = canApproveFromSheet
         self.availableMiB = availableMiB
         self.metalName = metalName
@@ -112,7 +117,9 @@ final class DiscoveryModel: ObservableObject {
 
     // A remembered workload and a nearby advertisement are not trust grants.
     // An ambiguous or stale identity must never become the default choice.
-    var benchmarkRequesters: [String] {
+    var benchmarkRequesters: [String] { trustedRequesters }
+
+    private var trustedRequesters: [String] {
         guard let snapshot else { return [] }
         let byKey = Dictionary(grouping: snapshot.known, by: { $0.fingerprint.lowercased() })
         return trustedComputers.map(\.fingerprint).filter {
@@ -198,6 +205,48 @@ final class DiscoveryModel: ObservableObject {
         return true
     }
 
+    func canSetRemoteUpdates(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent, let current = snapshot.remoteUpdatesEnabled,
+              current != enabled, snapshot.fingerprint == fingerprint, Self.validFingerprint(fingerprint) else {
+            return false
+        }
+        return !enabled || (remembersSettings && !configuring)
+    }
+
+    @discardableResult
+    func setRemoteUpdates(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard canSetRemoteUpdates(enabled, fingerprint: fingerprint), !enabled || canApproveSettings() else { return false }
+        if !enabled { canceledUpdateID = snapshot?.remoteUpdate?.id }
+        send(AgentCommand(op: "setRemoteUpdates", fingerprint: fingerprint, remoteUpdatesEnabled: enabled))
+        return true
+    }
+
+    // Offering a selected route is required for a peer request. Normal automatic
+    // updates keep their stricter idle rule with discovery turned off.
+    func allowsUpdate(_ request: RemoteUpdateRequest, owner: String) -> Bool {
+        guard ready, remembersSettings, !configuring, !localRunActive, !providingBenchmark, !hasSessions,
+              let snapshot, snapshot.fingerprint == owner, Self.validFingerprint(owner),
+              snapshot.remoteUpdate == request, snapshot.remoteUpdatesEnabled == true,
+              snapshot.offer, !enabled.isEmpty, snapshot.connecting != true,
+              snapshot.clusterModels?.contains(where: \.busy) != true,
+              request.id != canceledUpdateID, request.id.utf8.count == 32,
+              request.id.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isLowercase }),
+              trustedRequesters.contains(request.fingerprint) else { return false }
+        return ProcessInfo.processInfo.systemUptime - lastSnapshotTime < 10
+    }
+
+    enum UpdateAction: String {
+        case begin = "beginRemoteUpdate", prepare = "prepareRemoteRestart", finish = "finishRemoteUpdate"
+    }
+
+    func advanceUpdate(_ action: UpdateAction, id: String, owner: String) {
+        guard let request = snapshot?.remoteUpdate, request.id == id, snapshot?.fingerprint == owner,
+              action == .finish || allowsUpdate(request, owner: owner) else { return }
+        send(AgentCommand(op: action.rawValue, id: id, fingerprint: owner))
+    }
+
+    func setRestartingForUpdate(_ active: Bool) { restartingForUpdate = active }
+
     func canChangeClusterModel(_ item: ClusterModel, _ action: ClusterModelAction, fingerprint: String) -> Bool {
         guard ready, let snapshot, snapshot.persistent,
               fingerprint == snapshot.fingerprint, fingerprint.utf8.count == 64,
@@ -251,7 +300,7 @@ final class DiscoveryModel: ObservableObject {
         let alias = peers.first { $0.id == session.peer }?.name ?? "Provider"
         return "\(alias) · \(session.fingerprint.prefix(8))"
     }
-    var ready: Bool { started && snapshot != nil && !resetting && !pressure }
+    var ready: Bool { started && snapshot != nil && !resetting && !pressure && !restartingForUpdate }
     var canRequest: Bool { ready && !configuring && !providingBenchmark && !enabled.isEmpty && providers.count < Self.providerLimit && snapshot?.connecting != true }
     var accessError: String? { snapshot?.accessError.flatMap { $0.isEmpty ? nil : $0 } }
     var notice: String { accessError ?? (message.isEmpty ? (snapshot?.notice ?? "") : message) }
@@ -370,6 +419,10 @@ final class DiscoveryModel: ObservableObject {
 
     private func send(_ command: AgentCommand) {
         guard ready else { return }
+        if ["block", "forget", "revokeAccess"].contains(command.op),
+           let request = snapshot?.remoteUpdate, command.fingerprint == request.fingerprint {
+            canceledUpdateID = request.id
+        }
         idle = false
         message = ""
         agent.send(command)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"time"
 
@@ -88,7 +89,7 @@ func (a *agent) capacityReplyLocked(p packet, pin string) *packet {
 
 // Only the desktop SDK broker has a pairing snapshot and authorized links.
 // Select one current address on the explicit link. Never accept manual routes.
-func (a *agent) capacityRoute(c command) (route, bool) {
+func (a *agent) pairedRoute(c command) (route, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_, paired := a.known[c.Fingerprint]
@@ -106,8 +107,10 @@ func (a *agent) capacityRoute(c command) (route, bool) {
 	return route{}, false
 }
 
-func (a *agent) readCapacity(parent context.Context, cmd command, reply *reply) error {
-	r, ok := a.capacityRoute(cmd)
+// Exchange one fixed operation over a fresh, pinned connection. Recheck
+// discovery and the exact link both before and after the operation.
+func (a *agent) pairedExchange(parent context.Context, cmd command, exchange func(net.Conn, func() bool) error) error {
+	r, ok := a.pairedRoute(cmd)
 	if !ok {
 		return errUnavailable
 	}
@@ -122,19 +125,33 @@ func (a *agent) readCapacity(parent context.Context, cmd command, reply *reply) 
 	defer stop()
 	unlink := context.AfterFunc(r.scope, func() { c.NetConn().Close() })
 	defer unlink()
-	request := packet{Op: "capacitySnapshot", Run: r.run}
-	if send(c, request) != nil {
+	valid := func() bool {
+		current, ok := a.pairedRoute(cmd)
+		return ok && current == r && ctx.Err() == nil && r.scope.Err() == nil
+	}
+	if !valid() || exchange(c, valid) != nil || !valid() {
 		return errUnavailable
 	}
-	result, err := receive(c)
-	if err != nil || result.Capacity == nil {
-		return errUnavailable
-	}
-	request.Capacity = result.Capacity
-	current, ok := a.capacityRoute(cmd)
-	if result != request || !ok || current != r || ctx.Err() != nil {
-		return errUnavailable
-	}
-	reply.Capacity = result.Capacity
 	return nil
+}
+
+func (a *agent) readCapacity(parent context.Context, cmd command, reply *reply) error {
+	var value *capacitySnapshot
+	err := a.pairedExchange(parent, cmd, func(c net.Conn, _ func() bool) error {
+		request := packet{Op: "capacitySnapshot", Run: cmd.Peer}
+		if send(c, request) != nil {
+			return errUnavailable
+		}
+		result, err := receive(c)
+		request.Capacity = result.Capacity
+		if err != nil || result.Capacity == nil || result != request {
+			return errUnavailable
+		}
+		value = result.Capacity
+		return nil
+	})
+	if err == nil {
+		reply.Capacity = value
+	}
+	return err
 }

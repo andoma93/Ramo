@@ -1,8 +1,8 @@
-# Cluster models · 0.30.1 desktop preview
+# Cluster models · 0.31.0 desktop preview
 
 Two Macs can keep the same verified checkpoint on disk and exchange a list of expert coordinates. A provider reads the selected rows into its local Metal worker. The requester runs the other routes, keeps attention and the KV cache local, and restores router order before applying the original weights and reduction.
 
-**Desktop preview.** The app manages model permissions, downloads, imports and removal. Distributed computation requires the development SDK on the requester. The public 0.26.0 SDK does not implement this preview protocol. Use the same source revision on both Macs. Released builds through 0.26.0 lack this workload. Existing local runs and older upload-based experiments are unchanged. The new path never falls back to uploading a bank.
+**Desktop preview.** The app manages model permissions, downloads, imports and removal. Distributed computation requires the development SDK on the requester. The public SDK in this tag does not include the experimental checkpoint runner. Use the same source revision on both Macs. Released builds through 0.26.0 lack this workload. Existing local runs and older upload-based experiments are unchanged. The new path never falls back to uploading a bank.
 
 ## Choose a model
 

@@ -48,14 +48,18 @@ func wholeFixtures() ([][]wholeFixture, error) {
 	return orders, nil
 }
 
+func wholeLaneMatches(ids []uint32, length int, digest string) bool {
+	data, err := json.Marshal(ids)
+	sum := sha256.Sum256(data)
+	return err == nil && len(ids) == length && hex.EncodeToString(sum[:]) == digest
+}
+
 func wholeMatches(f wholeFixture, r wholeResult) bool {
 	if len(r.Tokens) != len(f.Hashes) || len(f.Hashes) != len(f.Prompts) {
 		return false
 	}
 	for i, ids := range r.Tokens {
-		data, err := json.Marshal(ids)
-		sum := sha256.Sum256(data)
-		if err != nil || len(ids) != f.Output || hex.EncodeToString(sum[:]) != f.Hashes[i] {
+		if !wholeLaneMatches(ids, f.Output, f.Hashes[i]) {
 			return false
 		}
 	}

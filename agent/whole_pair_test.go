@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -90,7 +93,17 @@ func TestWholePairFrames(t *testing.T) {
 }
 
 func wholeFakePermit(t *testing.T) (*agent, *session) {
-	owner, pin := policyWithGrant(t, workload("allow", "blocks", "", 1, false))
+	return wholeFakePermitFor(t, loadRecord(generate()).fingerprint)
+}
+
+func wholeFakePermitFor(t *testing.T, pin string) (*agent, *session) {
+	owner := policyOwner(t)
+	db := owner.peers()
+	db[pin] = false
+	owner.access[pin] = ruleFor(workload("allow", "blocks", "", 1, false), "test")
+	if !owner.save(db) {
+		t.Fatal("Cannot save the isolated test grant.")
+	}
 	a, _ := catalogDesktop(t, owner)
 	a.enabled["test"], a.offer, a.limit = true, true, wholeBudgetMiB
 	a.action(catalogToggle(owner, qwenModel, true))
@@ -251,5 +264,145 @@ func TestWholeFailureNotices(t *testing.T) {
 		if !strings.Contains(notice, trial.want) || strings.Contains(notice, private.Error()) {
 			t.Fatal("Unexpected local notice", notice)
 		}
+	}
+}
+
+func TestWholePairMismatchNotice(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("[111111,2]")))
+	f := wholeFixture{wholeGroup: wholeGroup{Prompts: [][]uint32{{1}, {2}, {3}, {4}}, Output: 2},
+		Hashes: []string{digest, digest, digest, digest}}
+	for _, trial := range []struct {
+		order byte
+		phase int
+		lane  int
+		name  string
+	}{
+		{0, 1, 1, "A5"}, {0, 2, 2, "B2"}, {0, 3, 3, "B11"},
+		{1, 1, 4, "B5"}, {1, 2, 1, "A12"}, {1, 3, 4, "A1"},
+	} {
+		r := wholeResult{Tokens: [][]uint32{{111111, 2}, {111111, 2}, {111111, 2}, {111111, 2}}}
+		if reply, err := wholeAnswer(f, r); err != nil || len(reply) == 0 {
+			t.Fatal("Rejected a matching group.")
+		}
+		for i := trial.lane - 1; i < len(r.Tokens); i++ {
+			r.Tokens[i][1] = 123456
+		}
+		if reply, err := wholeAnswer(f, r); err == nil || reply != nil {
+			t.Fatal("Returned part of a mismatched group.")
+		}
+		notice := wholeMismatchNotice(trial.order, trial.phase, wholeMismatchLane(f, r))
+		want := fmt.Sprintf("Qwen3 order %d, group %d, lane %d (%s) differed from the public reference. No group result was sent.",
+			trial.order+1, trial.phase, trial.lane, trial.name)
+		if notice != want {
+			t.Fatal("Expected only the first differing public lane.", notice)
+		}
+	}
+	missing := wholeResult{Tokens: [][]uint32{{123456}}}
+	if wholeMismatchNotice(0, 1, wholeMismatchLane(f, missing)) != wholeFailureNotice(0, 1, errWholeMismatch) {
+		t.Fatal("An incomplete group cannot identify a public lane.")
+	}
+}
+
+func wholeControlPair(t *testing.T) (a *agent, out *session, b *agent, in *session) {
+	t.Helper()
+	user := policyOwner(t)
+	b, in = wholeFakePermitFor(t, user.fingerprint)
+	b.whole = &wholePermit{pin: in.Fingerprint, until: time.Now().Add(time.Minute)}
+	if _, _, ok := b.claimWhole(in, 1); !ok {
+		t.Fatal("Missing benchmark permission.")
+	}
+	desk, _ := catalogDesktop(t, user)
+	desk.action(catalogToggle(user, qwenModel, true))
+	bridge := sdkBridge{catalog: desk.catalog, pins: map[string]bool{b.me.fingerprint: false}, links: map[string]string{}}
+	a = bridge.outbound(user, "", randomID())
+	out = a.newSession(b.me.fingerprint, "test", wholeBudgetMiB, 60)
+	out.Workload, out.Caller, out.State, out.Unlimited, out.Trusted = "catalog", "sdk", "active", true, true
+	in.wire = randomID()
+	out.wire = in.wire
+	in.bank = expertBank{size: wholeBudgetMiB * MiB, wholeOrder: 1, wholePhase: 2}
+	out.bank = in.bank
+	a.out = []*session{out}
+	t.Cleanup(out.cancel)
+	return
+}
+
+func TestWholePairFailureControl(t *testing.T) {
+	for reason, want := range map[int]string{
+		3:                  "order 2, group 2, lane 3 (A10)",
+		wholeWorkerStopped: "worker stopped during order 2, group 2",
+		wholeMemoryStopped: "order 2, group 2 to protect memory",
+	} {
+		a, out, b, in := wholeControlPair(t)
+		c, serverPipe := net.Pipe()
+		t.Cleanup(func() { c.Close(); serverPipe.Close() })
+		client := tls.Client(c, a.me.config(false, out.Fingerprint))
+		server := tls.Server(serverPipe, b.me.config(true, in.Fingerprint))
+		done := make(chan struct{})
+		go func() { a.control(client, out, false); close(done) }()
+		go b.control(server, in, true)
+		var d net.Conn
+		out.data, d = net.Pipe()
+		t.Cleanup(func() { out.data.Close(); d.Close() })
+		// Force data EOF to win the race with the final control frame.
+		go func() {
+			_, err := readExpert(d, 0)
+			d.Close()
+			if err == nil {
+				time.Sleep(10 * time.Millisecond)
+				b.finishWholeFailure(in, "private provider message", reason)
+			}
+		}()
+		var result reply
+		q := query{command: command{Op: "expert", Id: out.Id}, Data: wholeRequest(t, 1, 2)}
+		if err := a.handle(t.Context(), q, &result); err == nil || result.Data != nil {
+			t.Fatal("A failed group returned a result.")
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("The control connection survived the failed group.")
+		}
+		v := a.snapshot()
+		if !strings.Contains(v.Ended[out.Id], want) || v.Notice != v.Ended[out.Id] ||
+			strings.Contains(v.Notice, "private") || v.Outgoing != nil || b.snapshot().WholeBenchmark != nil {
+			t.Fatal("Missing or unsafe requester diagnostic.", v.Notice)
+		}
+	}
+}
+
+func TestWholePairFailureScope(t *testing.T) {
+	a, s, b, in := wholeControlPair(t)
+	s.wholePending = 2
+	p := packet{Op: "closed", Id: s.wire, QwenFailure: 27}
+	if !strings.Contains(a.wholeCloseNoticeLocked(s, p), "A10") {
+		t.Fatal("Failed to bind the public lane to the current group.")
+	}
+	for _, mutate := range []func(*packet){
+		func(p *packet) { p.Op = "ping" },
+		func(p *packet) { p.Id = randomID() },
+		func(p *packet) { p.Revision = "arbitrary peer text" },
+		func(p *packet) { p.QwenFailure = 0 },
+		func(p *packet) { p.QwenFailure = 255 },
+		func(p *packet) { p.QwenFailure = 21 },
+		func(p *packet) { p.QwenFailure = 9 },
+	} {
+		bad := p
+		mutate(&bad)
+		if a.wholeCloseNoticeLocked(s, bad) != "" {
+			t.Fatal("Accepted an unbound failure.")
+		}
+	}
+	s.wholePending = 0
+	if a.wholeCloseNoticeLocked(s, p) != "" {
+		t.Fatal("An idle worker cannot report a group failure.")
+	}
+	s.wholePending, s.Trusted = 2, false
+	if a.wholeCloseNoticeLocked(s, p) != "" {
+		t.Fatal("An untrusted grant received a diagnostic.")
+	}
+	b.action(command{Op: "stopWholeBenchmark", Fingerprint: b.me.fingerprint})
+	b.finishWholeFailure(in, "private", wholeMemoryStopped)
+	if in.wholeFailure != 0 {
+		t.Fatal("An expired grant sent a diagnostic.")
 	}
 }

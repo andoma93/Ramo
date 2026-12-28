@@ -499,6 +499,31 @@ class Client:
             raise ProtocolError("Inconsistent capacity snapshot.")
         return data.copy()
 
+    def request_update(self, target: Target, *, link: str, fingerprint: str) -> str:
+        """Ask one trusted provider to check for a signed update and relaunch Ramo.
+
+        The provider chooses the release. "accepted" only confirms the request
+        was queued. "busy" and "cooldown" leave it unqueued. No automatic retry.
+        """
+        self._check()
+        if (not self._persistent or not self._reconnect or self._screen.get("sdkComputer") is not True
+                or self._screen.get("supportsReconnect") is not True or self._requesting):
+            raise Unavailable("Use the paired desktop SDK with reconnect enabled.")
+        if (not isinstance(target, Target) or target._scope is not self._scope or not target._peer
+                or target._address or target._port or target.compatible is not True
+                or not link or link not in target.links or link not in self._selected):
+            raise ValueError("Select a discovered compatible provider on an enabled link.")
+        pin = _identity(fingerprint).upper()
+        if pin == self.fingerprint.upper():
+            raise ValueError("Use the paired provider's fingerprint.")
+        response = self._send("requestUpdate", peer=target._peer, link=link, fingerprint=pin)
+        status = response.get("updateStatus")
+        if status is None:
+            raise Unavailable("No update status. Check both versions and the provider's update permission.")
+        if status not in ("accepted", "busy", "cooldown"):
+            raise ProtocolError("Invalid update status.")
+        return status
+
     def manual(self, link, address, port):
         self._check()
         if link not in self._selected:

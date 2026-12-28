@@ -40,6 +40,9 @@ func receive(c net.Conn) (packet, error) {
 		return p, e
 	}
 	err := strictJSON(b, &p)
+	if p.QwenFailure != 0 && p.Op != "closed" {
+		return packet{}, errProtocol
+	}
 	return p, err
 }
 func send(c net.Conn, p packet) error {
@@ -108,6 +111,12 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		return
 	}
 	switch p.Op {
+	case "requestUpdate":
+		allowed := p == (packet{Op: "requestUpdate", Run: a.run, Caller: "sdk"}) && a.canRequestUpdateLocked(ctx, link, pin)
+		a.mu.Unlock()
+		if allowed {
+			a.serveUpdate(ctx, c, link, pin)
+		}
 	case "capacitySnapshot":
 		response := a.capacityReplyLocked(p, pin)
 		a.mu.Unlock()
@@ -129,7 +138,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
 			p.Trusted || (p.Unlimited && !p.TrustV1) ||
 			(p.Caller != "" && (!p.TrustV1 || !validCaller(p.Caller))) ||
-			a.in != nil || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
+			a.in != nil || a.remoteRestartReadyLocked() || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
@@ -370,7 +379,12 @@ func (a *agent) control(c *tls.Conn, s *session, provider bool) {
 			var p packet
 			select {
 			case <-s.ctx.Done():
-				send(c, packet{Op: "closed"})
+				// Cancellation publishes the provider's final, immutable code.
+				p.Op = "closed"
+				if provider && s.wholeFailure != 0 {
+					p.Id, p.QwenFailure = s.wire, s.wholeFailure
+				}
+				send(c, p)
 				return
 			case <-beat.C:
 				p.Op = "ping"
@@ -400,6 +414,13 @@ func (a *agent) control(c *tls.Conn, s *session, provider bool) {
 		}
 		if p.Op == "closed" {
 			reason = "The other peer declined or stopped sharing."
+			if !provider && p.QwenFailure != 0 {
+				a.mu.Lock()
+				if notice := a.wholeCloseNoticeLocked(s, p); notice != "" {
+					reason = notice
+				}
+				a.mu.Unlock()
+			}
 			break
 		}
 		if !a.transition(s, p, provider) {

@@ -15,6 +15,7 @@ import (
 // separate outbound-only SDK engine inside this process, never the desktop
 // command stream, credentials, saved permissions or another caller's leases.
 type sdkBridge struct {
+	owner    *agent
 	catalog  *clusterCache
 	listener net.Listener
 	lock     *os.File
@@ -99,7 +100,7 @@ func (a *agent) syncSDKLocked() {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	b.stop, b.links, b.pins = stop, links, maps.Clone(a.known)
-	b.catalog = a.catalog
+	b.catalog, b.owner = a.catalog, a
 	a.bridge = b
 	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
 	go func() {
@@ -145,6 +146,25 @@ func sdkEndpoint(dir string, create bool) (string, error) {
 	return filepath.Join(path, "sdk-v1"), nil
 }
 
+// Count accepted clients across bridge replacements. The same lock gates
+// prepareRemoteRestart, so no client can slip into the restart window.
+func (b *sdkBridge) admit() bool {
+	a := b.owner
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.bridge != b || a.remoteRestartReadyLocked() {
+		return false
+	}
+	a.sdkUsers++
+	return true
+}
+func (b *sdkBridge) release() {
+	a := b.owner
+	a.mu.Lock()
+	a.sdkUsers--
+	a.mu.Unlock()
+}
+
 func (b *sdkBridge) serve(ctx context.Context, d *identity, worker, run string) {
 	slots := make(chan struct{}, 8)
 	for {
@@ -158,7 +178,13 @@ func (b *sdkBridge) serve(ctx context.Context, d *identity, worker, run string) 
 			c.Close()
 			continue
 		}
+		if !b.admit() {
+			<-slots
+			c.Close()
+			continue
+		}
 		go func() {
+			defer b.release()
 			defer func() { <-slots }()
 			defer c.Close()
 			cancel := context.AfterFunc(ctx, func() { c.Close() })
@@ -203,7 +229,7 @@ func (a *agent) sdkLinkAllowed(name string, n *network) bool {
 // persistent storage path. It must ignore the local desktop's announcements.
 func (b *sdkBridge) outbound(d *identity, worker, run string) *agent {
 	child := newAgent(&identity{cert: d.cert, fingerprint: d.fingerprint}, worker)
-	child.catalog = b.catalog
+	child.catalog, child.sdkSource = b.catalog, b
 	child.run, child.caller = run, "sdk"
 	child.sdkLinks, child.known = b.links, b.pins
 	return child

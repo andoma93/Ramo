@@ -27,18 +27,19 @@ type query struct {
 	Tokens    []int    `json:"tokens,omitempty"`
 }
 type reply struct {
-	Capacity    *capacitySnapshot `json:"capacity,omitempty"`
-	ModelPath   string            `json:"modelPath,omitempty"`
-	ModelStatus byte              `json:"modelStatus,omitempty"`
-	Schedule    *scheduleReport   `json:"schedule,omitempty"`
-	Provider    *int              `json:"provider,omitempty"`
-	Seq         uint64            `json:"seq"`
-	Error       string            `json:"error"`
-	Screen      screen            `json:"screen"`
-	Block       uint64            `json:"block,omitempty"`
-	Data        []byte            `json:"data,omitempty"`
-	Tokens      []int             `json:"tokens,omitempty"`
-	Report      *inference.Report `json:"report,omitempty"`
+	UpdateStatus string            `json:"updateStatus,omitempty"`
+	Capacity     *capacitySnapshot `json:"capacity,omitempty"`
+	ModelPath    string            `json:"modelPath,omitempty"`
+	ModelStatus  byte              `json:"modelStatus,omitempty"`
+	Schedule     *scheduleReport   `json:"schedule,omitempty"`
+	Provider     *int              `json:"provider,omitempty"`
+	Seq          uint64            `json:"seq"`
+	Error        string            `json:"error"`
+	Screen       screen            `json:"screen"`
+	Block        uint64            `json:"block,omitempty"`
+	Data         []byte            `json:"data,omitempty"`
+	Tokens       []int             `json:"tokens,omitempty"`
+	Report       *inference.Report `json:"report,omitempty"`
 }
 
 func (a *agent) runSDK(input io.Reader, output io.Writer) {
@@ -113,15 +114,18 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.DiagnosticsEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
+	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.DiagnosticsEnabled != nil || c.RemoteUpdatesEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
 		return errWorkload
 	}
 	switch c.Op {
 	case "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
-		"setSDK", "setDiagnostics", "trust", "restore":
+		"setSDK", "setDiagnostics", "trust", "restore",
+		"setRemoteUpdates", "beginRemoteUpdate", "prepareRemoteRestart", "finishRemoteUpdate":
 		return errWorkload
 	}
 	switch c.Op {
+	case "requestUpdate":
+		return a.requestUpdate(ctx, q, r)
 	case "capacitySnapshot":
 		return a.readCapacity(ctx, c, r)
 	case "snapshot":

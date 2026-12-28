@@ -11,6 +11,7 @@ struct RamoApp: App {
     var body: some Scene {
         Window("Ramo", id: "nearby") {
             NearbyView(model: model)
+                .disabled(model.restartingForUpdate)
                 .onAppear {
                     updates.start(model)
                     model.start(wifiTest: testing)
@@ -27,10 +28,10 @@ struct RamoApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…", action: updates.check)
-                    .disabled(!updates.canCheck)
+                    .disabled(!updates.canCheck || updates.remoteActive)
             }
         }
-        Settings { UpdateSettings(updates: updates) }
+        Settings { UpdateSettings(updates: updates, model: model) }
     }
 }
 

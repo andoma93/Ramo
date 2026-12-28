@@ -370,6 +370,17 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 		limit = 90 * time.Second
 	}
 	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(limit)))
+	awaitingGroup := body[0] == wholeOp && body[23] >= 1 && body[23] <= 3
+	if awaitingGroup {
+		a.mu.Lock()
+		s.wholePending = body[23]
+		a.mu.Unlock()
+		defer func() {
+			a.mu.Lock()
+			s.wholePending = 0
+			a.mu.Unlock()
+		}()
+	}
 	var start time.Time
 	timed := timedHelperOp(body[0]) != 0
 	if timed {
@@ -380,6 +391,14 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	}
 	reply, err := readExpert(s.data, expected)
 	if err != nil {
+		if awaitingGroup {
+			// The separate TLS data socket may close just before the control
+			// channel reports a rejected group. Never retry or return data.
+			select {
+			case <-s.ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
 		return nil, err
 	}
 	if timed {

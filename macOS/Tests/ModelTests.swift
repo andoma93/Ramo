@@ -1889,6 +1889,7 @@ struct ModelTests {
         try accessTests()
         try sdkAccessTests()
         try diagnosticsAccessTests()
+        try remoteUpdateTests()
         try clusterModelTests()
         try await wholeBenchmarkTests()
         try trustTests()
