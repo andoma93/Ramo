@@ -329,9 +329,20 @@ func TestRemoteUpdateSDKAdmission(t *testing.T) {
 	if b.snapshot().RemoteUpdate.State != "ready" {
 		t.Fatal("missing restart reservation")
 	}
+	// Probe with a real request. A passive read on an idle Windows Unix
+	// socket can time out without establishing whether the SDK ran.
 	c := connect()
-	if n, err := c.Read(make([]byte, 1)); n != 0 || err == nil || os.IsTimeout(err) {
-		t.Fatal("SDK admitted during restart", err)
+	writeErr := json.NewEncoder(c).Encode(query{Seq: 1, command: command{Op: "snapshot"}})
+	// The bridge may close before the write. Always require a prompt
+	// disconnect without even one byte of response.
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err == nil || os.IsTimeout(err) || os.IsTimeout(writeErr) {
+		t.Fatalf("SDK probe during restart: wrote with %v, read %d bytes with %v", writeErr, n, err)
+	}
+	b.mu.Lock()
+	users, ready := b.sdkUsers, b.remoteRestartReadyLocked()
+	b.mu.Unlock()
+	if users != 0 || !ready {
+		t.Fatalf("SDK admission changed during restart: users=%d ready=%v", users, ready)
 	}
 	p.advance("finishRemoteUpdate", id)
 	check(connect(), 1)

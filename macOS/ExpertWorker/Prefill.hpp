@@ -63,4 +63,41 @@ inline std::pair<mx::array, mx::array> joinedKV(const mx::array& x,
     auto parts = mx::split(kv, 2, -1);
     return {mx::contiguous(parts[0]), mx::contiguous(parts[1])};
 }
+
+// MLX uses an unfused attention path for 5–8 rows with eight queries per KV
+// head. Keep the 128-element reduction in the same order on both GPUs.
+// The caller supplies only initial causal prompts, with no preceding KV.
+inline mx::array shortAttention(const mx::array& q, const mx::array& k, const mx::array& v,
+                                float scale) {
+    const int rows = q.shape(2);
+    require(rows >= 5 && rows <= 8 && q.shape() == mx::Shape{1, 32, rows, 128} &&
+            k.shape() == mx::Shape{1, 4, rows, 128} && v.shape() == k.shape() &&
+            q.dtype() == mx::bfloat16 && k.dtype() == q.dtype() && v.dtype() == q.dtype());
+    static auto run = mx::fast::metal_kernel(
+        "ramo_prefill_scores", {"query", "key"}, {"scores"}, R"metal(
+    // One SIMD group per query/key pair in a group of eight query heads.
+    const int pair = thread_position_in_grid.x >> 5;
+    const int col = pair % L;
+    const int row = pair / L;
+    const int head = row / L;
+    const int lane = thread_index_in_simdgroup;
+    const int iq = 128 * row + 4 * lane;
+    const int ik = 128 * (L * (head / 8) + col) + 4 * lane;
+    float4 a, b;
+    for (int j = 0; j < 4; ++j) {
+        a[j] = float(query[iq + j]);
+        b[j] = float(key[ik + j]);
+    }
+    float score = dot(a, b);
+    for (int stride = 16; stride; stride >>= 1)
+        score += simd_shuffle_down(score, stride);
+    if (!lane) scores[pair] = bfloat(col <= row % L ? score : -1.0e30f);
+)metal");
+    auto scaled = mx::multiply(q, mx::array(scale, q.dtype()));
+    auto scores = run({scaled, k}, {{1, 4, 8, rows, rows}}, {mx::bfloat16},
+                      {32 * 32 * rows * rows, 1, 1}, {128, 1, 1}, {{"L", rows}},
+                      std::nullopt, false, {}).front();
+    auto weights = mx::softmax(scores, -1, true);
+    return mx::reshape(mx::matmul(weights, mx::expand_dims(v, 2)), q.shape());
+}
 } // namespace prefill

@@ -36,9 +36,9 @@ A low saved limit and low available memory are independent. If the limit is too 
 
 ## Checking numerical consistency
 
-Ramo 0.33.0 changes how the M2 Pro processes the initial prompt in the offline and paired Qwen benchmarks. For short prompts it computes keys and values together. The router and longer projections use an explicit sum order to reproduce the M5 calculation. The change leaves single-token decoding, general stage requests and the M5 path alone. It uses the real GPU reported by Metal. No architecture override is required.
+Ramo 0.33.0 changes how the M2 Pro processes the initial prompt in the offline and paired Qwen benchmarks. For short prompts it computes keys and values together. The router, longer projections and attention scores for five to eight prompt rows use an explicit sum order to reproduce the M5 calculation. The change leaves single-token decoding, general stage requests and the M5 path alone. It uses the real GPU reported by Metal. No architecture override is required.
 
-To check the projections on an Apple silicon development Mac, run `RAMO_TEST_PREFILL=1 sh macOS/build.sh`. The test uses synthetic tensors for all 12 public prefix lengths. It compares all 60 output arrays with a fixed M5 digest. A successful projection test is only the first check. Run both complete orders on the physical Macs before reporting throughput.
+To check the projections on an Apple silicon development Mac, run `RAMO_TEST_PREFILL=1 sh macOS/build.sh`. The test uses synthetic tensors for all 12 public prefix lengths. It compares 60 projections and 64 short attention cases with fixed M5 digests. A successful projection test is only the first check. Run both complete orders on the physical Macs before reporting throughput.
 
 ## Reading the result
 

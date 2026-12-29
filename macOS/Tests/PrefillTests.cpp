@@ -2,6 +2,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <mlx/mlx.h>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -80,5 +81,25 @@ int main() {
         253, 85, 140, 200, 94, 153, 79, 219, 221, 161, 227, 93, 249, 232, 68, 40,
         100, 120, 23, 77, 239, 109, 57, 254, 42, 139, 175, 65, 61, 36, 95, 191};
     require(digest == reference);
-    std::cout << "All 60 prefill projections match the M5 reference.\n";
+    bytes.clear();
+    for (int rows = 5; rows <= 8; ++rows) {
+        for (int sample = 0; sample < 16; ++sample) {
+            auto q = values({1, 32, rows, 128}, 1.0f / 256);
+            auto k = values({1, 4, rows, 128}, 1.0f / 256);
+            auto v = values({1, 4, rows, 128}, 1.0f / 256);
+            const float scale = 1.0f / std::sqrt(128.0f);
+            auto y = mx::contiguous(prefill::shortAttention(q, k, v, scale));
+            y.eval();
+            require(y.shape() == q.shape() && y.dtype() == q.dtype());
+            auto begin = y.data<std::uint8_t>();
+            bytes.insert(bytes.end(), begin, begin + y.nbytes());
+        }
+    }
+    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
+    // Separate native M5 causal attention, with one score per query/key pair.
+    constexpr std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> attention{
+        233, 52, 251, 167, 40, 38, 165, 186, 246, 132, 29, 244, 251, 204, 110, 235,
+        74, 147, 68, 234, 82, 92, 152, 71, 79, 217, 108, 154, 234, 231, 34, 174};
+    require(digest == attention);
+    std::cout << "All 60 prefill projections and 64 attention cases match the M5 reference.\n";
 }

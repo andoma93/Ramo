@@ -366,8 +366,10 @@ public:
         auto v = transpose(mx::reshape(rawV, kvShape));
         auto keys = KVCache::append(cache.keys, k, pos);
         auto values = KVCache::append(cache.values, v, pos);
-        auto attended = mx::fast::scaled_dot_product_attention(
-            q, keys, values, 1.0f / std::sqrt(float(headDim)), -1, rows == 1 ? "" : "causal");
+        const float scale = 1.0f / std::sqrt(float(headDim));
+        auto attended = align && rows >= 5 && rows <= 8
+            ? prefill::shortAttention(q, keys, values, scale)
+            : mx::fast::scaled_dot_product_attention(q, keys, values, scale, -1, rows == 1 ? "" : "causal");
         auto h = mx::add(x, linear(mx::reshape(transpose(attended), {1, rows, queryWidth}), output));
 
         auto hidden = norm(h, postNorm);
