@@ -139,6 +139,7 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 			old.stop()
 		}
 		delete(a.enabled, id)
+		a.cancelGenerationLocked()
 		if a.connecting != nil {
 			a.connecting()
 			a.connecting = nil
@@ -166,6 +167,7 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 }
 
 func (a *agent) resetLocked(reason string) {
+	a.cancelGenerationLocked()
 	a.remoteUpdate = nil
 	a.closeSDKLocked()
 	if a.connecting != nil {

@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.33.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.34.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.33.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.34.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -262,3 +262,17 @@ Operation 13 runs the [paired public benchmark](../macOS/PAIRED_BENCHMARK.md) fo
 The fixed 24-byte body contains operation 13, model 1, the 20-byte revision, one byte for the order (0 or 1) and one for the phase. Each order needs a fresh grant. Phase 0 opens an empty bank, reserves the budget and verifies the local files. Phases 1 through 3 each run the next four bundled prompts in the same process. Phase 4 releases the budget. The sequence accepts no additional data, retries, arbitrary input or changes of order. Both agents validate the sequence.
 
 Each success begins with byte 1. Phase 0 has no payload. Each group returns four unsigned 64-bit values (first token and elapsed nanoseconds, logical KV bytes and peak bytes), followed by 128 unsigned 32-bit token IDs in lane order. Phase 4 returns seven unsigned 64-bit values (verification, setup and shutdown nanoseconds, reserve, initial and minimum headroom in MiB, peak observed bytes). All integers use big-endian encoding. Any missing reply, mismatched output, interrupted session or invalid frame invalidates the run.
+
+### Streamed two-Mac generation
+
+Operation 14 uses a 2,048 MiB trusted catalog grant. The desktop creates an isolated outbound client with its current identity and a snapshot of explicitly trusted providers. This client has no SDK listener. Discovery provides candidate routes. TLS verifies that the peer is in the snapshot and trusts the requester. Each Mac must separately enable the pinned model. No grant, model or trust settings carry over from another staged operation.
+
+The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 for DeepSeek V2 Lite Chat BF16), the 20-byte revision from the embedded manifest, one phase byte, one split byte and a big-endian unsigned 16-bit field. The response starts with byte 1.
+
+| Phase | Split | Field | Request payload | Success payload |
+| --- | --- | --- | --- | --- |
+| 0, prepare | 0 | 0 | Empty | One status byte, 0 failed, 1 preparing, 2 ready |
+| 1, open | First remote layer, strictly inside the model | Number of initial rows that require no prediction, 0–255 | Empty | Empty |
+| 2, advance | Same as open | Consecutive position from 0, below 320 | 2,048 finite BF16 values, little-endian | Little-endian uint32 token ID or all bits set for a skipped prediction |
+
+The provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.

@@ -3,8 +3,9 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
-	RemoteUpdatesEnabled *bool `json:"remoteUpdatesEnabled,omitempty"`
-	DiagnosticsEnabled   *bool `json:"diagnosticsEnabled,omitempty"`
+	Prompt               string `json:"prompt,omitempty"`
+	RemoteUpdatesEnabled *bool  `json:"remoteUpdatesEnabled,omitempty"`
+	DiagnosticsEnabled   *bool  `json:"diagnosticsEnabled,omitempty"`
 
 	ImportFolder string   `json:"importFolder,omitempty"` // Local desktop input only.
 	CatalogID    string   `json:"catalogID,omitempty"`
@@ -38,9 +39,10 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
-	RemoteUpdatesEnabled *bool             `json:"remoteUpdatesEnabled,omitempty"`
-	RemoteUpdate         *remoteUpdateView `json:"remoteUpdate,omitempty"`
-	DiagnosticsEnabled   *bool             `json:"diagnosticsEnabled,omitempty"`
+	Generation           *clusterGeneration `json:"generation,omitempty"`
+	RemoteUpdatesEnabled *bool              `json:"remoteUpdatesEnabled,omitempty"`
+	RemoteUpdate         *remoteUpdateView  `json:"remoteUpdate,omitempty"`
+	DiagnosticsEnabled   *bool              `json:"diagnosticsEnabled,omitempty"`
 
 	ClusterModels     []clusterModel    `json:"clusterModels,omitempty"`
 	SDKEnabled        *bool             `json:"sdkEnabled,omitempty"`

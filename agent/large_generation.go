@@ -1,0 +1,336 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Desktop-only state. Keep the question out of snapshots, logs, discovery
+// and SDK replies. The answer exists only until cleared, replaced or quit.
+type clusterGeneration struct {
+	Model   string `json:"model"`
+	Status  string `json:"status"`
+	Details string `json:"details,omitempty"`
+	Text    string `json:"text"`
+	Tokens  int    `json:"tokens"`
+	Running bool   `json:"running"`
+}
+
+func (a *agent) cancelGenerationLocked() {
+	if a.stopGeneration != nil {
+		a.stopGeneration()
+	}
+}
+
+func (a *agent) generationLocked(c command) {
+	if a.caller != "desktop" {
+		return
+	}
+	if c.Op == "stopGeneration" {
+		a.cancelGenerationLocked()
+		return
+	}
+	if a.stopGeneration != nil {
+		return
+	}
+	if c.Op == "clearGeneration" {
+		a.generation = nil
+		return
+	}
+	if c.Fingerprint != a.me.fingerprint || c.Op != "generateCluster" {
+		return
+	}
+	var m largeModel
+	for _, item := range largeModels {
+		if item.id == c.CatalogID {
+			m = item
+		}
+	}
+	if m.code == 0 {
+		return
+	}
+	g := &clusterGeneration{Model: m.id}
+	a.generation = g
+	if len(c.Prompt) > 4096 || strings.TrimSpace(c.Prompt) == "" || !utf8.ValidString(c.Prompt) {
+		g.Status = "Enter a short question."
+		return
+	}
+	if !a.settingsReadyLocked() || !a.catalog.allowed(m.id) || !validExpertHelper(a.expert) {
+		g.Status = "Enable this model in the full Ramo app on Apple silicon."
+		return
+	}
+	routes := a.routesLocked(c)
+	if len(routes) == 0 {
+		g.Status = "Keep the other Mac nearby and select a shared network."
+		return
+	}
+	// A built-in caller has no local SDK socket and cannot access any other
+	// session. Only peers trusted in BOTH directions can process user inputs.
+	b := &sdkBridge{owner: a, catalog: a.catalog, links: map[string]string{}, pins: map[string]bool{}}
+	for pin, blocked := range a.known {
+		if !blocked && a.me.access[pin] == trustedRule() {
+			b.pins[pin] = false
+		}
+	}
+	if len(b.pins) == 0 {
+		g.Status = "Trust the other Mac in Fingerprint & devices first."
+		return
+	}
+	for _, r := range routes {
+		b.links[r.link] = a.links[r.link].networkKey(a.me.fingerprint)
+	}
+	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
+	worker, run := a.worker, a.run
+	ctx, stop := context.WithCancel(context.Background())
+	a.stopGeneration = stop
+	g.Status, g.Running = "Checking both computers…", true
+	go func() {
+		child := b.outbound(&device, worker, run)
+		defer stop()
+		status := a.runGeneration(ctx, child, g, m, routes, c.Prompt)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if ctx.Err() != nil {
+			status = "Stopped"
+		}
+		g.Status, g.Running = status, false
+		a.stopGeneration = nil
+		a.changed()
+	}()
+}
+
+func (a *agent) displayGeneration(g *clusterGeneration, status string, text string, n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	g.Status, g.Text, g.Tokens = status, text, n
+	a.changed()
+}
+
+func (child *agent) largeSession(ctx context.Context, routes []route) (*session, string) {
+	request := command{Op: "request", Id: randomID(), Mib: largeBudgetMiB, Seconds: 600, Workload: "catalog", Cpu: true, Gpu: true, Model: true, Unlimited: true, Reconnect: true}
+	requestID := request.Id
+	child.mu.Lock()
+	child.startReviewLocked(routes, request)
+	child.mu.Unlock()
+	timeout := time.NewTimer(reviewTime)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, "Stopped"
+		case <-timeout.C:
+			return nil, "No response from the other Mac."
+		case <-child.updates:
+		}
+		child.mu.Lock()
+		if child.connecting != nil {
+			child.mu.Unlock()
+			continue
+		}
+		if len(child.out) != 1 {
+			child.mu.Unlock()
+			return nil, "Check mutual trust, Offer memory and 2 GiB of sharing space on the other Mac."
+		}
+		s := child.out[0]
+		state, valid := s.State, child.live(s) && s.Reconnect && s.RequestID == requestID && s.Mib == largeBudgetMiB
+		request.Op, request.Id = "confirm", s.Id
+		if state == "active" {
+			valid = valid && s.Trusted && s.Unlimited
+		}
+		child.mu.Unlock()
+		if !valid || state == "offer" {
+			return nil, "Both Macs must trust each other and allow this model."
+		}
+		if state == "verify" {
+			child.action(request)
+		}
+		if state == "active" {
+			return s, ""
+		}
+	}
+}
+
+// Allocate the larger share of streamed layers to the Mac with more RAM
+// for cached files. Never infer a grant from advertised capacity. Each host
+// separately checks live headroom, pressure, permission and process footprint.
+func largeBoundary(layers byte, local, peer int) byte {
+	if local <= 0 || peer <= 0 {
+		return layers * 2 / 3
+	}
+	n := int64(layers)
+	split := (n*int64(local) + (int64(local)+int64(peer))/2) / (int64(local) + int64(peer))
+	return byte(max(n/4, min(n*3/4, split)))
+}
+
+func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGeneration, m largeModel, routes []route, prompt string) string {
+	started := time.Now()
+	reset := func() { child.action(command{Op: "reset"}) }
+	detach := context.AfterFunc(ctx, reset)
+	defer func() { detach(); reset() }()
+	// Prepare only after reciprocal trust was checked on the actual TLS route.
+	s, problem := child.largeSession(ctx, routes)
+	if s == nil {
+		return problem
+	}
+	a.displayGeneration(g, "Preparing verified files on both Macs…", "", 0)
+	for {
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return "Connection ended during preparation."
+		}
+		if !a.generationAllowed(s.Fingerprint, m.id) {
+			return "Model access or trust changed."
+		}
+		reply, err := child.expertCall(s, m.header(0, 0, 0))
+		if err != nil || reply[1] == 0 || reply[1] > 2 {
+			return "Check the model on the other Mac. Both Macs need Ramo 0.34 or later and the same model enabled."
+		}
+		status, _ := a.catalog.prepare(s.ctx, m.id)
+		if status == 0 {
+			return "Check model storage on this Mac and retry preparation."
+		}
+		if status == 2 && reply[1] == 2 {
+			break
+		}
+		select {
+		case <-s.ctx.Done():
+			return "Connection ended during preparation."
+		case <-time.After(time.Second):
+		}
+	}
+	store, ok := a.catalog.store.(largeStore)
+	if !ok {
+		return "Local model store unavailable."
+	}
+	f, err := store.OpenVerified(s.ctx, m.id, "tokenizer.json")
+	if err != nil {
+		return "Verify the model again on this Mac."
+	}
+	codec, err := newLargeTokenizer(m.code, f)
+	f.Close()
+	if err != nil {
+		return "The tokenizer could not be verified."
+	}
+	ids, err := codec.encode(prompt)
+	if err != nil || len(ids) == 0 || len(ids) > maxPrompt {
+		return "Use a shorter question without special model markers. Maximum 256 tokens including chat formatting."
+	}
+	child.mu.Lock()
+	network := s.Route
+	peer := 0
+	if s.Hardware != nil {
+		peer = s.Hardware.TotalMiB
+	}
+	child.mu.Unlock()
+	split := largeBoundary(m.layers, a.hardware.TotalMiB, peer)
+	a.displayGeneration(g, fmt.Sprintf("Starting %d layers here and %d on the other Mac…", split, m.layers-split), "", 0)
+	if _, err := child.expertCall(s, m.header(1, split, uint16(len(ids)-1))); err != nil {
+		return "The other Mac could not load its layers. Check its model and available memory."
+	}
+	prefix, err := a.openLarge(s.ctx, m, 0, split, 0)
+	if err != nil {
+		return "Could not load local layers. Check the model and leave at least 2 GiB above the Mac’s reserve."
+	}
+	defer func() { prefix.cancel(); <-prefix.done }()
+	// While the remote GPU finishes prompt row i, the local GPU computes
+	// row i+1. The unbuffered channel bounds speculative work to one row.
+	// Generation must wait for the preceding token on the suffix.
+	prefill, stopPrefill := context.WithCancel(s.ctx)
+	defer stopPrefill()
+	rows := prefix.largePrompt(prefill, ids, m.vocabulary)
+	var first, last time.Time
+	defer func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		g.Details = fmt.Sprintf("%d layers here · %d remote · %s", split, m.layers-split, network)
+		if !first.IsZero() {
+			g.Details += fmt.Sprintf(" · first token %.2f s", first.Sub(started).Seconds())
+			if g.Tokens > 1 && last.After(first) {
+				g.Details += fmt.Sprintf(" · %.2f tokens/s after first", float64(g.Tokens-1)/last.Sub(first).Seconds())
+			}
+		}
+	}()
+	tokens := make([]uint32, 0, maxAnswer)
+	for i := 0; i < len(ids)+maxAnswer-1; i++ {
+		if ctx.Err() != nil || s.ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+			return "Connection or model access ended."
+		}
+		var hidden []byte
+		if i < len(ids) {
+			a.displayGeneration(g, fmt.Sprintf("Reading question · %d of %d", i+1, len(ids)), "", 0)
+			hidden = <-rows
+		} else {
+			hidden, err = prefix.largeStep(binary.LittleEndian.AppendUint32(nil, tokens[len(tokens)-1]), stageRowBytes+1)
+		}
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return "Connection or model access ended."
+		}
+		if err != nil || len(hidden) != stageRowBytes+1 {
+			return "Local model stopped. Check available memory."
+		}
+		if ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+			return "Stopped"
+		}
+		reply, err := child.expertCall(s, append(m.header(2, split, uint16(i)), hidden[1:]...))
+		if err != nil {
+			return "The other Mac stopped. Check the network and available memory."
+		}
+		next := binary.LittleEndian.Uint32(reply[1:])
+		if i+1 < len(ids) {
+			if next != ^uint32(0) {
+				return "Unexpected prompt response from the other Mac."
+			}
+			continue
+		}
+		if next >= m.vocabulary {
+			return "The other Mac returned an invalid token."
+		}
+		if codec.stop(next) {
+			if len(tokens) == 0 {
+				return "The model ended the answer without text."
+			}
+			return "Complete"
+		}
+		if next >= uint32(len(codec.pieces)) || codec.pieces[next] == "" {
+			return "The other Mac returned an unsupported token."
+		}
+		last = time.Now()
+		if first.IsZero() {
+			first = last
+		}
+		tokens = append(tokens, next)
+		a.displayGeneration(g, "Writing…", codec.decode(tokens), len(tokens))
+	}
+	return "Reached the 64-token preview limit."
+}
+
+func (a *agent) generationAllowed(pin, model string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.browse && a.trustsLocked(pin) && a.catalog.allowed(model)
+}
+
+func (e *engine) largePrompt(ctx context.Context, ids []uint32, vocabulary uint32) <-chan []byte {
+	rows := make(chan []byte)
+	go func() {
+		defer close(rows)
+		for _, id := range ids {
+			if id >= vocabulary || ctx.Err() != nil {
+				return
+			}
+			row, err := e.largeStep(binary.LittleEndian.AppendUint32(nil, id), stageRowBytes+1)
+			if err != nil {
+				return
+			}
+			select {
+			case rows <- row:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return rows
+}

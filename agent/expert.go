@@ -28,12 +28,14 @@ const (
 // The fixed bank size is charged in full as soon as initialization succeeds.
 // Runtime, transfer buffers, and accelerator overhead are additional.
 type expertBank struct {
-	wholeOrder, wholePhase byte
-	coords                 string // Immutable layer/expert byte pairs in physical slot order.
-	catalog                byte
-	slots                  int
-	size, remaining        int
-	width, top             int
+	largeCode, largeSplit     byte
+	largePosition, largeLimit uint16
+	wholeOrder, wholePhase    byte
+	coords                    string // Immutable layer/expert byte pairs in physical slot order.
+	catalog                   byte
+	slots                     int
+	size, remaining           int
+	width, top                int
 	// A stage owns complete layers and an ordered KV cache. The existing
 	// expert-only bank has neither.
 	layers, nextOffset int
@@ -55,6 +57,9 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 		return bank, 0, errProtocol
 	}
 	if work == "catalog" {
+		if body[0] == largeOp || bank.largeCode != 0 {
+			return bank.planLarge(body)
+		}
 		if body[0] == wholeOp || bank.wholePhase != 0 {
 			return bank.planWhole(body)
 		}
@@ -284,6 +289,13 @@ func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	if err != nil {
 		return expertBank{}, 0, err
 	}
+	if body[0] == largeOp {
+		m := largeModels[body[1]]
+		if s.Mib != largeBudgetMiB || s.Caller != "sdk" || !a.catalog.allowed(m.id) ||
+			s != a.in && (a.sdkLinks == nil || !s.Reconnect) {
+			return expertBank{}, 0, errWorkload
+		}
+	}
 	if next.minimumMiB() > s.Mib || next.size > s.Mib*MiB {
 		return expertBank{}, 0, errWorkload
 	}
@@ -342,7 +354,9 @@ func (a *agent) serveExperts(c net.Conn, s *session) {
 			a.serveWhole(c, in, s, body)
 			return
 		}
-		if s.Workload == "catalog" {
+		if body[0] == largeOp {
+			reply, err = a.largeReply(s, body, expected)
+		} else if s.Workload == "catalog" {
 			reply, err = a.catalogReply(s, body, expected)
 		} else {
 			reply, err = s.compute.expertReply(body, expected)
@@ -366,7 +380,7 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 		return nil, err
 	}
 	limit := expertStep + timeout
-	if body[0] == wholeOp {
+	if body[0] == wholeOp || body[0] == largeOp {
 		limit = 90 * time.Second
 	}
 	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(limit)))

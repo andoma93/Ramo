@@ -102,9 +102,11 @@ struct ClusterDashboard: View {
         VStack(alignment: .leading, spacing: 18) {
             if model.ready {
                 overview(report)
-                localResources
                 connections(report)
-                Text("Only sessions in this Ramo app are shown. Other apps and standalone SDK clients have separate connections.")
+                DisclosureGroup("This Mac’s hardware") {
+                    localResources.padding(.top, 8)
+                }
+                Text("Only this app’s sessions are shown. Separate SDK connections are excluded.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 Label(model.pressure ? "Sharing paused for memory pressure" : "Waiting for a live snapshot",
@@ -131,7 +133,7 @@ struct ClusterDashboard: View {
                 workload("Metal", icon: "square.stack.3d.up", count: report.metalCount)
             }
             if report.sharing.trackedMiB > 0 || report.borrowing.trackedMiB > 0 {
-                Text("Occupancy counts allocated blocks and reserved weights. CPU grants have no allocation counter.")
+                Text("Usage includes allocated blocks and reserved weights. CPU sessions don’t report usage.")
                     .font(.callout).foregroundStyle(.white.opacity(0.78))
             }
         }
@@ -192,7 +194,6 @@ struct ClusterDashboard: View {
         let available = model.budget.availableMiB
         let threads = hardware?.threads ?? 0
         return VStack(alignment: .leading, spacing: 9) {
-            Text("This Mac").font(heading).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
             HStack(alignment: .top, spacing: 14) {
                 resource("RAM", icon: "memorychip", value: Hardware.memory(total),
                          detail: available > 0 ? "\(Hardware.memory(available)) available" : "Availability unknown")
@@ -239,9 +240,11 @@ struct ClusterDashboard: View {
                     Image(systemName: "network").font(.title2).foregroundStyle(accent).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("No active sessions").fontWeight(.semibold)
-                        Text("Use Nearby to request memory or review an incoming connection.")
+                        Text("Request memory or review an incoming connection.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 0)
+                    Button("Nearby") { openSession(nil) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 13))
@@ -288,6 +291,19 @@ struct ClusterDashboard: View {
                     Label("Test in progress", systemImage: "timer")
                 }
             }
+            DisclosureGroup("Details · \(model.label(session.route))") {
+                diagnostics(connection).padding(.top, 6)
+            }
+        }
+        .monospacedDigit().font(.callout).padding(14)
+        .background(accent.opacity(0.025), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(accent.opacity(0.2)))
+    }
+
+    private func diagnostics(_ connection: ClusterReport.Connection) -> some View {
+        let session = connection.session
+        let metrics = connection.measurements
+        return VStack(alignment: .leading, spacing: 9) {
             if connection.sharing, let rss = session.workerMemory {
                 Text(rss).foregroundStyle(.secondary)
                     .help("Sampled on this Mac. Includes process overhead and can differ from reserved bytes.")
@@ -297,31 +313,16 @@ struct ClusterDashboard: View {
                 let description = [profile.system, profile.arch, cpu].compactMap { $0 }.joined(separator: " · ")
                 Text("Peer · \(description)").foregroundStyle(.secondary)
             }
-            Divider()
-            let metrics = connection.measurements
             if metrics.isEmpty {
-                Label("\(model.label(session.route)) · No route measurements", systemImage: "arrow.left.arrow.right")
+                Label("No route measurements", systemImage: "arrow.left.arrow.right")
                     .foregroundStyle(.secondary)
             } else {
-                let selected = metrics.first(where: \.selected)
-                if let selected {
-                    route(selected)
-                } else {
-                    Text("Route · \(model.label(session.route))")
-                }
-                let others = metrics.filter { !$0.selected }
-                if !others.isEmpty {
-                    DisclosureGroup("Other measured routes · \(others.count)") {
-                        ForEach(others.indices, id: \.self) { index in
-                            route(others[index]).padding(.top, 6)
-                        }
-                    }
+                ForEach(metrics.indices, id: \.self) { index in
+                    route(metrics[index])
                 }
             }
         }
-        .monospacedDigit().font(.callout).padding(14)
-        .background(accent.opacity(0.025), in: RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(accent.opacity(0.2)))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func route(_ metric: LinkMetric) -> some View {

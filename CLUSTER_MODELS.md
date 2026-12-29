@@ -1,21 +1,44 @@
-# Cluster models · 0.33.0 desktop preview
+# Cluster models · 0.34.0 desktop preview
 
-Two Macs can keep the same verified checkpoint on disk and exchange a list of expert coordinates. A provider reads the selected rows into its local Metal worker. The requester runs the other routes, keeps attention and the KV cache local, and restores router order before applying the original weights and reduction.
+## Ask a question on two Macs
 
-**Desktop preview.** The app manages model permissions, downloads, imports and removal. Distributed computation requires the development SDK on the requester. The public SDK in this tag does not include the experimental checkpoint runner. Use the same source revision on both Macs. Released builds through 0.26.0 lack this workload. Existing local runs and older upload-based experiments are unchanged. The new path never falls back to uploading a bank.
+The app can run one model across two Apple silicon Macs with macOS 15 or later. Each Mac keeps a verified copy on disk and reads the layers it needs. The two models below each exceed 24 GiB in their original file formats. They trade disk space and read time for a smaller active memory footprint.
 
-## Choose a model
+| Model | Disk per Mac | Layers | Catalog ID |
+| --- | ---: | ---: | --- |
+| [Qwen3 30B A3B Instruct 2507, 8-bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit/tree/cc56d334b04419b9178729f2ced9e4003f18073b) | 30.2 GiB | 48 | `qwen3-30b-a3b-instruct-2507-8bit` |
+| [DeepSeek V2 Lite Chat, BF16](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/tree/85864749cd611b4353ce1decdb286193298f64c7) | 29.3 GiB | 27 | `deepseek-v2-lite-chat-bf16` |
+
+1. Install Ramo 0.34.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
+2. On each Mac open **Cluster models…**, choose the same model and select **Enable & prepare…**. Keep an additional 5 GiB free on each disk. For an existing checkpoint use **Options** to enable the model, then import the folder. Ramo checks its content and keeps a private copy.
+3. On the requesting Mac select **Open**, enter a short question and choose **Generate**. When multiple computers are available, choose the intended one. **Stop** ends the run. Open **Details** after generation to see the layer split and timing.
+
+No Python environment, SDK switch or central server is needed for this path. Model permission is saved for the selected revision. An enabled model can be prepared on demand. A trusted computer cannot enable a new model for you. Downloads are direct from Hugging Face. Check the upstream model terms before enabling. Ramo includes no model weights or upstream Python code.
+
+### What runs where
+
+Ramo verifies the peer over TLS, compares live routes and divides consecutive layers according to each computer's RAM tier. With a 24 GiB requester and a 16 GiB provider, the default split is 29 + 19 layers for Qwen and 16 + 11 for DeepSeek. Each process separately checks for 2 GiB of headroom above the larger of 2 GiB and one eighth of physical memory. A fixed process budget, live memory pressure and the provider's limit apply throughout the run. Clean file cache and operating system overhead are separate.
+
+The requester tokenizes one user turn and computes the earlier layers. The provider computes the remaining layers and returns a token ID. Both keep their own attention cache, prioritize dense weights and reuse selected experts when space permits. While reading the prompt, the requester can process one position ahead of the provider. The provider skips output projection for intermediate prompt positions. Generating the next reply token depends on the preceding result.
+
+One 4 KiB intermediate row goes to the provider per position. **Treat these values as sensitive.** They can reveal prompt information. Raw question text, weights, file paths and tokenizer templates stay off the peer link. Quitting, revoking trust, stopping sharing or disabling the model interrupts the session. A new question starts with fresh context.
+
+This capacity preview supports greedy generation, up to 256 input tokens including formatting and 64 reply tokens. It does not guarantee a speedup over a smaller local model. Time to first token includes preparation and setup. The later rate counts generated tokens after the first. Disk speed, cache pressure and the link all affect the result.
+
+## Smaller models and benchmarks
+
+Expand **Smaller models & benchmarks** to find the previous 4-bit checkpoints. The [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) runs in the app. The separate experiments that select individual 4-bit expert rows require the development runner on the requester. The public SDK release does not include that runner.
 
 | Model | ID | Disk per Mac | Routed layers | Max resident selection per grant |
 | --- | --- | ---: | --- | --- |
 | [Qwen3 30B A3B 4-bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit/tree/d388dead1515f5e085ef7a0431dd8fadf0886c57) | `qwen3-30b-a3b-4bit` | 17,190,783,781 bytes | 0–47 | 128 rows, 324 MiB |
 | [DeepSeek V2 Lite Chat 4-bit](https://huggingface.co/mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx/tree/a33a8ad64477b9ca7a65b6dc1d8c06c997f87216) | `deepseek-v2-lite-chat-4bit` | 8,844,785,598 bytes | 1–26 | 64 rows, 297 MiB |
 
-DeepSeek is experimental. The manifest, file metadata, FP16 worker math and router integration have checks. Full checkpoint generation and cross-device numerical parity are pending. Its dense first layer and shared experts stay local. Model terms apply separately to the weights. Ramo distributes no weights.
+DeepSeek 4-bit expert placement is experimental. The manifest, file metadata, FP16 worker math and router integration have checks. Full checkpoint generation and cross-device numerical parity are pending. Its dense first layer and shared experts stay local. Model terms apply separately to the weights. Ramo distributes no weights.
 
 The [embedded catalog](agent/modelstore/manifest.json) pins repositories, revisions, names, exact lengths and SHA-256 digests. Both computers need the same quantization and revision. A model name alone cannot identify compatible rows. No peer can submit a URL, a filesystem path or executable code.
 
-## Set up both Macs
+### Set up 4-bit expert experiments
 
 1. Build the [Mac app](README.md#mac-app) from this source on Apple silicon with macOS 15 or later. Run only one copy per computer. Follow [the pairing instructions](sdk/README.md#use-one-computer-identity). On the provider, trust the requester, select the network and enable **Offer memory** with at least 384 MiB. On the requester enable **Browse nearby** and **SDK & benchmarks**. Select one link with only the intended provider visible for this example.
 2. On each Mac open **Cluster models…** and enable **one** model. Review the size and access before confirming. This grants permission for that exact revision to the integrated SDK and trusted computers. It persists across launches. Computer trust alone cannot enable a download.

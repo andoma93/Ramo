@@ -1,0 +1,278 @@
+"""Offline developer test for --large-stage on Apple silicon and APFS.
+
+Use MLX 0.33.0, mlx-lm 0.32.2 and NumPy. Example from the repository root:
+
+    python3 macOS/Tests/LargeStageTests.py --helper "$RAMO_TEST_EXPERT" \
+        --qwen "$QWEN_8BIT" --deepseek "$DEEPSEEK_BF16"
+
+Pass one or both local checkpoint directories. Only config.json and the
+safetensors headers are read. The exact JSON header bytes saved separately
+as <shard>.head (without the length field) also work. Test tensors are
+generated in temporary sparse files. No downloads or checkpoint code.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import struct
+import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+from mlx.utils import tree_flatten
+from mlx_lm.models import deepseek_v2, qwen3_moe
+from mlx_lm.models.cache import KVCache
+
+
+def check(ok, message):
+    if not ok:
+        raise AssertionError(message)
+
+
+def raw(tensor):
+    return memoryview(np.asarray(mx.contiguous(tensor).view(mx.uint16))).cast("B")
+
+
+class Fixture:
+    """Retain the production header and shard sizes but no production weights."""
+
+    def __init__(self, source, scratch, model_id):
+        manifest = Path(__file__).resolve().parents[2] / "agent/modelstore/manifest.json"
+        models = json.loads(manifest.read_bytes())["models"]
+        entry = next(item for item in models if item["id"] == model_id)
+        files = {f["name"]: f for f in entry["files"]}
+        config = (source / "config.json").read_bytes()
+        check(hashlib.sha256(config).hexdigest() == files["config.json"]["sha256"], "Unexpected config")
+        self.config = json.loads(config)
+        self.shards = []
+        self.tensors = {}
+        for name, file in sorted(files.items()):
+            if not name.endswith(".safetensors"):
+                continue
+            if (source / name).is_file():
+                with (source / name).open("rb") as stream:
+                    size, = struct.unpack("<Q", stream.read(8))
+                    check(0 < size <= 1 << 20, "Unexpected header length")
+                    header = stream.read(size)
+                    check(len(header) == size, "Truncated header")
+            else:
+                header = (source / (name + ".head")).read_bytes()
+                check(0 < len(header) <= 1 << 20, "Unexpected header length")
+            path = scratch / name
+            with path.open("xb") as stream:
+                stream.write(struct.pack("<Q", len(header)))
+                stream.write(header)
+                stream.truncate(file["size"])
+            self.shards.append(path)
+            for key, tensor in json.loads(header).items():
+                if key == "__metadata__":
+                    continue
+                start, end = tensor["data_offsets"]
+                check(0 <= start < end <= file["size"] - len(header) - 8, "Unexpected offsets")
+                self.tensors[key] = (path, start + len(header) + 8, end - start, tensor["shape"])
+
+    def write(self, name, data, row=None):
+        path, pos, size, shape = self.tensors[name]
+        if row is not None:
+            check(0 <= row < shape[0] and size % shape[0] == 0, "Invalid synthetic row")
+            size //= shape[0]
+            pos += row * size
+        check(len(data) == size, "Wrong tensor size for " + name)
+        with path.open("r+b") as stream:
+            stream.seek(pos)
+            stream.write(data)
+
+
+@contextmanager
+def worker(helper, paths, reject=False):
+    """Match the agent's read-only ExtraFiles ordering even if MLX holds FDs."""
+    with ExitStack() as stack:
+        def pipe():
+            r, w = os.pipe()
+            return stack.enter_context(os.fdopen(r, "rb")), stack.enter_context(os.fdopen(w, "wb"))
+
+        incoming, send = pipe()
+        receive, outgoing = pipe()
+        sources = [incoming, outgoing] + [stack.enter_context(path.open("rb")) for path in paths]
+        destinations = [0, 1, *range(3, 3 + len(paths))]
+        actions = [(os.POSIX_SPAWN_DUP2, src.fileno(), dst) for src, dst in zip(sources, destinations)]
+        child = os.posix_spawn(helper, [helper, "--large-stage"], {}, file_actions=actions)
+        incoming.close()
+        outgoing.close()
+        try:
+            def exchange(body, size):
+                send.write(struct.pack("<I", len(body)) + body)
+                send.flush()
+                if not size:
+                    check(receive.read(1) == b"", "Bad request was accepted")
+                    return
+                check(receive.read(4) == struct.pack("<I", size), "Invalid response length")
+                data = receive.read(size)
+                check(len(data) == size and data[:1] == b"\x01", "Invalid response body")
+                return data[1:]
+
+            yield exchange
+            send.close()
+            _, status = os.waitpid(child, 0)
+            child = None
+            check(os.waitstatus_to_exitcode(status) == int(reject), "Unexpected helper exit")
+        finally:
+            if child is not None:
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+
+
+def exercise(helper, fixture, model):
+    layers = fixture.config["num_hidden_layers"]
+    split = (layers * 3 + 2) // 5
+
+    def request(begin, end, count=2):
+        return struct.pack("<BBBH", model, begin, end, count)
+
+    # All zero layers preserve the residual. Only logit 42 is positive.
+    part = ".biases" if model == 3 else ".weight"
+    ones = b"\x80\x3f" * 2048
+    row = ones[:64] if model == 3 else ones
+    fixture.write("model.embed_tokens" + part, row, 0)
+    fixture.write("model.norm.weight", ones)
+    fixture.write("lm_head" + part, row, 42)
+    token = struct.pack("<I", 42)
+    with worker(helper, fixture.shards) as whole:
+        whole(request(0, layers), 1)
+        check(whole(bytes(4), 5) == token, "Wrong full-stage token")
+    with worker(helper, fixture.shards) as prefix, worker(helper, fixture.shards, True) as suffix:
+        prefix(request(0, split), 1)
+        suffix(request(split, layers), 1)
+        hidden = prefix(bytes(4), 4097)
+        check(hidden == ones and suffix(hidden, 5) == token, "Wrong split-stage output")
+        suffix(b"\xc0\x7f" + hidden[2:], 0)
+    skip = struct.pack("<H", 1)
+    suffix = request(split, layers)
+    for invalid in [request(0, layers, 513), request(1, layers - 1), request(0, layers + 1),
+                    request(0, split) + skip, request(0, layers) + skip, suffix + bytes(2),
+                    suffix + struct.pack("<H", 2), suffix + struct.pack("<H", 65535)]:
+        with worker(helper, fixture.shards, True) as child:
+            child(invalid, 0)
+    with worker(helper, fixture.shards[::-1], True) as child:
+        child(request(0, layers), 0)
+    with worker(helper, fixture.shards, True) as child:
+        child(request(0, 1), 1)
+        child(struct.pack("<I", fixture.config["vocab_size"]), 0)
+
+
+def prompt_cache(helper, fixture, model):
+    # Positive random value and output projections make the all-zero last
+    # input select token 42 only if earlier positive rows populated the KV.
+    layers = fixture.config["num_hidden_layers"]
+    base = f"model.layers.{layers - 1}."
+    ones = b"\x80\x3f" * 2048
+    zeros = bytes(4096)
+    fixture.write(base + "input_layernorm.weight", ones)
+    if model == 3:
+        projections = [("v_proj.biases", 2048), ("o_proj.biases", 4096)]
+    else:
+        fixture.write(base + "self_attn.kv_a_layernorm.weight", ones[:1024])
+        projections = [("kv_a_proj_with_mqa.weight", 2048), ("kv_b_proj.weight", 512), ("o_proj.weight", 2048)]
+    for name, width in projections:
+        key = base + "self_attn." + name
+        shape = fixture.tensors[key][-1]
+        weights = mx.random.uniform(low=0, high=2 / width, shape=shape).astype(mx.bfloat16)
+        fixture.write(key, raw(weights))
+
+    config = struct.pack("<BBBH", model, layers - 1, layers, 4)
+    with worker(helper, fixture.shards) as control:
+        control(config, 1)
+        check(control(zeros, 5) == bytes(4), "Unexpected empty-cache token")
+    with worker(helper, fixture.shards) as control, worker(helper, fixture.shards) as skipped:
+        control(config, 1)
+        skipped(config + struct.pack("<H", 2), 1)
+        for i, row in enumerate((ones, zeros, zeros, zeros)):
+            token = control(row, 5)
+            check(token == struct.pack("<I", 42), "Missing prior token in reference cache")
+            expected = bytes([255]) * 4 if i < 2 else token
+            check(skipped(row, 5) == expected, "Skipped prediction changed the next token")
+
+
+def parity(helper, fixture, model, steps):
+    """Compare every BF16 component, including attention at nonzero offsets."""
+    qwen = model == 3
+    module = qwen3_moe if qwen else deepseek_v2
+    decoder = qwen3_moe.Qwen3MoeDecoderLayer if qwen else deepseek_v2.DeepseekV2DecoderLayer
+    args = module.ModelArgs.from_dict(fixture.config)
+    inputs = mx.random.normal((steps, 2048)).astype(mx.bfloat16)
+    if qwen:
+        packed = mx.quantize(inputs, group_size=64, bits=8)
+        parts = zip(("weight", "scales", "biases"), packed)
+        inputs = mx.dequantize(*packed, group_size=64, bits=8)
+    else:
+        parts = [("weight", inputs)]
+    for suffix, plane in parts:
+        for i in range(steps):
+            fixture.write("model.embed_tokens." + suffix, raw(plane[i]), i + 1)
+
+    layers = []
+    # The first DeepSeek layer is dense. Include the next layer for its
+    # routed and shared experts. Qwen uses routed experts from layer zero.
+    for index in range(1 if qwen else 2):
+        layer = decoder(args, index)
+        layer.set_dtype(mx.bfloat16)
+        if qwen:
+            nn.quantize(layer, bits=8, group_size=64)
+        for name, value in tree_flatten(layer.parameters()):
+            key = f"model.layers.{index}.{name}"
+            mx.eval(value)
+            if not qwen and "switch_mlp" in key:
+                for expert in range(args.n_routed_experts):
+                    fixture.write(key.replace("switch_mlp", f"experts.{expert}"), raw(value[expert]))
+            else:
+                fixture.write(key, raw(value))
+        layers.append((layer, KVCache()))
+
+    with worker(helper, fixture.shards, True) as child:
+        child(struct.pack("<BBBH", model, 0, len(layers), steps), 1)
+        for i in range(steps):
+            x = inputs[None, i, None, :]
+            for layer, cache in layers:
+                x = layer(x, cache=cache)
+            got = child(struct.pack("<I", i + 1), 4097)
+            check(got == raw(x), f"BF16 mismatch at token {i}")
+        child(bytes(4), 0)  # Reject a step past the negotiated context.
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--helper", type=Path, required=True)
+    parser.add_argument("--qwen", type=Path)
+    parser.add_argument("--deepseek", type=Path)
+    parser.add_argument("--steps", type=int, default=512)
+    args = parser.parse_args()
+    if not (args.qwen or args.deepseek) or not 1 <= args.steps <= 512:
+        parser.error("Choose at least one checkpoint and 1 to 512 positions")
+    helper = str(args.helper.resolve(strict=True))
+    mx.set_cache_limit(32 << 20)
+    for model, source, name in [(3, args.qwen, "qwen3-30b-a3b-instruct-2507-8bit"),
+                                (4, args.deepseek, "deepseek-v2-lite-chat-bf16")]:
+        if not source:
+            continue
+        mx.random.seed(123)
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = Fixture(source, Path(scratch), name)
+            exercise(helper, fixture, model)
+            prompt_cache(helper, fixture, model)
+            parity(helper, fixture, model, args.steps)
+            print(f"{name} passed split and full synthetic stages and {args.steps} BF16 positions")
+
+
+def timeout(*_):
+    raise TimeoutError("Stage test timed out")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(300)
+    main()

@@ -249,7 +249,7 @@ final class DiscoveryModel: ObservableObject {
         guard remembersSettings, !configuring, !localRunActive, !providingBenchmark, current.purpose != nil,
               ["idle", "ready", "failed"].contains(current.state) else { return false }
         switch action {
-        case .enable: return !current.enabled
+        case .enable, .enableAndPrepare: return !current.enabled
         case .prepare, .importFolder: return current.enabled
         case .remove: return !current.enabled
         case .cancel, .disable: return false
@@ -263,11 +263,28 @@ final class DiscoveryModel: ObservableObject {
         if let source, !LocalModelRunner.validCheckpoint(source, for: .mlx) { return false }
         guard canChangeClusterModel(item, action, fingerprint: fingerprint),
               action == .disable || action == .cancel || canApproveFromSheet() else { return false }
-        let enabled: Bool? = action == .enable ? true : action == .disable ? false : nil
+        let enabled: Bool? = action == .enable || action == .enableAndPrepare ? true : action == .disable ? false : nil
         send(AgentCommand(op: action.operation, fingerprint: fingerprint, catalogID: item.id,
                           modelEnabled: enabled, importFolder: source?.path))
         return true
     }
+
+    @discardableResult
+    func generateCluster(_ item: ClusterModel, peer: String, prompt: String) -> Bool {
+        let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ready, browsing, !configuring, !localRunActive, !providingBenchmark, let snapshot,
+              snapshot.generation?.running != true, snapshot.persistent,
+              snapshot.peers.contains(where: { $0.id == peer && $0.canRunLargeModel }),
+              item.large, item.enabled, !item.busy, snapshot.clusterModels?.contains(item) == true,
+              !input.isEmpty, input.utf8.count <= 4096, canApproveFromSheet() else { return false }
+        let text = item.id.hasPrefix("qwen3-") ? input.precomposedStringWithCanonicalMapping : input
+        send(AgentCommand(op: "generateCluster", peer: peer, fingerprint: snapshot.fingerprint,
+                          catalogID: item.id, prompt: text))
+        return true
+    }
+
+    func stopGeneration() { send(AgentCommand(op: "stopGeneration")) }
+    func clearGeneration() { send(AgentCommand(op: "clearGeneration")) }
 
     func grantLimit(_ request: Session) -> Int {
         min(request.mib, sharingLimit ?? 0, budget.ceiling)
@@ -280,7 +297,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     var borrowedMiB: Int { providers.filter(\.granted).reduce(0) { $0 + $1.mib } }
-    var hasSessions: Bool { snapshot?.incoming != nil || !providers.isEmpty }
+    var hasSessions: Bool { snapshot?.incoming != nil || !providers.isEmpty || snapshot?.generation?.running == true }
     func canRequest(_ peer: PeerInfo) -> Bool {
         canRequest && peer.available && peer.compatible && !peer.links.isEmpty &&
         !providers.contains { $0.peer == peer.id }
@@ -350,7 +367,7 @@ final class DiscoveryModel: ObservableObject {
         // only snapshots produced after the latest configure or safety reset.
         guard (next.configID ?? 0) == configID else { return }
         if resetting {
-            guard next.idle, !next.links.contains(where: \.enabled) else { return }
+            guard next.networkIdle, !next.links.contains(where: \.enabled) else { return }
             resetting = false
         }
         if events != nil, networks.map(\.id) != next.links.map(\.id) { interfaceNames = MacSafety.linkNames() }

@@ -118,7 +118,7 @@ func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 		return errWorkload
 	}
 	switch c.Op {
-	case "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
+	case "generateCluster", "stopGeneration", "clearGeneration", "enableAndPrepare", "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
 		"setSDK", "setDiagnostics", "trust", "restore",
 		"setRemoteUpdates", "beginRemoteUpdate", "prepareRemoteRestart", "finishRemoteUpdate":
 		return errWorkload

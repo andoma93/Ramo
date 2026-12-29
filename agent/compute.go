@@ -186,32 +186,13 @@ func spawnEngine(parent context.Context, deadline time.Time, adaptive bool) (*en
 }
 
 func superviseEngine(cmd *exec.Cmd, stop context.CancelFunc, startup time.Duration) (*engine, error) {
-	r, w, err := os.Pipe()
+	e, err := startPiped(cmd, stop)
 	if err != nil {
-		stop()
 		return nil, err
 	}
-	cmd.Stdout = w
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		stop()
-		r.Close()
-		w.Close()
-		return nil, err
-	}
-	err = cmd.Start()
-	w.Close()
-	if err != nil {
-		stop()
-		r.Close()
-		input.Close()
-		return nil, err
-	}
-	e := &engine{process: cmd.Process, in: input, out: r, cancel: stop, done: make(chan struct{})}
-	go func() { cmd.Wait(); r.Close(); stop(); close(e.done) }()
 	timer := time.AfterFunc(startup, stop)
 	var ready [1]byte
-	_, err = io.ReadFull(r, ready[:])
+	_, err = io.ReadFull(e.out, ready[:])
 	if !timer.Stop() || err != nil || ready[0] != 1 {
 		stop()
 		return nil, errUnavailable
@@ -371,4 +352,31 @@ func (a *agent) demoCompute(s *session, n int) {
 	s.Progress = 100
 	s.Result = report.Summary()
 	a.changed()
+}
+
+func startPiped(cmd *exec.Cmd, stop context.CancelFunc) (*engine, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	cmd.Stdout = w
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		stop()
+		r.Close()
+		w.Close()
+		return nil, err
+	}
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		stop()
+		r.Close()
+		input.Close()
+		return nil, err
+	}
+	e := &engine{process: cmd.Process, in: input, out: r, cancel: stop, done: make(chan struct{})}
+	go func() { cmd.Wait(); r.Close(); stop(); close(e.done) }()
+	return e, nil
 }

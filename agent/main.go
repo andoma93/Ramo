@@ -27,6 +27,8 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	generation           *clusterGeneration
+	stopGeneration       context.CancelFunc
 	remoteUpdateCapable  bool
 	remoteUpdatesEnabled bool
 	remoteUpdate         *remoteUpdate
@@ -195,6 +197,10 @@ func (a *agent) snapshot() screen {
 	v.ConfigID = a.configID
 	if a.caller == "desktop" {
 		v.ClusterModels = a.catalog.view()
+		if a.generation != nil {
+			g := *a.generation
+			v.Generation = &g
+		}
 	}
 	v.SDKComputer = a.sdkLinks != nil
 	v.SupportsReconnect = v.SDKComputer
@@ -328,7 +334,7 @@ func (a *agent) action(c command) {
 	defer a.checkRemoteUpdateLocked()
 	if a.remoteRestartReadyLocked() {
 		switch c.Op {
-		case "request", "manual", "prepareClusterModel", "importClusterModel", "removeClusterModel":
+		case "generateCluster", "enableAndPrepare", "request", "manual", "prepareClusterModel", "importClusterModel", "removeClusterModel":
 			a.notice = "Ramo is preparing to restart. Try again after the update."
 			return
 		}
@@ -346,7 +352,10 @@ func (a *agent) action(c command) {
 	case "stopWholeBenchmark":
 		a.stopWholeLocked(c)
 		return
-	case "setClusterModel", "prepareClusterModel", "importClusterModel", "cancelClusterModel", "removeClusterModel":
+	case "generateCluster", "stopGeneration", "clearGeneration":
+		a.generationLocked(c)
+		return
+	case "enableAndPrepare", "setClusterModel", "prepareClusterModel", "importClusterModel", "cancelClusterModel", "removeClusterModel":
 		a.changeCatalogLocked(c)
 		return
 	}
@@ -399,6 +408,7 @@ func (a *agent) action(c command) {
 				a.endLocked(s, "Access ended by the owner.")
 			}
 		}
+		a.cancelGenerationLocked()
 		a.restrictLocked(c)
 		return
 	case "retryAccess":

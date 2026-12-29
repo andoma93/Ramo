@@ -85,7 +85,7 @@ func (a *agent) remoteRestartReadyLocked() bool {
 // Never retire a session, prompt, benchmark permit or SDK client to make
 // room. Check again immediately before committing to the restart window.
 func (a *agent) updateBusyLocked() bool {
-	if a.in != nil || len(a.out) != 0 || a.connecting != nil || a.sdkUsers != 0 || a.restoring != nil {
+	if a.in != nil || len(a.out) != 0 || a.connecting != nil || a.sdkUsers != 0 || a.stopGeneration != nil || a.restoring != nil {
 		return true
 	}
 	for _, m := range a.catalog.view() {

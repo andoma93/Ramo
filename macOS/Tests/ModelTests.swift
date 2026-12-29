@@ -782,6 +782,69 @@ struct ModelTests {
         precondition(model.savedPermissions.isEmpty && agent.commands.isEmpty)
     }
 
+    @MainActor static func largeModelTests() throws {
+        let agent = FakeAgent()
+        var foreground = false
+        let model = DiscoveryModel(agent: agent, canApprove: { true }, canApproveFromSheet: { foreground },
+                                   metalName: "Metal", macOSMajor: 15, expertHelperAvailable: { true })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let stateBefore = screen(persistent: true, browse: true)
+        var peer = stateBefore.peers[0]
+        peer.os = "Linux"
+        precondition(!peer.canRunLargeModel)
+        peer.os = "macOS"
+        peer.osVersion = "14.7"
+        precondition(!peer.canRunLargeModel)
+        peer.osVersion = "15.1"
+        peer.appVersion = "0.33.9"
+        precondition(!peer.canRunLargeModel)
+        peer.appVersion = "0.34.0"
+        precondition(peer.canRunLargeModel)
+        var state = screen(persistent: true, browse: true, discovered: [peer])
+        for (id, bytes) in [("qwen3-30b-a3b-instruct-2507-8bit", 32_456_735_594),
+                            ("deepseek-v2-lite-chat-bf16", 31_418_716_933)] {
+            let item = ClusterModel(id: id, bytes: bytes, enabled: false, state: "idle", done: 0)
+            precondition(item.large && item.title != id && item.purpose != nil)
+            state.clusterModels = [item]
+            state.generation = nil
+            agent.receive!(state)
+            foreground = false
+            precondition(!model.changeClusterModel(item, .enableAndPrepare, fingerprint: ourKey))
+            foreground = true
+            precondition(model.changeClusterModel(item, .enableAndPrepare, fingerprint: ourKey))
+            let prepare = agent.take("enableAndPrepare")
+            precondition(prepare.modelEnabled == true && prepare.catalogID == id)
+            precondition(!model.generateCluster(item, peer: "a", prompt: "Hello"))
+            let on = ClusterModel(id: id, bytes: bytes, enabled: true, state: "idle", done: 0)
+            state.clusterModels = [on]
+            agent.receive!(state)
+            precondition(!model.generateCluster(on, peer: "gone", prompt: "Hello"))
+            precondition(!model.generateCluster(on, peer: "a", prompt: "   "))
+            precondition(!model.generateCluster(on, peer: "a", prompt: String(repeating: "a", count: 4097)))
+            precondition(model.generateCluster(on, peer: "a", prompt: "  Hello  "))
+            let start = agent.take("generateCluster")
+            precondition(start.prompt == "Hello" && start.peer == "a" && start.catalogID == id && start.fingerprint == ourKey)
+            state.generation = ClusterGeneration(model: id, status: "Writing", text: "", running: true, tokens: 0)
+            agent.receive!(state)
+            precondition(model.hasSessions && !model.idle && !model.generateCluster(on, peer: "a", prompt: "Again"))
+            model.stopGeneration()
+            _ = agent.take("stopGeneration")
+            model.clearGeneration()
+            _ = agent.take("clearGeneration")
+        }
+        let busy = ClusterModel(id: "deepseek-v2-lite-chat-bf16", bytes: 31_418_716_933,
+                                enabled: true, state: "preparing", done: 1024)
+        model.reset()
+        _ = agent.take("reset")
+        var disconnected = screen(enabled: false, offer: false, persistent: true)
+        disconnected.clusterModels = [busy]
+        agent.receive!(disconnected)
+        precondition(model.ready && !model.idle && !model.resetting)
+        precondition(model.changeClusterModel(busy, .cancel, fingerprint: ourKey))
+        _ = agent.take("cancelClusterModel")
+    }
+
     @MainActor static func clusterModelTests() throws {
         let agent = FakeAgent()
         var foreground = false
@@ -1891,12 +1954,14 @@ struct ModelTests {
         try diagnosticsAccessTests()
         try remoteUpdateTests()
         try clusterModelTests()
+        try largeModelTests()
         try await wholeBenchmarkTests()
         try trustTests()
         reconnectTests()
         try dashboardTests()
         try hardwareTests()
         try localModelTests()
+        try LocalAutoTests.run()
         try await localWorkerTests()
         providersTest()
         let bridge = AgentBridge()

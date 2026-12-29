@@ -1,0 +1,217 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/andoma93/Ramo/agent/hardware"
+)
+
+// A separate revision-pinned operation keeps higher-precision weights out of the
+// 4-bit expert loader. One session owns exactly one sequence and its KV state.
+const (
+	largeOp        byte = 14
+	largeBudgetMiB      = 2048
+	maxPrompt           = 256
+	maxAnswer           = 64
+	largeContext        = maxPrompt + maxAnswer
+	largeHeader         = cacheHeader + 4
+)
+
+type largeModel struct {
+	id           string
+	code, layers byte
+	vocabulary   uint32
+}
+
+var largeModels = map[byte]largeModel{
+	3: {"qwen3-30b-a3b-instruct-2507-8bit", 3, 48, 151936},
+	4: {"deepseek-v2-lite-chat-bf16", 4, 27, 102400},
+}
+
+func (m largeModel) header(phase, split byte, position uint16) []byte {
+	revision, _ := hex.DecodeString(modelShape{id: m.id}.asset().Revision)
+	b := append([]byte{largeOp, m.code}, revision...)
+	return binary.BigEndian.AppendUint16(append(b, phase, split), position)
+}
+
+// Phase 0 only checks/prepares an opted-in local copy. Phase 1 consumes the
+// entire reservation. Phase 2 accepts one finite BF16 row in sequence order.
+// The network has no fields for paths, executable code, prompts or weights.
+func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
+	if len(body) < largeHeader || body[0] != largeOp {
+		return bank, 0, errProtocol
+	}
+	m, ok := largeModels[body[1]]
+	if !ok || hex.EncodeToString(body[2:cacheHeader]) != (modelShape{id: m.id}).asset().Revision {
+		return bank, 0, errProtocol
+	}
+	phase, split, pos := body[22], body[23], binary.BigEndian.Uint16(body[24:])
+	switch phase {
+	case 0, 1:
+		if bank != (expertBank{}) || len(body) != largeHeader {
+			return bank, 0, errProtocol
+		}
+		if phase == 0 && split == 0 && pos == 0 {
+			return bank, 2, nil
+		}
+		if phase == 1 && split > 0 && split < m.layers && pos < maxPrompt {
+			return expertBank{largeCode: m.code, largeSplit: split, largeLimit: pos + maxAnswer, size: largeBudgetMiB * MiB}, 1, nil
+		}
+	case 2:
+		if len(body) != largeHeader+stageRowBytes || bank.largeCode != m.code || bank.largeSplit != split ||
+			pos != bank.largePosition || pos >= bank.largeLimit || pos >= largeContext || bank.size != largeBudgetMiB*MiB {
+			return bank, 0, errProtocol
+		}
+		for i := largeHeader; i < len(body); i += 2 {
+			if binary.LittleEndian.Uint16(body[i:])&0x7f80 == 0x7f80 {
+				return bank, 0, errProtocol
+			}
+		}
+		bank.largePosition++
+		return bank, 5, nil
+	}
+	return bank, 0, errProtocol
+}
+
+type largeStore interface {
+	OpenVerified(context.Context, string, string) (*os.File, error)
+}
+
+// The local helper uses its own little-endian length framing and a fixed
+// success marker. Never use a returned length for an unbounded allocation.
+func (e *engine) largeStep(input []byte, expected int) ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	timer := time.AfterFunc(60*time.Second, e.cancel)
+	defer timer.Stop()
+	buf := binary.LittleEndian.AppendUint32(nil, uint32(len(input)))
+	b := append(buf, input...)
+	if n, err := e.in.Write(b); err != nil || n != len(b) {
+		return nil, errUnavailable
+	}
+	if _, err := io.ReadFull(e.out, buf); err != nil || binary.LittleEndian.Uint32(buf) != uint32(expected) {
+		return nil, errProtocol
+	}
+	output := make([]byte, expected)
+	if _, err := io.ReadFull(e.out, output); err != nil || output[0] != 1 {
+		return nil, errProtocol
+	}
+	return output, nil
+}
+
+func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16) (*engine, error) {
+	if !validExpertHelper(a.expert) || !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && skip != 0 {
+		return nil, errWorkload
+	}
+	store, ok := a.catalog.store.(largeStore)
+	if !ok {
+		return nil, errWorkload
+	}
+	if _, err := a.catalog.verified(ctx, m.id); err != nil {
+		return nil, err
+	}
+	process, stop := context.WithCancel(ctx)
+	cmd := exec.CommandContext(process, a.expert, "--large-stage")
+	cmd.Dir, cmd.Env = "/", []string{}
+	for _, asset := range (modelShape{id: m.id}).asset().Files {
+		if !strings.HasSuffix(asset.Name, ".safetensors") {
+			continue
+		}
+		f, err := store.OpenVerified(ctx, m.id, asset.Name)
+		if err != nil {
+			stop()
+			return nil, err
+		}
+		defer f.Close()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
+	}
+	reserve := wholeReserveMiB(a.hardware.TotalMiB)
+	if !wholeNormalPressure() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
+		stop()
+		return nil, errWholeCapacity
+	}
+	e, err := startPiped(cmd, stop)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-process.Done():
+				return
+			case <-ticker.C:
+				footprint := wholeFootprint(e.process)
+				if footprint == 0 || footprint > largeBudgetMiB*MiB || !wholeNormalPressure() || hardware.AvailableMiB() < reserve || !a.catalog.allowed(m.id) {
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	init := binary.LittleEndian.AppendUint16([]byte{m.code, first, end}, largeContext)
+	if skip > 0 {
+		init = binary.LittleEndian.AppendUint16(init, skip)
+	}
+	_, err = e.largeStep(init, 1)
+	if err != nil {
+		stop()
+		<-e.done
+		return nil, err
+	}
+	return e, nil
+}
+
+func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error) {
+	m := largeModels[body[1]]
+	switch body[22] {
+	case 0:
+		status, _ := a.catalog.prepare(s.ctx, m.id)
+		return []byte{1, status}, nil
+	case 1:
+		// Reap the empty bank before loading any stage. This also invalidates the
+		// old worker's exit callback. Revoking the grant still cancels both.
+		a.mu.Lock()
+		if !a.authorizedLocked(s) || s.compute == nil || !a.canReserveLocked(largeBudgetMiB, "catalog") {
+			a.mu.Unlock()
+			return nil, errUnavailable
+		}
+		old := s.compute
+		s.compute = nil
+		s.WorkerRSSBytes = 0
+		a.mu.Unlock()
+		old.cancel()
+		select {
+		case <-old.done:
+		case <-time.After(5 * time.Second):
+			return nil, errUnavailable
+		}
+		e, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]))
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.authorizedLocked(s) || !a.catalog.allowed(m.id) {
+			e.cancel()
+			return nil, errUnavailable
+		}
+		s.compute = e
+		go func() {
+			<-e.done
+			a.end(s, "Model session stopped. Check available memory on both Macs.")
+		}()
+		return []byte{1}, nil
+	case 2:
+		return s.compute.largeStep(body[largeHeader:], expected)
+	}
+	return nil, errProtocol
+}

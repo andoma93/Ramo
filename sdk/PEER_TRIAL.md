@@ -6,7 +6,7 @@ Use the Ramo Python SDK to write and verify a **4 MiB** synthetic block on anoth
 
 Use two trusted computers on the same local link. Keep both awake and unlocked. Both owners run Ramo. The requester also runs one interactive Python process. The trial uses the SDK's direct connections and requires no account, relay or internet service.
 
-1. Install Ramo 0.33.0 on both computers. Keep the provider's app intact. This trial uses its bundled storage worker and requires no Python installation on the provider. On the requester, install the SDK with Python 3.10 or later using `python -m pip install ./sdk` from the repository root, or run the commands below from the `sdk` directory. No optional Python dependencies are required.
+1. Install Ramo 0.34.0 on both computers. Keep the provider's app intact. This trial uses its bundled storage worker and requires no Python installation on the provider. On the requester, install the SDK with Python 3.10 or later using `python -m pip install ./sdk` from the repository root, or run the commands below from the `sdk` directory. No optional Python dependencies are required.
 2. On the **provider**, check that its desktop identity is saved and there is no existing automatic permission for the trial requester. Use a separate test pair if the provider already has a rule for this requester. Saving a new rule replaces that computer's previous rule. The trial closes an unexpected trusted grant before allocating data.
 3. Check the provider's **Sharing limit** and live memory budget. Choose at least 4 MiB if available. Select one trusted link and enable **Offer memory**. On Linux and Windows click **Apply**. The requester can leave **Offer memory** off.
 4. [Pair the computers and enable SDK & benchmarks](README.md#use-one-computer-identity) on the requester. For the pairing request choose **Allow once**. Keep the requester app open with **Browse nearby** on and the same network selected throughout the trial.
@@ -38,7 +38,7 @@ Ramo deliberately pauses briefly between requests. The interruption check starts
 ## Optional modes
 
 - For **manual entry**, run `python -m ramo.peer_trial --manual` when multicast discovery is unavailable. Enter the provider's current numeric address and port at each prompt. The port can change after restart. The endpoint stays out of command history. Use `--link ID` to select one requester interface, or choose from the interactive list.
-- To **select an agent**, add `--agent PATH` with a trusted local Ramo 0.33.0 executable when automatic lookup is unavailable.
+- To **select an agent**, add `--agent PATH` with a trusted local Ramo 0.34.0 executable when automatic lookup is unavailable.
 - With a **third computer**, first pair that provider through Ramo using **Allow once** and no saved rules. Add `--survivor` for another approved provider on the same link. After the main provider restarts, select the **other** provider first, compare fingerprints and choose **Allow once**. Leave its 4 MiB block in place. Select the original provider when prompted. The SDK checks that the other block still reads back exactly after the original provider revokes access. At most two 4 MiB grants are active together.
 
 ## Interpret the results

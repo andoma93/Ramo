@@ -14,7 +14,7 @@ xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos
     -warnings-as-errors macOS/Sources/AgentBridge.swift macOS/Sources/MacSafety.swift \
     macOS/Sources/DiscoveryModel.swift macOS/Sources/RemoteUpdate.swift macOS/Sources/NearbyView.swift macOS/Sources/ClusterDashboard.swift \
     macOS/Sources/LocalModel.swift macOS/Sources/Sessions.swift macOS/Sources/WholeBenchmark.swift \
-    macOS/Tests/ModelTests.swift macOS/Tests/RemoteUpdateTests.swift macOS/Tests/DashboardTests.swift macOS/Tests/WholeBenchmarkTests.swift -o "$bin/test"
+    macOS/Tests/ModelTests.swift macOS/Tests/LocalAutoTests.swift macOS/Tests/RemoteUpdateTests.swift macOS/Tests/DashboardTests.swift macOS/Tests/WholeBenchmarkTests.swift -o "$bin/test"
 # Only this temporary sibling can be launched by the bridge test.
 cp "$bin/test" "$bin/ramo-agent"
 "$bin/test"

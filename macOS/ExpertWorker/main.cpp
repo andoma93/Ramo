@@ -1,6 +1,7 @@
 // One local bank, one decoder stage or the bounded offline Qwen benchmark.
 #include <mlx/mlx.h>
 #include "Checkpoint.hpp"
+#include "LargeCheckpoint.hpp"
 
 #include <algorithm>
 #include <array>
@@ -300,7 +301,7 @@ class Provider {
 public:
     static mx::array apply(const std::vector<mx::array>& tensors, Layout layout,
                            const mx::array& input, const mx::array& indices,
-                           const mx::array& scores, std::size_t base = 0) {
+                           const mx::array& scores, std::size_t base = 0, int bits = 4) {
         const auto [experts, width, inner, top] = layout;
         const int rows = indices.shape(1);
         const bool sorted = indices.size() >= 64;
@@ -319,7 +320,7 @@ public:
         auto project = [&](const mx::array& value, std::size_t start) {
             start += base;
             return mx::gather_qmm(value, tensors[start], tensors[start + 1], tensors[start + 2],
-                                  std::nullopt, ids, true, 64, 4, "affine", std::nullopt, sorted);
+                                  std::nullopt, ids, true, 64, bits, "affine", std::nullopt, sorted);
         };
         auto up = project(x, 3);
         auto gate = project(x, 0);
@@ -335,25 +336,26 @@ public:
     };
 
     static Route route(const std::vector<mx::array>& tensors, std::size_t base,
-                       KVCache& cache, const mx::array& x, int pos, bool alignPrefix = false) {
+                       KVCache& cache, const mx::array& x, int pos, bool alignPrefix = false,
+                       int bits = 4, float ropeBase = 1000000.0f) {
         const int rows = x.shape(1);
         auto norm = [&](const mx::array& input, Field index) {
             return mx::fast::rms_norm(input, tensors[base + index], 1e-6f);
         };
-        const bool align = alignPrefix && pos == 0 && rows >= 4 && rows <= 21;
+        const bool align = alignPrefix && bits == 4 && pos == 0 && rows >= 4 && rows <= 21;
         auto linear = [&](const mx::array& input, Field index) {
             auto i = base + index;
             if (align && (index == router || rows > 16)) {
                 return prefill::wide(input, tensors[i], tensors[i + 1], tensors[i + 2]);
             }
             return mx::quantized_matmul(input, tensors[i], tensors[i + 1], tensors[i + 2],
-                                        true, 64, 4, "affine");
+                                        true, 64, bits, "affine");
         };
         auto transpose = [](const mx::array& input) {
             return mx::transpose(input, {0, 2, 1, 3});
         };
         auto rope = [&](const mx::array& input) {
-            return mx::fast::rope(transpose(input), headDim, false, 1000000.0f, 1.0f, pos);
+            return mx::fast::rope(transpose(input), headDim, false, ropeBase, 1.0f, pos);
         };
 
         auto normalized = norm(x, inputNorm);
@@ -541,16 +543,19 @@ void run(int channel) {
     }
 }
 #include "Whole.hpp"
+#include "LargeStage.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
     const bool whole = argc == 2 && std::strcmp(argv[1], "--whole-qwen") == 0;
-    if (!whole && argc != 1) return 1;
+    const bool large = argc == 2 && std::strcmp(argv[1], "--large-stage") == 0;
+    if (!whole && !large && argc != 1) return 1;
     // Keep diagnostics from native libraries out of the protocol stream.
     const int channel = ::dup(STDOUT_FILENO);
     if (channel < 0 || ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
     try {
         if (whole) runWhole(channel);
+        else if (large) runLargeStage(channel);
         else run(channel);
         return 0;
     } catch (...) {

@@ -6,7 +6,11 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.33.0 · protocol v3.** In Ramo, choose **Check for Updates…**. For a first install, use the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.33.0). Run the [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) on one Mac with the app alone. **Saved computer trust now covers the [paired Qwen benchmark](macOS/PAIRED_BENCHMARK.md)** on an enabled model and network, within the provider’s sharing limit. The requester needs the matching development runner, which is separate from the public SDK. Use a trusted LAN and public test data for sharing.
+> **Developer preview 0.34.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.34.0).
+
+**Run a large model on two Macs.** Open **Cluster models…** on both computers. Choose **DeepSeek V2 Lite Chat BF16** or **Qwen3 30B A3B Instruct 8-bit**, enable the same model on each Mac, then select **Open** on the requester. Ramo chooses the connection, divides the layers and streams weights from disk. [Setup, space requirements and privacy](CLUSTER_MODELS.md).
+
+The [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) and [paired Qwen benchmark](macOS/PAIRED_BENCHMARK.md) use the smaller 4-bit checkpoint. The paired benchmark requires a matching development runner on the requester. Use a trusted LAN and public test data.
 
 To [check memory on a trusted Mac](macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory), enable **Sharing limit → Share memory diagnostics** on the provider. The optional reading works before a grant, even when a benchmark cannot start.
 
@@ -35,7 +39,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 - **Compare resources and connections.** See local CPU, display and memory hints. An approved peer can share its OS, architecture, logical CPU count and RAM tier. The agent compares verified links before the first transfer.
 - **Schedule independent work.** Choose speed, capacity or throughput in the [scheduler](SCHEDULING.md). Use one grant for each application block or run up to 64 independent CPU jobs per batch. Only the grants you select are eligible.
 - **Run a CPU experiment.** With separate permission, compare local execution, two independent workers, a whole remote layer and fixed or adaptive expert placement. The [built-in model](agent/inference/) uses generated, untrained weights. It accepts integer IDs and produces predictions for fixed prefixes.
-- **Generate text offline.** Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
+- **Generate text offline.** Automatic selects compatible performance settings and keeps manual controls under **Advanced**. Open **Local model…** on a Mac or use the [Python SDK](sdk/). [Install a backend](MODELS.md) for MLX on Metal or llama.cpp on CPU or a supported GPU. No model or Python runtime is bundled.
 - **Compare trained expert placement.** Use the [SDK guide](MODELS.md) to cache verified Qwen3 MoE weights, try predictive reads, or ask another Apple silicon Mac to compute one layer’s expert output. For peer computation the lending Mac needs only Ramo, macOS 15 or later and explicit model, CPU and Metal approval. The requester supplies the model and uses the SDK. Activations can disclose prompt information.
 - **Move consecutive layers together.** Try [one to four complete Qwen3 layers](MODELS.md#move-consecutive-layers-together) with a single peer. The peer keeps attention history and computes routing and experts. Two layers require a 768 MiB grant. Use only public test prompts.
 - **See the [two-Mac compute test](MODELS.md#qwen3-computation-over-wi-fi).** The M5 decoded at 17.14 tokens/s alone and 12.34 with one expert bank on an M2 Pro over Wi-Fi. A separate [storage test](MODELS.md#two-macs-over-wi-fi) measured how cache misses affect generation.

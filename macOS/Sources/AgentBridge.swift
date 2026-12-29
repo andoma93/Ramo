@@ -15,6 +15,15 @@ struct PeerInfo: Decodable, Identifiable {
     // These optional hints never identify the computer or authorize a session.
     var appVersion, os, osVersion, protocolVersion: String?
 
+    // Discovery hints only filter incompatible entries in the model picker.
+    // The local agent verifies trust and the actual protocol before use.
+    var canRunLargeModel: Bool {
+        guard available, compatible, os == nil || os == "macOS" else { return false }
+        if let version = osVersion, version.compare("15", options: .numeric) == .orderedAscending { return false }
+        if let appVersion, appVersion.compare("0.34.0", options: .numeric) == .orderedAscending { return false }
+        return true
+    }
+
     var softwareSummary: String {
         let app = appVersion.map { "Ramo \($0)" } ?? "App version unknown"
         let system = os.map { $0 + (osVersion.map { " \($0)" } ?? "") } ?? "OS unknown"
@@ -314,6 +323,13 @@ struct Session: Decodable, Identifiable {
     }
 }
 
+struct ClusterGeneration: Decodable, Equatable {
+    let model, status, text: String
+    var details: String?
+    let running: Bool
+    let tokens: Int
+}
+
 struct ClusterModel: Decodable, Identifiable, Equatable {
     let id: String
     let bytes: Int
@@ -321,8 +337,14 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
     let state: String
     let done: Int
 
+    var large: Bool {
+        id == "qwen3-30b-a3b-instruct-2507-8bit" || id == "deepseek-v2-lite-chat-bf16"
+    }
+
     var title: String {
         switch id {
+        case "qwen3-30b-a3b-instruct-2507-8bit": "Qwen3 30B A3B Instruct · 8-bit"
+        case "deepseek-v2-lite-chat-bf16": "DeepSeek V2 Lite Chat · BF16"
         case "qwen3-30b-a3b-4bit": "Qwen3 30B A3B · 4-bit"
         case "deepseek-v2-lite-chat-4bit": "DeepSeek V2 Lite Chat · 4-bit"
         default: id
@@ -331,6 +353,7 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
 
     var purpose: String? {
         switch id {
+        case "qwen3-30b-a3b-instruct-2507-8bit", "deepseek-v2-lite-chat-bf16": "Two-Mac generation · Preview"
         case "qwen3-30b-a3b-4bit": "Qwen3 inference"
         case "deepseek-v2-lite-chat-4bit": "Experimental expert computation only"
         default: nil
@@ -354,10 +377,11 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
 }
 
 enum ClusterModelAction {
-    case enable, disable, prepare, importFolder, cancel, remove
+    case enable, enableAndPrepare, disable, prepare, importFolder, cancel, remove
 
     var operation: String {
         switch self {
+        case .enableAndPrepare: "enableAndPrepare"
         case .enable, .disable: "setClusterModel"
         case .prepare: "prepareClusterModel"
         case .importFolder: "importClusterModel"
@@ -397,11 +421,16 @@ struct Snapshot: Decodable {
     var remoteUpdatesEnabled: Bool?
     var remoteUpdate: RemoteUpdateRequest?
     var clusterModels: [ClusterModel]?
+    var generation: ClusterGeneration?
 
-    var idle: Bool {
-        !browse && !offer && connecting != true && incoming == nil && outgoings.isEmpty &&
-        clusterModels?.contains(where: \.busy) != true && remoteUpdate == nil
+    // A network reset leaves an owner's independent local download running.
+    // Keep Cancel reachable while still blocking update-driven relaunch.
+    var networkIdle: Bool {
+        generation?.running != true && !browse && !offer && connecting != true &&
+            incoming == nil && outgoings.isEmpty && remoteUpdate == nil
     }
+
+    var idle: Bool { networkIdle && clusterModels?.contains(where: \.busy) != true }
 }
 
 struct AgentCommand: Encodable {
@@ -437,6 +466,7 @@ struct AgentCommand: Encodable {
     var catalogID: String?
     var modelEnabled: Bool?
     var importFolder: String?
+    var prompt: String?
 }
 
 @MainActor

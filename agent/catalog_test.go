@@ -130,7 +130,7 @@ func TestCatalogLocalPermission(t *testing.T) {
 	owner := policyOwner(t)
 	a, _ := catalogDesktop(t, owner)
 	if newClusterCache(loadRecord(generate()), a.changed) != nil || a.catalog.allowed("") ||
-		len(a.snapshot().ClusterModels) != 2 {
+		len(a.snapshot().ClusterModels) != 4 {
 		t.Fatal("unexpected permissions at launch")
 	}
 	enable := catalogToggle(owner, qwenModel, true)

@@ -70,8 +70,8 @@ func (c *clusterCache) view() []clusterModel {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var list []clusterModel
-	for _, id := range []string{qwenModel, deepseekModel} {
-		if s := c.slots[id]; s != nil {
+	for _, entry := range pinned {
+		if s := c.slots[entry.ID]; s != nil {
 			list = append(list, s.clusterModel)
 		}
 	}
@@ -205,11 +205,14 @@ func (c *clusterCache) change(cmd command) bool {
 		return false
 	}
 	switch cmd.Op {
-	case "setClusterModel":
+	case "setClusterModel", "enableAndPrepare":
 		if cmd.ModelEnabled == nil {
 			return false
 		}
 		enable := *cmd.ModelEnabled
+		if cmd.Op == "enableAndPrepare" && (!enable || s.Enabled || s.cancel != nil) {
+			return false
+		}
 		if enable {
 			if !replacePrivate(c.permission(s.ID), []byte(c.marker(s))) {
 				return false
@@ -224,6 +227,9 @@ func (c *clusterCache) change(cmd command) bool {
 			}
 		}
 		s.Enabled = enable
+		if cmd.Op == "enableAndPrepare" {
+			c.startLocked(context.Background(), s, "")
+		}
 	case "importClusterModel":
 		if !s.Enabled || s.cancel != nil || !filepath.IsAbs(cmd.ImportFolder) {
 			return false
@@ -270,6 +276,7 @@ func (a *agent) changeCatalogLocked(cmd command) {
 	ok := a.catalog.change(cmd)
 	a.notice = ""
 	if disabling || cmd.Op == "cancelClusterModel" {
+		a.cancelGenerationLocked()
 		if a.in != nil && a.in.Workload == "catalog" {
 			a.endLocked(a.in, "Cluster model access stopped.")
 		}

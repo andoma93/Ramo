@@ -56,7 +56,8 @@ struct LocalStreamlined: Equatable {
     static let readerCounts = [1, 2, 4]
     static let hintWindows = [0, 2048, 4096, 8192]
     static let splitRange = 1...8
-    static let m5Budget = "6000"
+    static let m5BudgetMiB = 6000
+    static let m5Budget = String(m5BudgetMiB)
     static let m5 = LocalStreamlined(reserveRound: false, prefillGuard: false, mappedLayers: 3,
                                      nativeMetal: true, readers: 4)
 
@@ -157,6 +158,77 @@ struct LocalExpertCache: Equatable {
         self.mappedLayers = layers == 0 ? nil : layers
         self.mixedExperts = mixedExperts
         self.streamlined = options
+    }
+}
+
+// A profile is a hint for choosing existing SDK flags. The worker still
+// validates the checkpoint tensors, extension ABI and live memory pressure.
+enum LocalModelProfile: Equatable {
+    case gguf, mlx, qwen30B, otherMoE
+
+    var backend: LocalBackend { self == .gguf ? .llama : .mlx }
+
+    static func classify(_ data: Data) -> Self? {
+        guard let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              config["model_file"] == nil || config["model_file"] is NSNull,
+              config["auto_map"] == nil || config["auto_map"] is NSNull,
+              let context = config["max_position_embeddings"] as? Int, context >= 2048,
+              let type = config["model_type"] as? String else { return nil }
+        if type == "llama" || type == "qwen3" { return .mlx }
+        guard type == "qwen3_moe" else { return nil }
+        guard config["num_hidden_layers"] as? Int == 48, config["num_experts"] as? Int == 128,
+              config["num_experts_per_tok"] as? Int == 8, config["hidden_size"] as? Int == 2048,
+              config["moe_intermediate_size"] as? Int == 768, config["tie_word_embeddings"] as? Bool == false,
+              let quant = (config["quantization"] ?? config["quantization_config"]) as? [String: Any],
+              quant["bits"] as? Int == 4, quant["group_size"] as? Int == 64,
+              quant["mode"] == nil || quant["mode"] as? String == "affine",
+              !quant.keys.contains(where: { $0.contains("switch_mlp") }) else { return .otherMoE }
+        return .qwen30B
+    }
+
+    // Read only a bounded, local metadata file. Never import or launch
+    // Python, enumerate environments or open weights to infer capabilities.
+    @MainActor static func inspect(_ url: URL) -> Self? {
+        if LocalModelRunner.validCheckpoint(url, for: .llama) { return .gguf }
+        guard LocalModelRunner.validCheckpoint(url, for: .mlx) else { return nil }
+        let file = url.appendingPathComponent("config.json").resolvingSymlinksInPath()
+        guard LocalModelRunner.local(file, directory: false) else { return nil }
+        let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              (1...65_536).contains(info.st_size),
+              let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size else { return nil }
+        return classify(data)
+    }
+
+    @MainActor static func hasNativeBuild(in environment: URL) -> Bool {
+        // Match the CPython and wheel versions required by ramo._native.
+        let packages = environment.appendingPathComponent("lib/python3.13/site-packages")
+        return ["ramo/_ramo_native.cpython-313-darwin.so", "mlx-0.33.0.dist-info/METADATA",
+                "mlx_metal-0.33.0.dist-info/METADATA"].allSatisfy {
+            LocalModelRunner.local(packages.appendingPathComponent($0), directory: false)
+        }
+    }
+
+    func cache(budget: MemoryBudget, native: Bool) -> LocalExpertCache? {
+        // Mirror AdaptiveBudget startup headroom. The expert payload is
+        // separate from the sharing limit. Leave another GiB for startup.
+        guard self == .qwen30B, budget.ceiling > 0 else { return nil }
+        let room = budget.availableMiB - max(2048, budget.reserveMiB) - 1024
+        let limit = min(LocalStreamlined.m5BudgetMiB, budget.totalMiB / 4, room)
+        guard limit >= 32 else { return nil }
+        // Use the measured four-reader path only with the optional build
+        // and enough room for both the mapped prefix and streamed experts.
+        if native && limit >= 5120 {
+            var settings = LocalStreamlined.m5
+            settings.reserveRound = limit < LocalStreamlined.m5BudgetMiB
+            return LocalExpertCache(String(limit), asynchronous: true, adaptive: true,
+                                    keepLoaded: true, decode: .streamlined, streamlined: settings)
+        }
+        return LocalExpertCache(String(limit), asynchronous: true, adaptive: true, keepLoaded: true)
     }
 }
 
@@ -362,23 +434,28 @@ final class LocalModelRunner: ObservableObject {
         return true
     }
 
-    static func selectionPanel(environment: Bool, folder: Bool, sidecar: LocalExpertFile? = nil) -> NSOpenPanel {
+    static func selectionPanel(environment: Bool, folder: Bool, sidecar: LocalExpertFile? = nil,
+                               bothFormats: Bool = false) -> NSOpenPanel {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = folder
-        panel.canChooseFiles = !folder
+        panel.canChooseDirectories = folder || bothFormats
+        panel.canChooseFiles = !folder || bothFormats
         panel.canCreateDirectories = false
         panel.allowsMultipleSelection = false
         panel.canDownloadUbiquitousContents = false
         panel.resolvesAliases = false
         if environment { panel.showsHiddenFiles = true } // Virtual environments often use .venv.
         if !folder, let type = UTType(filenameExtension: sidecar?.rawValue ?? "gguf") {
-            panel.allowedContentTypes = [type]
+            panel.allowedContentTypes = bothFormats ? [.folder, type] : [type]
+        }
+        if bothFormats {
+            panel.message = "Select a trusted MLX folder or GGUF file stored on this Mac."
+            return panel
         }
         if let sidecar {
             panel.message = "Select a trusted local .\(sidecar.rawValue) file prepared for this checkpoint."
             return panel
         }
-        panel.message = environment ? "Select a trusted local Python environment with Ramo SDK 0.29.0 installed." :
+        panel.message = environment ? "Select a trusted local Python environment with the matching Ramo SDK installed." :
             (folder ? "Select a trusted local MLX model folder." : "Select one trusted local GGUF model.")
         return panel
     }
@@ -404,7 +481,7 @@ final class LocalModelRunner: ObservableObject {
         case .mapped:
             return "Mapped Metal stopped. Try fewer mapped layers or check the available memory."
         default:
-            return "Expert cache run failed. Check Ramo SDK 0.29.0, the streamed Qwen3 MoE model and available memory."
+            return "Expert cache run failed. Check the Ramo SDK, the streamed Qwen3 MoE model and available memory."
         }
     }
 
@@ -614,7 +691,12 @@ struct LocalModelSheet: View {
     @State private var chooser: NSOpenPanel?
     @State private var environment: URL?
     @State private var checkpoint: URL?
-    @State private var backend = LocalBackend.llama
+    @State private var profile = LocalModelProfile.gguf
+    @State private var nativeBuild = false
+    @State private var automatic = true
+    @State private var advanced = false
+    @State private var showMetrics = false
+    @State private var approvedCache: LocalExpertCache?
     @State private var prompt = ""
     @State private var limit = 32
     @State private var allowCPU = false
@@ -631,7 +713,18 @@ struct LocalModelSheet: View {
     @State private var keepLoaded = false
     @State private var selectionError: String?
 
+    private var backend: LocalBackend { profile.backend }
+    private var reuse: Bool { automatic ? profile == .qwen30B : keepLoaded }
+
+    private var automaticPlan: LocalExpertCache? {
+        profile.cache(budget: model.budget, native: nativeBuild)
+    }
+
     private var cache: LocalExpertCache? {
+        // After approval only the worker can shrink the active allocation.
+        // A live memory update must never authorize a higher ceiling or a
+        // switch to the optional extension.
+        if automatic { return allowCPU ? approvedCache : automaticPlan }
         guard backend == .mlx, stream, cacheEnabled else { return nil }
         return LocalExpertCache(cacheBudget, asynchronous: asyncExperts, adaptive: adaptiveCache,
                                 keepLoaded: keepLoaded, decode: decode,
@@ -644,18 +737,30 @@ struct LocalModelSheet: View {
         LocalModelRunner.available(model)
     }
 
+    private var automaticIssue: String? {
+        guard automatic, checkpoint != nil else { return nil }
+        if profile == .otherMoE {
+            return "Automatic streaming needs Qwen3 30B A3B 4-bit. Select another model or use manual settings in Advanced."
+        }
+        if profile == .qwen30B && automaticPlan == nil {
+            return "Too little memory for Qwen3 right now. Close unused apps or wait for more memory."
+        }
+        return nil
+    }
+
     private var canStart: Bool {
         guard available, chooser == nil, selectionError == nil, !runner.running, prompt.utf8.count <= 32768,
               !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if runner.loaded { return model.localRunActive }
         return !model.localRunActive && environment != nil && checkpoint != nil &&
-            backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) && (!cacheEnabled || cache != nil)
+            backend.allowed(cpu: allowCPU, metal: allowMetal, available: model.hasMetal) &&
+            automaticIssue == nil && (automatic || !cacheEnabled || cache != nil)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label("Local model", systemImage: "text.bubble").font(.system(.title2, design: .rounded).bold())
+                Text("Local model").font(RamoStyle.title)
                 Spacer()
                 Label("This Mac only", systemImage: "lock").foregroundStyle(.secondary)
             }
@@ -697,14 +802,10 @@ struct LocalModelSheet: View {
             } else {
                 if runner.loaded {
                     sessionForm
-                } else if cacheEnabled {
-                    // Keep the text field mounted when a validation message appears.
-                    ScrollView { form.padding(3) }.frame(height: 382)
-                    permissions
                 } else {
                     form
                 }
-                if let warning = selectionError ?? runner.error {
+                if let warning = selectionError ?? runner.error ?? (runner.loaded ? nil : automaticIssue) {
                     Label(warning, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
@@ -712,7 +813,7 @@ struct LocalModelSheet: View {
             Divider()
             HStack {
                 if runner.running {
-                    Button(keepLoaded ? "Stop and unload" : "Stop", role: .destructive) { runner.cancel() }
+                    Button(reuse ? "Stop and unload" : "Stop", role: .destructive) { runner.cancel() }
                 } else {
                     if runner.result != nil {
                         Button(runner.loaded ? "Next prompt" : "Edit prompt") { runner.clear() }
@@ -733,14 +834,11 @@ struct LocalModelSheet: View {
                 }
             }
         }
-        .padding(22).frame(width: 530)
+        .padding(22).frame(width: 554)
         .onChange(of: available) { _, available in
             if !available { stop() }
         }
-        .onChange(of: backend) { _, _ in
-            checkpoint = nil
-            clearPermissions()
-        }
+        .onChange(of: automatic) { _, _ in clearPermissions() }
         .onChange(of: stream) { _, enabled in
             revokeConsent()
             if !enabled { cacheEnabled = false }
@@ -766,52 +864,75 @@ struct LocalModelSheet: View {
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a trusted Python environment with Ramo SDK 0.29.0 and the matching backend. Only open models you trust.")
+        VStack(alignment: .leading, spacing: 14) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                selection("Model", url: checkpoint, python: false)
+                selection("Python", url: environment, python: true)
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            Text("Use a trusted model and Python environment with the matching Ramo SDK. Python runs with your account’s permissions.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Picker("Backend", selection: $backend) {
-                Text("GGUF · llama.cpp").tag(LocalBackend.llama)
-                Text("MLX · Metal").tag(LocalBackend.mlx).disabled(!model.hasMetal)
-            }
-            .pickerStyle(.segmented)
-            if !model.hasMetal {
-                Text("MLX requires a Metal device on Apple silicon. GGUF uses the CPU by default.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
-                selection("Environment", url: environment, python: true)
-                selection(backend == .mlx ? "MLX folder" : "GGUF file", url: checkpoint, python: false)
-            }
             promptEditor
-            if !cacheEnabled { permissions }
-            if backend == .mlx {
-                streamingOptions
-            } else if model.hasMetal {
-                if allowMetal {
-                    Label("GPU layers use shared memory and may slow other apps. This run requires a Metal-enabled build of llama.cpp.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("CPU only by default. Choose a trusted environment and a GGUF file to request GPU offload.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup(isExpanded: $advanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Choose performance settings automatically", isOn: $automatic)
+                    if automatic {
+                        if let plan = cache {
+                            Text("Adaptive cache up to \(plan.mib.formatted()) MiB · Asynchronous reads" +
+                                 (plan.streamlined != nil ? " · Native Metal · 4 readers" : " · MLX"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if backend == .mlx {
+                        ScrollView { streamingOptions.padding(2) }
+                            .frame(height: cacheEnabled ? 200 : stream ? 115 : 70)
+                    } else if model.hasMetal {
+                        Toggle("Use Metal for all GGUF layers", isOn: $allowMetal)
+                            .disabled(environment == nil || checkpoint == nil)
+                            .onChange(of: allowMetal) { _, _ in allowCPU = false }
+                        Text("Requires a Metal build of llama.cpp. All layers share memory with other apps.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Advanced")
+                    Spacer()
+                    Text(performanceLabel).foregroundStyle(.secondary)
                 }
             }
+            permissions
         }
         .toggleStyle(.checkbox)
     }
 
+    private var performanceLabel: String {
+        if checkpoint == nil { return automatic ? "Automatic" : "Manual" }
+        if !automatic { return "Manual · \(backend == .mlx ? "MLX" : "GGUF")" }
+        if profile == .gguf { return "Automatic · GGUF on CPU" }
+        if profile == .qwen30B { return "Automatic · MLX with adaptive memory" }
+        return "Automatic · MLX on Metal"
+    }
+
     private var permissions: some View {
-        HStack(spacing: 20) {
-            Toggle(keepLoaded ? "Allow CPU for this session" : "Allow local CPU", isOn: $allowCPU)
-            if backend == .mlx {
-                Toggle(keepLoaded ? "Allow Metal GPU for this session" : "Allow Metal GPU", isOn: $allowMetal)
-            } else if model.hasMetal {
-                Toggle("Allow Metal GPU for all GGUF layers", isOn: $allowMetal)
-                    .disabled(environment == nil || checkpoint == nil)
-                    .help("Choose a trusted environment and GGUF file to enable GPU offload")
+        VStack(alignment: .leading, spacing: 5) {
+            let gpu = backend == .mlx || (!automatic && allowMetal)
+            let hardware = gpu ? "CPU and Metal GPU" : "CPU"
+            Toggle("Allow \(hardware) for this \(reuse ? "session" : "run")", isOn: Binding(
+                get: { allowCPU && (backend != .mlx || allowMetal) },
+                set: { allowed in
+                    approvedCache = automatic && allowed ? automaticPlan : nil
+                    allowCPU = allowed
+                    if backend == .mlx { allowMetal = allowed }
+                }
+            ))
+            .disabled(!allowCPU && (environment == nil || checkpoint == nil || automaticIssue != nil || selectionError != nil))
+            if reuse {
+                Text("Reuse the model with a fresh context for each prompt. It unloads when you close this window or after two idle minutes.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .toggleStyle(.checkbox)
     }
 
     @ViewBuilder private var promptEditor: some View {
@@ -840,7 +961,8 @@ struct LocalModelSheet: View {
                 Text(verbatim: checkpoint?.lastPathComponent ?? "MLX").font(.headline)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(adaptiveCache ? "Adaptive · Up to \(cacheBudget) MiB" : "Expert cache · \(cacheBudget) MiB")
+                Text(automatic ? "Automatic" :
+                        adaptiveCache ? "Adaptive · Up to \(cacheBudget) MiB" : "Expert cache · \(cacheBudget) MiB")
                     .foregroundStyle(.secondary).fixedSize()
             }
             if decode != .standard {
@@ -1142,7 +1264,8 @@ struct LocalModelSheet: View {
     private func selection(_ title: String, url: URL?, python: Bool) -> some View {
         GridRow {
             Text(title)
-            Text(verbatim: url?.lastPathComponent ?? "Choose a local \(python || backend == .mlx ? "folder" : "file")")
+            Text(verbatim: url?.lastPathComponent ?? (python ? "Environment folder" :
+                    model.hasMetal ? "MLX folder or GGUF file" : "GGUF file"))
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Choose…") { choose(python: python) }
@@ -1152,8 +1275,8 @@ struct LocalModelSheet: View {
 
     private func choose(python: Bool, sidecar: LocalExpertFile? = nil) {
         guard let window = NSApp.keyWindow, chooser == nil, !runner.running, !runner.loaded else { return }
-        let panel = LocalModelRunner.selectionPanel(environment: python, folder: sidecar == nil && (python || backend == .mlx),
-                                                    sidecar: sidecar)
+        let panel = LocalModelRunner.selectionPanel(environment: python, folder: python,
+                                                    sidecar: sidecar, bothFormats: !python && sidecar == nil && model.hasMetal)
         chooser = panel
         panel.beginSheetModal(for: window) { response in
             chooser = nil
@@ -1174,23 +1297,29 @@ struct LocalModelSheet: View {
             clearPermissions()
             if python {
                 environment = nil
+                nativeBuild = false
                 guard LocalModelRunner.interpreter(in: url) != nil else {
                     selectionError = "Choose a local environment containing pyvenv.cfg and executable bin/python."
                     return
                 }
                 environment = url
+                nativeBuild = LocalModelProfile.hasNativeBuild(in: url)
             } else {
                 checkpoint = nil
-                guard LocalModelRunner.validCheckpoint(url, for: backend) else {
-                    selectionError = "Choose a model stored on this Mac."
+                guard let detected = LocalModelProfile.inspect(url), detected.backend != .mlx || model.hasMetal else {
+                    selectionError = model.hasMetal ?
+                        "Choose a local GGUF file or a supported MLX folder with config.json (Qwen3, Qwen3 MoE or Llama)." :
+                        "Choose a local GGUF file. MLX requires Apple silicon and Metal."
                     return
                 }
+                profile = detected
                 checkpoint = url
             }
         }
     }
 
     private func revokeConsent() {
+        approvedCache = nil
         allowCPU = false
         allowMetal = false
         selectionError = nil
@@ -1217,14 +1346,23 @@ struct LocalModelSheet: View {
 
     private func generate() {
         guard canStart else { return }
+        showMetrics = false
         if runner.loaded {
             runner.generateAgain(prompt: prompt, limit: limit)
             return
         }
         guard let environment, let checkpoint else { return }
+        guard LocalModelProfile.inspect(checkpoint) == profile else {
+            clearPermissions()
+            selectionError = "This model changed. Choose it again to review the settings."
+            return
+        }
+        let chosenCache = cache
+        if automatic && profile == .qwen30B && chosenCache == nil { return }
         runner.start(model: model, environment: environment, backend: backend, checkpoint: checkpoint,
-                     prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal, stream: stream,
-                     cache: cache)
+                     prompt: prompt, limit: limit, allowCPU: allowCPU, allowMetal: allowMetal,
+                     stream: automatic ? chosenCache != nil : stream, cache: chosenCache)
+        approvedCache = nil
         allowCPU = false
         allowMetal = false
     }
@@ -1258,6 +1396,22 @@ struct LocalModelSheet: View {
             }
             .padding(12).frame(height: result.hasCacheMeasurements ? 160 : 200)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            DisclosureGroup(isExpanded: $showMetrics) {
+                metrics(result).padding(.top, 10)
+            } label: {
+                HStack {
+                    Text("Performance")
+                    Spacer()
+                    if let rate = result.decodeTPS {
+                        Text(String(format: "%.1f tokens/s", rate)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func metrics(_ result: LocalGeneration) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 metric("First token", result.ttftMS.map { String(format: "%.1f ms", $0) } ?? "—")
                 Spacer()
