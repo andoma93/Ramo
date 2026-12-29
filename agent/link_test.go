@@ -95,3 +95,34 @@ func TestWorkloadLinkPreference(t *testing.T) {
 		t.Fatal("unexpected route preference")
 	}
 }
+
+func TestGenerationLinkRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		name, control, data string
+		keep                bool
+	}{
+		{"unrelated", "cable", "cable", true},
+		{"control", "wifi", "cable", false},
+		{"data", "cable", "wifi", false},
+		{"selecting", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAgent(loadRecord(generate()), "")
+			defer a.action(command{Op: "reset"})
+			a.links = map[string]*network{"wifi": testLink("wifi"), "cable": testLink("cable")}
+			a.configureLocked(command{Links: []string{"wifi", "cable"}, Limit: 2048})
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			a.generation = &clusterGeneration{Running: true, controlLink: tc.control, dataLink: tc.data}
+			a.stopGeneration = stop
+			a.reconcileLocked(map[string]*network{"cable": testLink("cable")})
+			if (ctx.Err() == nil) != tc.keep {
+				t.Fatal("wrong cancellation decision after Wi-Fi disappeared")
+			}
+			a.reconcileLocked(map[string]*network{})
+			if ctx.Err() == nil {
+				t.Fatal("generation survived removal of its last link")
+			}
+		})
+	}
+}

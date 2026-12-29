@@ -12,13 +12,16 @@ import (
 // Desktop-only state. Keep the question out of snapshots, logs, discovery
 // and SDK replies. The answer exists only until cleared, replaced or quit.
 type clusterGeneration struct {
-	openCodeJob *openCodeJob
-	Model       string `json:"model"`
-	Status      string `json:"status"`
-	Details     string `json:"details,omitempty"`
-	Text        string `json:"text"`
-	Tokens      int    `json:"tokens"`
-	Running     bool   `json:"running"`
+	// Private routing state for the child session. The optional second
+	// prompt socket has its own interface-scoped cancellation.
+	controlLink, dataLink string
+	openCodeJob           *openCodeJob
+	Model                 string `json:"model"`
+	Status                string `json:"status"`
+	Details               string `json:"details,omitempty"`
+	Text                  string `json:"text"`
+	Tokens                int    `json:"tokens"`
+	Running               bool   `json:"running"`
 }
 
 func (a *agent) cancelGenerationLocked() {
@@ -196,6 +199,14 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		if err != nil || reply[1] == 0 || reply[1] > 2 {
 			return "Check the model on the other Mac. Both Macs need Ramo 0.34 or later and the same model enabled."
 		}
+		// The first successful expert call has pinned both channels. A
+		// later change to an unrelated interface need not abort this job.
+		child.mu.Lock()
+		control, data := s.controlLink, s.Route
+		child.mu.Unlock()
+		a.mu.Lock()
+		g.controlLink, g.dataLink = control, data
+		a.mu.Unlock()
 		status, _ := a.catalog.prepare(s.ctx, m.id)
 		if status == 0 {
 			return "Check model storage on this Mac and retry preparation."

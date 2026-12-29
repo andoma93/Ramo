@@ -178,7 +178,13 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 			old.stop()
 		}
 		delete(a.enabled, id)
-		a.cancelGenerationLocked()
+		// Until route selection finishes, retire the pending request on
+		// any change. Never migrate an active KV session to a new route.
+		g := a.generation
+		if len(a.enabled) == 0 || g == nil || g.controlLink == "" || g.dataLink == "" ||
+			g.controlLink == id || g.dataLink == id {
+			a.cancelGenerationLocked()
+		}
 		if a.connecting != nil {
 			a.connecting()
 			a.connecting = nil
