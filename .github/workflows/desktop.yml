@@ -12,50 +12,67 @@ jobs:
   plan:
     name: Check release inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
       contents: read
       actions: read
+      statuses: read
     outputs:
       build: ${{ steps.scope.outputs.build }}
+      local_mac: ${{ steps.mac.outputs.local }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
+      - name: Test build selection and Mac result checks
+        run: python3 -B -m unittest discover -s .github/scripts -v
       - name: Check the release and look for a tested commit
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/desktop-scope.sh
 
+      - name: Check for an approved Mac fallback
+        if: steps.scope.outputs.build == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/mac_status.py route
+
+  local-mac:
+    name: macOS arm64 tests (local)
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.local_mac == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require this commit's successful Apple silicon test result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/mac_status.py verify
+
   desktop:
     needs: plan
-    if: needs.plan.outputs.build != 'false'
-    name: ${{ matrix.label }}
-    runs-on: ${{ matrix.runner }}
+    if: needs.plan.outputs.build == 'true'
+    name: ${{ matrix.platform == 'macOS' && 'macOS arm64 tests' || format('{0} x64 tests and desktop', matrix.platform) }}
+    runs-on: ${{ matrix.platform == 'Linux' && 'ubuntu-24.04' || matrix.platform == 'Windows' && 'windows-2025' || github.run_attempt == '1' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: Linux x64 tests and desktop
-            runner: ubuntu-24.04
-            exe: ''
-            archive: Ramo-linux-x64.tar.gz
-          - label: Windows x64 tests and desktop
-            runner: windows-2025
-            exe: '.exe'
-            archive: Ramo-windows-x64.zip
-          - label: macOS arm64 tests
-            # Use a second supported Apple silicon image on a GitHub re-run.
-            runner: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-15' }}
-            exe: ''
-            archive: ''
+        platform: ${{ fromJSON(needs.plan.outputs.local_mac == 'true' && '["Linux","Windows"]' || '["Linux","Windows","macOS"]') }}
     defaults:
       run:
         shell: bash
     env:
+      ARCHIVE: ${{ matrix.platform == 'Linux' && 'Ramo-linux-x64.tar.gz' || matrix.platform == 'Windows' && 'Ramo-windows-x64.zip' || '' }}
       RUSTUP_TOOLCHAIN: stable
       GOTOOLCHAIN: local
     steps:
@@ -63,14 +80,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test Rust and build the release worker
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustc --version
-          cargo test --locked --offline
-          cargo build --release --locked --offline --bin ramo-worker
-          mkdir -p dist
-          cp target/release/ramo-worker${{ matrix.exe }} dist/
+      - name: Set up stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -81,48 +92,8 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Test the Python SDK
-        run: |
-          python -B -m unittest discover -s sdk/tests -v
-          python -B -m unittest discover -s examples -v
-
-      - name: Test the agent with the release worker
-        working-directory: agent
-        env:
-          RAMO_WORKER: ${{ github.workspace }}/dist/ramo-worker${{ matrix.exe }}
-        run: |
-          go mod download
-          go mod verify
-          go test -timeout 120s ./...
-
-      - name: Run offline Swift tests
-        if: runner.os == 'macOS'
-        run: sh macOS/test.sh
-
-      - name: Build and verify the sandboxed Apple silicon expert helper
-        if: runner.os == 'macOS'
-        run: sh macOS/expert.sh dist/Ramo.app
-
-      - name: Build the desktop agent
-        working-directory: agent
-        run: go build -trimpath -buildvcs=false -ldflags='-s -w' -o ../dist/ramo-agent${{ matrix.exe }} .
-
-      - name: Run the local CPU model through the SDK
-        working-directory: sdk
-        run: |
-          printf 'yes\nyes\n' | python -B -m ramo --agent ../dist/ramo-agent${{ matrix.exe }} local 1 2 3 | grep -F 'Predictions [26, 30, 15]'
-
-      - name: Exercise local scheduling without network access
-        working-directory: sdk
-        run: |
-          python -B - <<'PYTHON'
-          from ramo import Client
-          with Client(agent="../dist/ramo-agent${{ matrix.exe }}") as client:
-              assert client.hardware["threads"] > 0
-              result = client.schedule([[1, 2, 3], [1]], [], model=True, cpu=True, goal="throughput")
-              assert [job["tokens"] for job in result["jobs"]] == [[26, 30, 15], [26]]
-              assert result["workers"][0]["provider"] == -1
-          PYTHON
+      - name: Test the core, SDK, agent and platform helpers
+        run: bash .github/scripts/test-core.sh "${{ runner.os }}"
 
       - name: Check Linux node diagnostics and image scripts
         if: runner.os == 'Linux'
@@ -142,7 +113,7 @@ jobs:
         run: sh linux-vulkan/build.sh dist test
 
       - name: Test the desktop and collect notices
-        if: matrix.archive != ''
+        if: runner.os != 'macOS'
         run: |
           python -c "import tkinter; print(tkinter.TkVersion)"
           python -m pip install 'pyinstaller>=6.15,<7'
@@ -173,22 +144,23 @@ jobs:
           if ($app.ExitCode -ne 0) { throw "UI smoke test failed with exit code $($app.ExitCode)" }
 
       - name: Include documentation and licenses
-        if: matrix.archive != ''
+        if: runner.os != 'macOS'
         run: cp LICENSE desktop/README.md dist/THIRD_PARTY.txt dist/Ramo/
 
       - name: Preserve Linux executable permissions and symlinks
         if: runner.os == 'Linux'
-        run: tar -czf dist/${{ matrix.archive }} -C dist Ramo
+        run: tar -czf dist/${{ env.ARCHIVE }} -C dist Ramo
 
       - name: Archive the Windows desktop
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path dist/Ramo -DestinationPath dist/${{ matrix.archive }}
+        run: Compress-Archive -Path dist/Ramo -DestinationPath dist/${{ env.ARCHIVE }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.archive != ''
+        if: runner.os != 'macOS'
         with:
-          path: dist/${{ matrix.archive }}
+          path: dist/${{ env.ARCHIVE }}
           archive: false
+          overwrite: ${{ github.run_attempt != '1' }}
           if-no-files-found: error
           retention-days: 14

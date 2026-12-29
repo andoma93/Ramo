@@ -14,27 +14,34 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/desktop.yml' &&
       github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt == 1
+      github.event.workflow_run.run_attempt <= 2
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
       actions: write
       checks: read
+      statuses: read
     steps:
       # Use only GitHub metadata. Never check out code or consume artifacts here.
-      - name: Retry once only if GitHub could not allocate the Mac
+      - name: Recover only an isolated hosted Mac allocation failure
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          OWNER_PUSH: ${{ github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.actor.id == github.event.repository.owner.id }}
+          OWNER_ID: ${{ github.event.repository.owner.id }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
           run="$api/actions/runs/$RUN_ID"
-          job=$(gh api "$run/attempts/1/jobs" | jq -r '
-            [.jobs[] | select(.conclusion != "success")] |
+          job=$(gh api "$run/attempts/$ATTEMPT/jobs" | jq -r --arg attempt "$ATTEMPT" '
+            [.jobs[] | select(.conclusion != "success") |
+              select(.name != "macOS arm64 tests (local)" or .conclusion != "skipped")] |
             select(length == 1) | .[0] |
             select(.name == "macOS arm64 tests" and .conclusion == "cancelled" and
-                   .runner_id == 0 and .steps == [] and .labels == ["macos-26"]) | .id')
+                   .runner_id == 0 and .steps == [] and
+                   .labels == [if $attempt == "1" then "macos-26" else "macos-15" end]) | .id')
           if [[ ! "$job" =~ ^[0-9]+$ ]]; then
             echo "No isolated Mac allocation failure."
             exit 0
@@ -45,8 +52,21 @@ jobs:
             echo "Missing runner capacity annotation. Leaving this run unchanged."
             exit 0
           fi
-          # A maintainer may already have retried the job.
-          if [[ "$(gh api "$run" --jq 'select(.conclusion == "failure") | .run_attempt')" == 1 ]]; then
+          # A late owner result requires re-running the plan. The verification
+          # job will check the status again and require a successful conclusion.
+          local_result=
+          if [[ "$OWNER_PUSH" == true ]]; then
+            local_result=$(gh api "$api/commits/$SOURCE_SHA/statuses?per_page=100" |
+              jq -r --arg id "$RUN_ID" --argjson owner "$OWNER_ID" '
+                [.[] | select(.context == ("ramo/mac-arm64/" + $id))][0] |
+                select(.creator.id == $owner) | .state')
+          fi
+          if [[ "$(gh api "$run" --jq 'select(.conclusion == "failure") | .run_attempt')" != "$ATTEMPT" ]]; then
+            echo "Another retry has already started."
+          elif [[ "$local_result" == success || "$local_result" == pending ]]; then
+            gh api --method POST "$run/rerun"
+            echo "Requested a new plan for the owner's approved Mac check."
+          elif [[ "$ATTEMPT" == 1 && -z "$local_result" ]]; then
             gh api --method POST "$api/actions/jobs/$job/rerun"
             echo "Requested a second Apple silicon runner for job $job."
           fi
