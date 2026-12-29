@@ -1,7 +1,44 @@
 import SwiftUI
 
 extension ModelTests {
+    @MainActor private static func homeActions() {
+        let agent = FakeAgent()
+        let model = DiscoveryModel(agent: agent)
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        precondition(HomeAction(model) == .waiting)
+        update(screen(enabled: false, offer: false, persistent: true))
+        precondition(HomeAction(model) == .networks)
+        update(screen(offer: false, persistent: true))
+        precondition(HomeAction(model) == .browse)
+        let trust = DeviceAccess(workload: .memory, adaptive: false, mib: 2048, seconds: 600, link: "wifi", trusted: true)
+        let paired = DeviceInfo(fingerprint: peerKey, blocked: false, access: trust)
+        let id = "deepseek-v2-lite-chat-bf16"
+        var next = screen(offer: false, known: [paired], persistent: true, browse: true)
+        next.clusterModels = [ClusterModel(id: id, bytes: 42, enabled: false, state: "ready", done: 42)]
+        update(next)
+        precondition(HomeAction(model) == .choose)
+        next.clusterModels = [ClusterModel(id: id, bytes: 42, enabled: true, state: "preparing", done: 3)]
+        update(next)
+        precondition(HomeAction(model) == .progress)
+        let item = ClusterModel(id: id, bytes: 42, enabled: true, state: "ready", done: 42)
+        next.clusterModels = [item]
+        update(next)
+        precondition(HomeAction(model) == .ask(item.displayName))
+        next.generation = ClusterGeneration(model: id, status: "Complete", text: "4", running: false, tokens: 1)
+        update(next)
+        precondition(HomeAction(model) == .answer(item.displayName))
+        var absent = screen(offer: false, known: [paired], persistent: true, browse: true, discovered: [])
+        absent.clusterModels = [item]
+        update(absent)
+        precondition(HomeAction(model) == .manage)
+        // The home screen must not send a command, change consent or offer resources by itself.
+        precondition(!model.offering && agent.commands.isEmpty)
+    }
+
     @MainActor static func dashboardTests() throws {
+        homeActions()
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent, metalName: "Apple GPU")
         model.start(monitorSystem: false)

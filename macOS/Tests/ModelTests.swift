@@ -839,7 +839,9 @@ struct ModelTests {
         precondition(!peer.canRunLargeModel)
         peer.appVersion = "0.34.0"
         precondition(peer.canRunLargeModel)
-        var state = screen(persistent: true, browse: true, discovered: [peer])
+        let access = DeviceAccess(workload: .memory, adaptive: false, mib: 0, seconds: 0, link: "", trusted: true)
+        let trusted = DeviceInfo(fingerprint: peerKey, blocked: false, access: access)
+        var state = screen(known: [trusted], persistent: true, browse: true, discovered: [peer])
         for (id, bytes) in [("qwen3-30b-a3b-instruct-2507-8bit", 32_456_735_594),
                             ("deepseek-v2-lite-chat-bf16", 31_418_716_933)] {
             let item = ClusterModel(id: id, bytes: bytes, enabled: false, state: "idle", done: 0)
@@ -857,6 +859,22 @@ struct ModelTests {
             let on = ClusterModel(id: id, bytes: bytes, enabled: true, state: "idle", done: 0)
             state.clusterModels = [on]
             agent.receive!(state)
+            precondition(DevicesSheet.questionModel(model) == on)
+            var noTrust = screen(persistent: true, browse: true, discovered: [peer])
+            noTrust.clusterModels = [on]
+            agent.receive!(noTrust)
+            precondition(DevicesSheet.questionModel(model) == nil)
+            var missing = screen(known: [trusted], persistent: true, browse: true, discovered: [])
+            missing.clusterModels = [on]
+            agent.receive!(missing)
+            precondition(DevicesSheet.questionModel(model) == nil)
+            var choices = state
+            let otherID = id.hasPrefix("qwen3-") ? "deepseek-v2-lite-chat-bf16" : "qwen3-30b-a3b-instruct-2507-8bit"
+            choices.clusterModels = [on, ClusterModel(id: otherID, bytes: 42, enabled: true, state: "ready", done: 42)]
+            agent.receive!(choices)
+            precondition(DevicesSheet.questionModel(model) == nil)
+            agent.receive!(state)
+            precondition(agent.commands.isEmpty)
             precondition(!model.generateCluster(on, peer: "gone", prompt: "Hello"))
             precondition(!model.generateCluster(on, peer: "a", prompt: "   "))
             precondition(!model.generateCluster(on, peer: "a", prompt: String(repeating: "a", count: 4097)))
@@ -865,6 +883,7 @@ struct ModelTests {
             precondition(start.prompt == "Hello" && start.peer == "a" && start.catalogID == id && start.fingerprint == ourKey)
             state.generation = ClusterGeneration(model: id, status: "Writing", text: "", running: true, tokens: 0)
             agent.receive!(state)
+            precondition(DevicesSheet.questionModel(model) == nil)
             precondition(model.hasSessions && !model.idle && !model.generateCluster(on, peer: "a", prompt: "Again"))
             model.stopGeneration()
             _ = agent.take("stopGeneration")
@@ -895,12 +914,15 @@ struct ModelTests {
         {"alias":"Ramo Test","fingerprint":"\(ourKey)","persistent":true,"browse":false,"offer":false,
          "links":[],"peers":[],"known":[],"limit":512,"outgoings":[],"notice":"",
          "clusterModels":[{"id":"qwen3-30b-a3b-4bit","enabled":false,"bytes":17179869184,"done":0,"state":"idle"},
-                          {"id":"deepseek-v2-lite-chat-4bit","enabled":false,"bytes":9000000000,"done":0,"state":"idle"}]}
+                          {"id":"deepseek-v2-lite-chat-4bit","enabled":false,"bytes":9000000000,"done":0,"state":"idle","filesPresent":true}]}
         """
         var local = try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8))
         let item = local.clusterModels![0]
         precondition(item.size.contains("GiB") && item.purpose == "Qwen3 inference")
         precondition(local.clusterModels![1].purpose?.contains("only") == true)
+        let found = local.clusterModels![1]
+        precondition(item.filesPresent == nil && found.filesPresent == true)
+        precondition(!found.enabled && found.status == "On this Mac · Off" && found.state == "idle")
         update(screen(persistent: true))
         precondition(!model.canChangeClusterModel(item, .enable, fingerprint: ourKey))
         update(local)

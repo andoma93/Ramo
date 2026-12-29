@@ -4,8 +4,8 @@ This text preview runs short questions on two Apple silicon Macs. It uses the sa
 
 ## Connect
 
-1. Install Ramo 0.35.0 on both Macs. Trust each computer on the other one. In **Cluster models** enable and prepare the same model on each Mac. Keep one compatible provider available with **Offer memory** and at least 2 GiB of sharing space.
-2. On the requesting Mac enable **Browse nearby**, then **Cluster models → OpenCode → Enable OpenCode**. Keep Ramo open. The service listens only on `127.0.0.1:19427`. Programs on that Mac can submit requests while access is active. The opt-in persists. Turn off OpenCode access from the same panel to end requests.
+1. Install Ramo 0.36.0 on both Macs. Trust each computer on the other one. In **Cluster models** enable and prepare the same model on each Mac. Keep one compatible provider available with **Offer memory** and at least 2 GiB of sharing space.
+2. On the requesting Mac enable **Browse nearby**, then **Settings → OpenCode → Enable OpenCode**. Keep Ramo open. The service listens only on `127.0.0.1:19427`. Programs on that Mac can submit requests while access is active. The opt-in persists. Turn off OpenCode access from the same panel to end requests.
 3. To use the dedicated [profile](opencode.json) without changing your default provider, start in an empty directory and point `OPENCODE_CONFIG` at this file. From the repository root, try the following in a terminal.
 
 ```sh

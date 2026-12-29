@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ramo Hardware Check
+Comment=Check local memory, graphics and disk space
+Exec=xfce4-terminal --hold --title="Ramo Hardware Check" -x /usr/local/bin/ramo-node-check
+Icon=ramo
+Categories=System;Utility;
+Terminal=false
+StartupNotify=false

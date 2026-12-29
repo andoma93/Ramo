@@ -124,6 +124,13 @@ jobs:
               assert result["workers"][0]["provider"] == -1
           PYTHON
 
+      - name: Check Linux node diagnostics and image scripts
+        if: runner.os == 'Linux'
+        run: |
+          python -B linux-live/test_node_check.py
+          sh -n linux-live/build.sh
+          bash -n linux-live/assemble.sh
+
       - name: Install Linux display and Tk dependencies
         if: runner.os == 'Linux'
         run: |

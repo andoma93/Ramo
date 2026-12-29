@@ -18,11 +18,12 @@ const (
 )
 
 type clusterModel struct {
-	ID      string `json:"id"`
-	Bytes   int64  `json:"bytes"`
-	Enabled bool   `json:"enabled"`
-	State   string `json:"state"`
-	Done    int64  `json:"done"`
+	ID           string `json:"id"`
+	Bytes        int64  `json:"bytes"`
+	Enabled      bool   `json:"enabled"`
+	State        string `json:"state"`
+	Done         int64  `json:"done"`
+	FilesPresent bool   `json:"filesPresent,omitempty"`
 }
 type modelSlot struct {
 	clusterModel
@@ -50,13 +51,15 @@ func newClusterCache(me *identity, changed func()) *clusterCache {
 	if me.path == "" {
 		return nil
 	}
+	store := modelstore.New(filepath.Join(filepath.Dir(me.path), "ClusterModels"))
 	c := &clusterCache{owner: me.fingerprint, identityPath: me.path, slots: map[string]*modelSlot{}, changed: changed,
-		store: modelstore.New(filepath.Join(filepath.Dir(me.path), "ClusterModels"))}
+		store: store}
 	for _, m := range modelstore.Catalog() {
 		s := &modelSlot{clusterModel: clusterModel{ID: m.ID, State: "idle"}, revision: m.Revision}
 		for _, f := range m.Files {
 			s.Bytes += f.Size
 		}
+		s.FilesPresent = store.FilesPresent(m.ID)
 		data, err := readSettings(c.permission(m.ID))
 		s.Enabled = err == nil && string(data) == c.marker(s)
 		c.slots[m.ID] = s
@@ -95,7 +98,7 @@ func (c *clusterCache) allowed(id string) bool {
 // A cancelled or failed attempt needs a local retry, avoiding a network loop.
 func (c *clusterCache) startLocked(ctx context.Context, s *modelSlot, source string) {
 	ctx, s.cancel = context.WithCancel(ctx)
-	s.State, s.Done, s.path = "preparing", 0, ""
+	s.State, s.Done, s.path, s.FilesPresent = "preparing", 0, "", false
 	c.changed()
 	go func() {
 		progress := func(done, total int64) {
@@ -123,9 +126,9 @@ func (c *clusterCache) startLocked(ctx context.Context, s *modelSlot, source str
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if ctx.Err() != nil || err != nil || !s.Enabled || path == "" {
-			s.State, s.path, s.Done = "failed", "", 0
+			s.State, s.path, s.Done, s.FilesPresent = "failed", "", 0, false
 		} else {
-			s.State, s.path, s.Done = "ready", path, s.Bytes
+			s.State, s.path, s.Done, s.FilesPresent = "ready", path, s.Bytes, true
 		}
 		s.cancel()
 		s.cancel = nil
@@ -184,14 +187,17 @@ func (c *clusterCache) verifyInstalled(ctx context.Context, id string, allowIdle
 		return "", errUnavailable
 	}
 	if err != nil || dir == "" || (state == "ready" && dir != expected) {
-		if state == "ready" {
-			s.State, s.path, s.Done = "failed", "", 0
+		if state == "ready" || s.FilesPresent {
+			s.FilesPresent = false
+			if state == "ready" {
+				s.State, s.path, s.Done = "failed", "", 0
+			}
 			c.changed()
 		}
 		return "", errUnavailable
 	}
 	if state == "idle" {
-		s.State, s.path, s.Done = "ready", dir, s.Bytes
+		s.State, s.path, s.Done, s.FilesPresent = "ready", dir, s.Bytes, true
 		c.changed()
 	}
 	return dir, nil
@@ -249,7 +255,7 @@ func (c *clusterCache) change(cmd command) bool {
 		if s.Enabled || s.cancel != nil {
 			return false
 		}
-		s.State, s.Done, s.path = "removing", 0, ""
+		s.State, s.Done, s.path, s.FilesPresent = "removing", 0, "", false
 		go func() {
 			err := c.store.Remove(s.ID)
 			c.mu.Lock()

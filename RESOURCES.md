@@ -1,10 +1,10 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.26.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.36.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Read the cluster dashboard
 
-Open **Cluster** in Ramo on macOS, Linux or Windows. This view uses the desktop agent's current sessions. Opening it does not start discovery, request a grant or run a benchmark.
+Open **Activity** on macOS or **Cluster** on Linux or Windows. This view uses the desktop agent's current sessions. Opening it does not start discovery, request a grant or run a benchmark.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/Cluster-Dark.png">

@@ -6,11 +6,13 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.35.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.35.0).
+> **Developer preview 0.36.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.36.0).
 
-**Use the cluster in [OpenCode](integrations/opencode/README.md).** Enable **Cluster models → OpenCode** on the requesting Mac for short text questions. The local service is off by default.
+**Start on a Mac.** Click **Choose a model** or open **Settings → Cluster models**. Set up [DeepSeek V2 Lite or Qwen3 30B](CLUSTER_MODELS.md) on two trusted Macs. Turn on **Offer memory** on the provider, then choose **Ask a question** on the requester. For short text answers from [OpenCode](integrations/opencode/README.md), open **Settings → OpenCode**.
 
-**Run a large model on two Macs.** Open **Cluster models…** on both computers. Choose **DeepSeek V2 Lite Chat BF16** or **Qwen3 30B A3B Instruct 8-bit**, enable the same model on each Mac, then select **Open** on the requester. Ramo compares connections, can use two for prompt processing, divides the layers and streams weights from disk. [Setup, space requirements and privacy](CLUSTER_MODELS.md).
+**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. Large-model generation currently needs two Apple silicon Macs.
+
+**How Ramo chooses a connection.** [Measurements and trade-offs](TRANSPORT.md) explain when to use a second connection and how SSD reads affect generation.
 
 The [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) and [paired Qwen benchmark](macOS/PAIRED_BENCHMARK.md) use the smaller 4-bit checkpoint. The paired benchmark requires a matching development runner on the requester. Use a trusted LAN and public test data.
 
@@ -27,7 +29,7 @@ To [check memory on a trusted Mac](macOS/PAIRED_BENCHMARK.md#check-a-trusted-pro
 
 Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 experiment](MODELS.md#alternate-local-and-delegated-runs) or [CPU and GPU comparison](sdk/HARDWARE.md).
 
-- **Open Cluster.** See borrowed and shared capacity, allocated memory, active workloads and measured connections in the desktop app. [Read the dashboard](RESOURCES.md#read-the-cluster-dashboard).
+- **Open Activity on Mac or Cluster on PC.** See borrowed and shared capacity, allocated memory, active workloads and measured connections in the desktop app. [Read the dashboard](RESOURCES.md#read-the-cluster-dashboard).
 - **Cache individual experts.** On an Apple silicon Mac, [set one local MLX budget](MODELS.md#share-a-local-expert-cache-across-layers) for all Qwen3 MoE layers. Compare ordinary reads and asynchronous loading. Both options start off.
 - **Keep a local model loaded.** Enable [a short local session](MODELS.md#keep-the-model-loaded) on the Mac and change prompts without loading the checkpoint again. Optional adaptive sizing can shrink the expert cache under your chosen limit.
 - **Check for stalls.** The Mac local model screen shows process reads and the time between generated tokens for cached runs. [Profile the CPU and Metal path](examples/PROFILING.md) and [compare different prompts](SWITCHING.md).
@@ -52,9 +54,9 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 1. On each Apple silicon Mac running macOS 14 or later, [build the matching app from source](#build-on-a-mac) or get the matching DMG from [Releases](https://github.com/andoma93/Ramo/releases). The integrated SDK requires a requester running 0.23.0 or later.
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
-3. On a fresh install Ramo browses eligible local connections together. Review **Networks** before turning on **Offer memory** on the lender. If you have saved a selection, use **Select all local networks** to include other available links. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
-4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all & disconnect** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
-5. Follow the [desktop demo](#desktop-demo). Quitting ends current grants while keeping your choices for next time. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
+3. On a fresh install Ramo browses eligible local connections together. Review **Settings → Networks** before turning on **Offer memory** on the lender. If you have saved a selection, use **Select all local networks** to include other available links. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
+4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
+5. Follow the [desktop demo](#desktop-demo). Quitting ends current grants while keeping your choices for next time. To remove recognition, open **Settings → Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
 
 If discovery is empty, check both switches, selected interfaces and **System Settings → Privacy & Security → Local Network**. A firewall, guest isolation or filtered multicast can interfere. **Enter address** accepts a private or link-local IP and port on the selected interface. Use the details shown by the lender. A link-local IPv6 zone, if supplied, must name the requester's selected interface. A manual connection follows the same identity and approval flow.
 
@@ -667,6 +669,14 @@ The [paired measurements](PAIRS.md) show that keeping two attention caches alive
 - [ ] Test expert reuse across adjacent decode steps on the M5. Compare time waiting for rows, copies, page faults and the slowest individual reply at fixed memory. Keep the 35 tokens/s target per changed prompt.
 - [ ] Measure whether moving a larger contiguous unit of work to the M2 Pro saves more local work than it adds in synchronization. Check capacity and token parity before timing. Include the first upload and reuse within the same approved session.
 - [ ] Repeat with both agents on 0.26.0 or later, first on USB and then on a verified Thunderbolt bridge. Compare each route with fresh local controls. Keep the benchmark local until both prompt sets and the complete processes finish faster in both orders.
+
+### Desktop and PC node follow-up
+
+- [x] Simplify the Mac home and desktop controls. Keep permissions, stop and revocation available.
+- [x] Separate discovery and live offers from [transport costs](TRANSPORT.md). Measure an activation round trip on warm loopback connections.
+- [x] Add an [installable Xfce image recipe](linux-live/) and a local diagnostic for Vulkan, VRAM and optional SSD reads.
+- [ ] Verify the actual Radeon PC after installation. Test persistent pairing, allocated RAM and CPU work over Ethernet, then compare the serial and parallel storage trial.
+- [ ] Verify a local Vulkan expert kernel against CPU output before advertising GPU inference. Measure repeated prompts, cache misses and eviction under a separate VRAM budget.
 
 ### Step 36 — Evaluate placement on physical computers
 

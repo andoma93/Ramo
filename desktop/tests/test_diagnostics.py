@@ -11,7 +11,8 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("The desktop requires Python with Tk.") from exc
 
-from ramo import Budget, Desktop, hardware_summary, memory_size, metric_rows, peer_row, permission_prompt, schedule_command
+from ramo import (Budget, Desktop, hardware_summary, memory_size, metric_rows, offer_action,
+                  peer_row, permission_prompt, schedule_command)
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -48,6 +49,72 @@ class DiscoveryTests(unittest.TestCase):
             app.guard.check.assert_called_once_with()
             app.poll.assert_called_once_with()
             app.watch.assert_called_once_with()
+
+
+class OfferTests(unittest.TestCase):
+    def setUp(self):
+        app = self.app = object.__new__(Desktop)
+        app.state = dict(browse=True, offer=False, limit=768, persistent=True, fingerprint="1234" * 16,
+                         links=[dict(id="wired", enabled=True, address="192.0.2.1"),
+                                dict(id="wifi", enabled=False, auto=True)])
+        app.ended, app.blocked, app.awaiting, app.access_error = False, "", "", ""
+        app.root, app.send, app.tabs = Mock(), Mock(), Mock()
+        app.budget = Budget(maximum=3072, reserve=1024, low=1228, recommended=2150)
+        app.checked = {"wired"}
+        for name in ("browse", "offer", "limit"):
+            variable = Mock()
+            variable.get.return_value = str(app.state[name]) if name == "limit" else app.state[name]
+            setattr(app, name, variable)
+
+    def test_only_applied_links_and_limit_are_offered(self):
+        app = self.app
+        with patch("ramo.messagebox.askyesno", return_value=False) as prompt:
+            app.quick_offer()
+            app.send.assert_not_called()
+            self.assertIn("768 MiB", prompt.call_args.args[1])
+            self.assertIn("wired", prompt.call_args.args[1])
+            self.assertNotIn("wifi", prompt.call_args.args[1])
+            self.assertEqual(prompt.call_args.kwargs["default"], "no")
+        with patch("ramo.messagebox.askyesno", return_value=True):
+            app.quick_offer()
+            app.send.assert_called_once_with(dict(op="configure", browse=True, offer=True, limit=768,
+                                                  saveSettings=True, links=["wired"]))
+
+    def test_network_change_during_confirmation_aborts(self):
+        app = self.app
+
+        def changed(*args, **kwargs):
+            link = dict(app.state["links"][0], address="192.0.2.2")
+            app.state = dict(app.state, links=[link, app.state["links"][1]])
+            return True
+
+        with patch("ramo.messagebox.askyesno", side_effect=changed), self.assertRaises(ValueError):
+            app.quick_offer()
+        app.send.assert_not_called()
+
+    def test_offer_never_enables_a_disabled_link_or_submits_draft(self):
+        app = self.app
+        app.limit.get.return_value = "1234"
+        with patch("ramo.messagebox.askyesno") as prompt, self.assertRaises(ValueError):
+            app.quick_offer()
+        prompt.assert_not_called()
+        app.state["links"][0]["enabled"] = False
+        self.assertIsNone(offer_action(app.state))
+        app.quick_offer()
+        app.tabs.select.assert_called_with(4)
+        app.send.assert_not_called()
+
+    def test_can_stop_when_budget_or_saved_access_is_unavailable(self):
+        app = self.app
+        app.budget = Budget()
+        app.access_error = "Permissions suspended"
+        with patch("ramo.messagebox.askyesno", return_value=True):
+            with self.assertRaises(ValueError):
+                app.quick_offer()
+            app.state["offer"] = app.offer.get.return_value = True
+            app.quick_offer()
+            app.send.assert_called_once_with(dict(op="configure", browse=True, offer=False, limit=768,
+                                                  saveSettings=True, links=["wired"]))
 
 
 class DiagnosticsTests(unittest.TestCase):

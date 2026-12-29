@@ -342,6 +342,16 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
     let enabled: Bool
     let state: String
     let done: Int
+    // A launch-time size hint. Only the agent's ready state means verified.
+    var filesPresent: Bool?
+
+    var displayName: String {
+        switch id {
+        case "qwen3-30b-a3b-instruct-2507-8bit": "Qwen3 30B"
+        case "deepseek-v2-lite-chat-bf16": "DeepSeek V2 Lite"
+        default: title
+        }
+    }
 
     var large: Bool {
         id == "qwen3-30b-a3b-instruct-2507-8bit" || id == "deepseek-v2-lite-chat-bf16"
@@ -372,7 +382,12 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
     var busy: Bool { state == "preparing" || state == "removing" }
     var status: String {
         switch state {
-        case "idle": enabled ? "On demand" : "Off"
+        case "idle":
+            if filesPresent == true {
+                enabled ? "On this Mac · Checks on first use" : "On this Mac · Off"
+            } else {
+                enabled ? "On demand" : "Off"
+            }
         case "preparing": "Preparing"
         case "ready": enabled ? "Verified" : "Saved on disk"
         case "failed": "Stopped · Check storage and connection"

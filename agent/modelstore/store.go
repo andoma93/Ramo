@@ -165,6 +165,36 @@ func allowed(dir *os.Root, m Model, managed bool) error {
 	return nil
 }
 
+// FilesPresent is a local setup hint only. Check the names and sizes once
+// without creating directories, reading weights, authorizing a request or
+// populating either verification cache. Prepare still checks each digest.
+func (s *Store) FilesPresent(id string) bool {
+	m, err := s.selectModel(id)
+	if err != nil {
+		return false
+	}
+	root, err := directory(s.root, false, true)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	dir, err := modelDirectory(root, id)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	if allowed(dir, m, true) != nil {
+		return false
+	}
+	for _, file := range m.Files {
+		info, err := regular(dir, file.Name, true)
+		if err != nil || info.Size() != file.Size {
+			return false
+		}
+	}
+	return true
+}
+
 // Only internal sources can provide bytes. A nil source always means
 // verification only, even when the destination is missing or damaged.
 type assetSource func(context.Context, Model, File) (io.ReadCloser, error)

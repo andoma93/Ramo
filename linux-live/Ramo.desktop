@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ramo
+Comment=Share memory with nearby computers
+Exec=/opt/ramo/Ramo
+Icon=ramo
+Categories=Network;Utility;
+Terminal=false
+StartupNotify=false

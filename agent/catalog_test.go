@@ -116,14 +116,16 @@ func TestWholePairInstalledModel(t *testing.T) {
 	if path, err := a.catalog.verifiedWhole(ctx); path != qwenModel || err != nil || files.verifications != 2 {
 		t.Fatal("A locally restored checkpoint did not verify.")
 	}
-	if item := awaitCatalog(t, a, qwenModel, "ready"); item.Done != item.Bytes {
+	if item := awaitCatalog(t, a, qwenModel, "ready"); item.Done != item.Bytes || !item.FilesPresent {
 		t.Fatal("Missing verified model size.")
 	}
 	files.verifyErr = os.ErrNotExist
 	if path, err := a.catalog.verifiedWhole(ctx); path != "" || err == nil || files.verifications != 3 || len(files.attempts) != 0 {
 		t.Fatal("A new order must recheck the files.")
 	}
-	awaitCatalog(t, a, qwenModel, "failed")
+	if awaitCatalog(t, a, qwenModel, "failed").FilesPresent {
+		t.Fatal("stale files after failed verification")
+	}
 }
 
 func TestCatalogLocalPermission(t *testing.T) {

@@ -61,3 +61,9 @@ __pycache__/
 # Python SDK packaging
 /sdk/build/
 /sdk/*.egg-info/
+
+# Local Linux media and temporary build inputs
+*.iso
+*.iso.part
+*.squashfs
+*.qcow2

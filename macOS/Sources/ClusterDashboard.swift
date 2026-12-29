@@ -101,8 +101,12 @@ struct ClusterDashboard: View {
         let report = ClusterReport(snapshot: model.snapshot)
         VStack(alignment: .leading, spacing: 18) {
             if model.ready {
-                overview(report)
-                connections(report)
+                if report.connections.isEmpty {
+                    idleActivity(report)
+                } else {
+                    overview(report)
+                    connections(report)
+                }
                 DisclosureGroup("This Mac’s hardware") {
                     localResources.padding(.top, 8)
                 }
@@ -118,6 +122,27 @@ struct ClusterDashboard: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func idleActivity(_ report: ClusterReport) -> some View {
+        let waiting = report.setupCount > 0
+        let generating = model.snapshot?.generation?.running == true
+        return VStack(spacing: 12) {
+            Image(systemName: waiting ? "hourglass" : "waveform.path.ecg")
+                .font(.system(size: 24, weight: .medium)).foregroundStyle(accent)
+                .frame(width: 50, height: 50).background(accent.opacity(0.1), in: Circle())
+                .accessibilityHidden(true)
+            Text(waiting ? "Connection pending" : generating ? "Generating on two Macs" : "No active sessions")
+                .font(RamoStyle.title).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
+            Text(waiting ? "Check the connection request on the home screen." :
+                 generating ? "Open View progress above to follow your question." :
+                 "Memory use and connection speeds appear here during a session.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button(waiting ? "Review connections" : "Show nearby computers") { openSession(nil) }
+                .controlSize(.large).padding(.top, 4)
+        }
+        .padding(24).frame(maxWidth: .infinity)
+        .background(accent.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func overview(_ report: ClusterReport) -> some View {
@@ -232,26 +257,11 @@ struct ClusterDashboard: View {
                         Label("\(report.setupCount) pending", systemImage: "arrow.right.circle")
                     }
                     .buttonStyle(.plain).foregroundStyle(accent)
-                    .help("Review pending connections in Nearby")
+                    .help("Review pending connections on the home screen")
                 }
             }
-            if report.connections.isEmpty {
-                HStack(spacing: 14) {
-                    Image(systemName: "network").font(.title2).foregroundStyle(accent).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("No active sessions").fontWeight(.semibold)
-                        Text("Request memory or review an incoming connection.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Button("Nearby") { openSession(nil) }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 13))
-            } else {
-                ForEach(report.connections) { connection in
-                    connectionRow(connection)
-                }
+            ForEach(report.connections) { connection in
+                connectionRow(connection)
             }
         }
     }
@@ -271,7 +281,7 @@ struct ClusterDashboard: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Button("Manage") { openSession(session) }.help("Open this session in Nearby")
+                Button("Manage") { openSession(session) }.help("Open this session on the home screen")
                     .accessibilityLabel("Manage session with \(name)")
             }
             HStack(alignment: .firstTextBaseline, spacing: 12) {

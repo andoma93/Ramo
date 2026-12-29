@@ -1,16 +1,24 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.26.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.36.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window ends every session.
 
-First launch can select eligible local network adapters and turn on **Browse nearby**. **Offer memory** stays off until you choose it. Review which networks you trust before offering. With a saved local identity, **Apply** saves your choices, links and sharing limit for the next launch. Ramo checks the local session and memory before restoring selected links that still match. If an adapter or network has changed, review the links again. To keep sharing off across launches, turn off **Offer memory** and click **Apply**, or choose **Stop all** to turn off both roles. Existing trust decisions survive either action.
+## Share RAM from this computer
+
+1. Open **Nearby**. Check **Limit** and **Live maximum**. The bar shows how much of the live maximum fits under the configured limit. Ramo reserves memory only when needed.
+2. Choose **Offer memory…** and review the networks before confirming. To make a change, choose **Networks & limit** first. If no adapter is selected, open **Settings**, choose **Select local networks** or toggle individual links, select **Offer memory** and choose **Apply**.
+3. On the other computer, open **Nearby** and request memory. Choose **Review incoming request** on this computer and compare both full fingerprints. New devices require approval. Trusted devices can use saved permissions.
+
+**Turn off offering…** keeps your current browsing setting. **Stop all** also turns off browsing and clears the network selection. Both end current sessions and keep saved trust. **Devices** lets you review and revoke permissions. The **Pending**, **Sharing** and **Borrowing** tabs appear only when relevant.
+
+On first launch, Ramo can select eligible local network adapters and turn on **Browse nearby**. Offering starts off. **Select local networks** adds eligible adapters to your selection. Review the list before choosing **Apply**. With a saved local identity, Ramo restores your roles, matching links and limit after checking the local session and memory. A temporary identity cannot save preferences or trust. A live system without persistent storage loses saved choices on reboot.
 
 The same adapter can see the same private subnet on different networks. Use **Stop all** before moving to an untrusted network.
 
 ## Read the Nearby list
 
-When offering memory, Ramo advertises a temporary alias, the app version, the OS family and a short OS release when available, and the protocol version. Anyone on the selected local link can see these details. The **Ramo** and **System** columns show a dash when an older computer omits the corresponding information.
+When offering memory, Ramo advertises a temporary alias, the app version, the OS family and a short OS release when available, and the protocol version. Anyone on the selected local link can see these details. Choose **Options** to show the **Ramo** and **Links** columns. A dash in **Ramo** or **System** means that the other computer did not advertise that information.
 
 **Protocol** shows the advertised version and whether this client can use it. Computers with the same protocol can have different app versions. Select an online, compatible computer to enable **Request memory**. An incompatible record remains visible so you can check which computer needs an update. Discovery details are unverified. Ramo checks the actual protocol and certificate on the direct connection.
 
@@ -28,11 +36,11 @@ Use the main window for approvals, revocation and tests. The cluster view clears
 
 ## Hardware, routes and scheduling
 
-Choose **Diagnostics** for the local CPU, display label, available memory estimate and host reserve. Linux and Windows support RAM grants and a synthetic CPU benchmark in this desktop. The CPU and display names are OS labels. A display name does not verify drivers, GPU compute support or usable video memory. The desktop never enables GPU computation. To check a specific pair, run **Test memory** or **Run benchmark** with the corresponding approved workload.
+Choose **Settings → Diagnostics** for the local CPU, display label, available memory estimate and host reserve. Linux and Windows support RAM grants and a synthetic CPU benchmark in this desktop. The CPU and display names are OS labels. A display name does not verify drivers, GPU compute support or usable video memory. The desktop never enables GPU computation. To check a specific pair, run **Test memory** or **Run benchmark** with the corresponding approved workload.
 
 After approval, the requester can see the provider's OS, architecture, logical CPU count and total RAM rounded down to whole GiB. Device names, available memory and the local budget stay on the provider.
 
-After the first test or scheduled batch, select a provider in **Borrowing** and open **Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
+After the first test or scheduled batch, select a provider in **Borrowing** and open **Settings → Diagnostics** to compare eligible paths. The selected path carries all data for that grant. Storage favors combined throughput. CPU operations favor low median and p95 latency.
 
 For an active CPU lease choose a **Goal** and **Run scheduler**. This demo schedules eight independent jobs between this computer and the selected provider. See [the scheduling guide](../SCHEDULING.md) for the selection rules.
 
@@ -41,16 +49,16 @@ The packaged Linux and Windows apps can store Qwen3 expert weights under an **SD
 ## Try it on a trusted network
 
 1. Keep the entire extracted **Ramo** directory together, including `_internal`. Open **Ramo** on Linux or **Ramo.exe** on Windows as an ordinary desktop user.
-2. On each computer, choose a trusted link under **Trusted links**, then click **Toggle selected link**. On the lender, enable **Offer memory** and set a limit in MiB. On the requester, enable **Browse nearby**. Click **Apply** on each. Either machine can do both jobs. Applying changed settings ends all sessions in the app.
-3. In **Nearby**, select the other computer, choose the amount and duration, leave the CPU and adaptive options off, then click **Request memory**. If discovery is unavailable, choose an enabled link instead of **Automatic**. Enter the other computer's local IP address and port and click **Request**. Select the corresponding link on the other computer to see its address.
-4. In **Borrowing**, compare the entire remote fingerprint with **This computer's fingerprint** on the other screen. Verify the reverse direction as well. If the values differ, cancel. The requester chooses **Confirm and request**. The lender opens **Pending**, verifies the identity and chooses **Allow once** or **Decline**. Reduced limits require **Accept offer** on the requester.
+2. Check the selected links under **Settings** on both computers. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Either machine can do both jobs. **Apply** ends all sessions in the app.
+3. In **Nearby**, select a compatible computer. Check the amount and duration, then click **Request memory**. Use **Options** to change the defaults or select a specific link. If discovery is unavailable, choose **Enter address…**, select an enabled link instead of **Automatic** and enter the lender's local IP address and port. Select the corresponding link in **Settings** on the lender to see its address.
+4. In **Borrowing**, compare the entire remote fingerprint with **My fingerprint…** on the other screen. Verify the reverse direction as well. If the values differ, cancel. The requester chooses **Confirm and request**. The lender opens **Pending**, verifies the identity and chooses **Allow once** or **Decline**. Reduced limits require **Accept offer** on the requester.
 5. On the requester, use **Test memory** to test the grant. Use synthetic data only. On the lender, use **Sharing → Stop sharing** to end one grant. **Stop all** also turns off discovery and offering. In **Devices**, select a saved record to see the full fingerprint before blocking or forgetting it.
 
 The window always exposes incoming decisions. Linux uses `notify-send` when available. Windows uses a temporary [notification area icon](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-notifyicondataw) for a local alert. Neither alert includes peer details or approves a request. Notifications may be suppressed. The window shows whether the local identity is temporary.
 
 ## Choose a memory limit
 
-Drag the slider or type a whole number in MiB. **Limit MiB** sets the local sharing ceiling when you click **Apply**. The initial setting is 1024 MiB, lowered when the first known budget is smaller. **Request MiB** starts at 256 MiB and can reach 65536 MiB (64 GiB). The provider decides what it can offer.
+In **Settings**, drag the slider or type a whole number in MiB. **Limit MiB** sets the local sharing ceiling when you click **Apply**. The initial setting is 1024 MiB, lowered when the first known budget is smaller. Under **Nearby → Options**, **Request MiB** starts at 256 MiB and can reach 65536 MiB (64 GiB). The provider decides what it can offer.
 
 Enter 1–600 seconds for a timed grant. **Stay connected if trusted** is on by default for both discovered computers and manual addresses. It requests a session with **No time limit** if the provider grants full trust. Otherwise the entered seconds apply, subject to the provider's approval. Turn this option off to request a timed session even with a trusted computer. All sessions remain subject to revocation, disconnection and local safety checks.
 
@@ -95,7 +103,7 @@ A request labelled **SDK application data** permits blocks supplied by the calli
 
 ## Try the CPU benchmark
 
-1. In **Nearby**, select **Mini MoE v1 on both CPUs** and request at least 16 MiB. Select **Adaptive placement** only if you want to test expert moves. Start the request and compare fingerprints.
+1. In **Nearby → Options**, select **Mini MoE v1 on both CPUs** and request at least 16 MiB. Select **Adaptive placement** only if you want to test expert moves. Start the request and compare fingerprints.
 2. On each review screen, inspect the amount, duration and workload. Confirm **Use model** and **Use CPU** separately. If adaptive placement was requested, both owners must also consent to **Move experts**. Decline if you do not want that permission. The requester must accept any reduced terms.
 3. In **Borrowing**, select the active CPU provider. Choose **Benchmark repetitions** from 1 to 20 and click **Run benchmark**. Each grant starts at 3 and keeps your choice until it closes, even when you switch providers. Use **Cancel** or **Stop sharing** to end the session. A memory-only grant cannot run a model.
 
@@ -155,4 +163,4 @@ $test = Start-Process -FilePath dist/Ramo/Ramo.exe -ArgumentList '--ui-smoke' -W
 if ($test.ExitCode -ne 0) { throw 'Desktop smoke test failed.' }
 ```
 
-The smoke test checks the packaged helper paths, header mark, memory controls, discovery columns, protocol compatibility, cluster readings, timed and unlimited requests, temporary callers, trusted reconnection, local SDK consent, benchmark repetitions, saved limits, safety resets and explicit stop with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.
+The smoke test checks the packaged helper paths, header mark, network selection, contextual tabs, request options, memory controls, discovery columns, protocol compatibility, cluster readings, timed and unlimited requests, temporary callers, trusted reconnection, local SDK consent, benchmark repetitions, saved limits, safety resets and explicit stop with simulated records. It starts no real agent and sends no notifications. A successful smoke test leaves live discovery, transfers, credential storage, sleep, lock, firewall prompts and OS notifications to verify on physical machines. Test both directions for every OS pair before claiming compatibility.

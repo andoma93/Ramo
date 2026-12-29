@@ -335,3 +335,49 @@ func TestSharedFilesKeepPerModelIdentities(t *testing.T) {
 		f.Close()
 	}
 }
+
+func TestFilesPresentNeverVerifiesOrDownloads(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "models")
+	store, requests := fixture(t, root)
+	if store.FilesPresent(fixtureID) || store.FilesPresent("other") || *requests != 0 {
+		t.Fatal("empty store reported files or initiated a download")
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("listing created a folder")
+	}
+	path, err := store.Prepare(t.Context(), fixtureID, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, count := fixture(t, root)
+	if !restarted.FilesPresent(fixtureID) || len(restarted.prepared) != 0 || len(restarted.verified) != 0 {
+		t.Fatal("local files must appear without being accepted")
+	}
+	name := "config.json"
+	file := filepath.Join(path, name)
+	if err := os.WriteFile(file, bytes.Repeat([]byte{0}, len(name)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !restarted.FilesPresent(fixtureID) {
+		t.Fatal("wrong hint for equal file sizes")
+	}
+	if f, err := restarted.OpenVerified(t.Context(), fixtureID, name); err == nil {
+		f.Close()
+		t.Fatal("unverified file opened")
+	}
+	if _, err := restarted.Prepare(t.Context(), fixtureID, false, nil); !errors.Is(err, errInvalid) {
+		t.Fatal("size hint bypassed verification")
+	}
+	if err := os.Truncate(file, 1); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.FilesPresent(fixtureID) {
+		t.Fatal("truncated file counted")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.FilesPresent(fixtureID) || *count != 0 {
+		t.Fatal("absent file counted or downloaded")
+	}
+}
