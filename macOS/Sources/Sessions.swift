@@ -896,18 +896,18 @@ struct DevicesSheet: View {
             Label("OpenCode", systemImage: "chevron.left.forwardslash.chevron.right")
                 .font(RamoStyle.title)
             if let status = model.snapshot?.openCode {
-                Label(status.active ? "Listening on this Mac" : status.status,
+                Label(status.status,
                       systemImage: status.active ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(status.active ? Color.accentColor : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Select the ramo agent in OpenCode for short text answers. Set up a model on this Mac and enable it on any trusted computers you want to use.")
+            Text("Choose ramo for a short answer or ramo-team for two independent opinions and a final answer on this Mac. Prepare the model on the computers you want to use.")
             if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
                 Label("Choose a cluster model before asking your first question.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
             }
             Text("http://127.0.0.1:19427/v1").font(.body.monospaced()).textSelection(.enabled)
-            Text("Any program on this Mac can use this address while Ramo is open and browsing. A trusted computer helping with a request can receive data that reveals your question.")
+            Text("Any local program can use this address while Ramo is open and browsing. Team tasks can send the full conversation and any included text to trusted members of the selected cluster.")
             Text("Access stays on until you turn it off. Turning it off ends OpenCode requests and keeps your models.")
                 .foregroundStyle(.secondary)
             reviewActions(enable ? "Enable OpenCode" : "Turn off OpenCode",

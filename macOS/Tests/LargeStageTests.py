@@ -152,9 +152,13 @@ def exercise(helper, fixture, model):
         check(hidden == ones and suffix(hidden, 5) == token, "Wrong split-stage output")
         suffix(b"\xc0\x7f" + hidden[2:], 0)
     skip = struct.pack("<H", 1)
+    with worker(helper, fixture.shards) as agent:
+        agent(request(0, layers) + skip, 1)
+        check(agent(bytes(4), 5) == bytes([255]) * 4, "Expected skipped full-model logits")
+        check(agent(bytes(4), 5) == token, "Wrong agent response after prompt")
     suffix = request(split, layers)
     for invalid in [request(0, layers, 513), request(1, layers - 1), request(0, layers + 1),
-                    request(0, split) + skip, request(0, layers) + skip, suffix + bytes(2),
+                    request(0, split) + skip, request(0, layers, 1) + skip, suffix + bytes(2),
                     suffix + struct.pack("<H", 2), suffix + struct.pack("<H", 65535)]:
         with worker(helper, fixture.shards, True) as child:
             child(invalid, 0)

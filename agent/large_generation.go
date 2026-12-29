@@ -28,6 +28,9 @@ type clusterGeneration struct {
 }
 
 func (a *agent) cancelGenerationLocked() {
+	if a.team != nil {
+		a.team.cancelLocked()
+	}
 	if a.stopGeneration != nil {
 		a.stopGeneration()
 	}
@@ -41,7 +44,7 @@ func (a *agent) generationLocked(c command) {
 		a.cancelGenerationLocked()
 		return
 	}
-	if a.stopGeneration != nil {
+	if a.stopGeneration != nil || a.team.busy() {
 		return
 	}
 	if c.Op == "clearGeneration" {
@@ -201,6 +204,10 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 	request := command{Op: "request", Id: randomID(), Mib: largeBudgetMiB, Seconds: 600, Workload: "catalog", Cpu: true, Gpu: true, Model: true, Unlimited: true, Reconnect: true}
 	requestID := request.Id
 	child.mu.Lock()
+	if ctx.Err() != nil {
+		child.mu.Unlock()
+		return nil, "Stopped"
+	}
 	child.startReviewLocked(routes, request)
 	child.mu.Unlock()
 	timeout := time.NewTimer(reviewTime)

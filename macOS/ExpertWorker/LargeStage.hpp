@@ -313,7 +313,7 @@ public:
           planes(largeCheckpoint(model)) {
         require(first < end && end <= layers && (first == 0 || end == layers));
         require(capacity >= 1 && capacity <= 512);
-        require(!skipped || (first > 0 && end == layers && skipped > 0 && skipped < capacity));
+        require(!skipped || (end == layers && skipped > 0 && skipped < capacity));
         if (end == layers) {
             dense("model.norm.weight");
             dense("lm_head.weight");

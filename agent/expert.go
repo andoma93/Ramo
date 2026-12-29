@@ -433,6 +433,10 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	if body[0] == wholeOp || body[0] == largeOp {
 		limit = 90 * time.Second
 	}
+	if body[0] == largeOp && body[22] == agentInit {
+		// Offline verification may read an entire checkpoint from SSD.
+		limit = 5 * time.Minute
+	}
 	s.data.SetDeadline(minTime(s.deadline, time.Now().Add(limit)))
 	awaitingGroup := body[0] == wholeOp && body[23] >= 1 && body[23] <= 3
 	if awaitingGroup {

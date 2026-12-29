@@ -37,8 +37,10 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 	switch {
 	case !v.Enabled:
 		v.Status = "Off"
+	case v.Active && a.team.busy():
+		v.Status = fmt.Sprintf("Active agent requests · %d", len(a.team.active))
 	case v.Active:
-		v.Status = "Listening on http://" + openCodeAddr + "/v1"
+		v.Status = "Listening on this Mac"
 	case !a.browse || len(a.enabled) == 0:
 		v.Status = "Select a local network in Settings."
 	case a.remoteRestartReadyLocked():
@@ -95,6 +97,9 @@ func (a *agent) stopOpenCodeLocked() {
 		return
 	}
 	a.openCode = nil
+	if a.team != nil {
+		a.team.cancelLocked()
+	}
 	if g := a.generation; g != nil && g.openCodeJob != nil && g.Running {
 		a.cancelGenerationLocked()
 	}
@@ -119,7 +124,7 @@ func (b *openCodeBridge) models() ([]string, bool) {
 	var ids []string
 	for _, m := range largeModels {
 		if a.catalog.allowed(m.id) {
-			ids = append(ids, m.id)
+			ids = append(ids, m.id, agentPrefix+m.id)
 		}
 	}
 	slices.Sort(ids)
@@ -164,13 +169,16 @@ func (a *agent) openCodePeerLocked(model string) string {
 }
 
 func (b *openCodeBridge) start(ctx context.Context, model, prompt string, j *openCodeJob) (func(), int, string) {
+	if strings.HasPrefix(model, agentPrefix) {
+		return b.startTeam(ctx, model, prompt, j)
+	}
 	a := b.owner
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if ctx.Err() != nil || a.openCode != b || !a.openCodeReadyLocked() {
 		return nil, 503, "Local access is unavailable."
 	}
-	if a.stopGeneration != nil || a.in != nil || a.connecting != nil || len(a.out) != 0 {
+	if a.stopGeneration != nil || a.team.busy() || a.in != nil || a.connecting != nil || len(a.out) != 0 {
 		return nil, 409, "Ramo is busy. Finish the current session first."
 	}
 	if model != largeModels[3].id && model != largeModels[4].id || !a.catalog.allowed(model) {
@@ -253,7 +261,7 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		openCodeJSON(w, 200, map[string]any{"object": "list", "data": items})
 		return
-	case "/v1/chat/completions":
+	case "/v1/chat/completions", "/v1/agents":
 		if r.Method != http.MethodPost {
 			reject(405, "Use POST.")
 			return
@@ -270,6 +278,15 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
 		reject(413, "Request exceeds 64 KiB or is incomplete.")
+		return
+	}
+	if r.URL.Path == "/v1/agents" {
+		b, ok := h.backend.(*openCodeBridge)
+		if !ok {
+			reject(503, "Agent dispatch is unavailable.")
+			return
+		}
+		b.serveAgents(w, r, body)
 		return
 	}
 	req, prompt, err := parseOpenCode(body)

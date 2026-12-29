@@ -74,9 +74,13 @@ On an Apple silicon Mac with macOS 15 or later, keep a trusted network selected.
 
 Prefer a terminal? [Use the OpenCode profile](integrations/opencode/README.md) for short text questions. Both interfaces currently accept up to **448 input tokens** including formatting and **64 reply tokens**. The Ramo agent in OpenCode cannot run tools or read files.
 
+### Give each computer its own task
+
+**[Ramo Agents](integrations/opencode/AGENT_TASKS.md) · source preview.** Ask one computer to look for a bug while another suggests a test. Submit up to eight independent questions, or choose `ramo-team` in OpenCode for two perspectives and a final answer on your Mac. Each worker runs its own verified model and can read its task. The scheduler uses recent task timings and the available members of your selected cluster. The 0.39.0 downloads predate this feature.
+
 ## When does a second computer help?
 
-A cluster can include **up to eight trusted peers**. A memory job can use several. One model answer currently uses the Mac alone or the Mac plus **one** compatible peer with at least 2 GiB available to share.
+A cluster can include **up to eight trusted peers**. A memory job can use several. Standard generation uses the Mac alone or the Mac plus **one** compatible peer with at least 2 GiB available to share.
 
 - **When memory is tight**, a peer can take part of the model. On Linux, the Vulkan worker streams missing experts from local storage and caches up to 5 GiB of weights in GPU memory.
 - **When speed matters**, Ramo normally measures a local answer first. Once both routes have timings, a switch to the peer needs a predicted saving above 5% for the whole answer. A first trial can be slower.
@@ -88,7 +92,7 @@ In an [experimental M5 + Radeon RX 580 test](RESULTS.md), the first token arrive
 
 Ramo allocates temporary blocks for participating apps. Your operating system still sees the same amount of RAM. Ramo allocates on demand and can stop work under memory pressure. The default **Medium-high** risk allows up to 85% of the [available memory after a system reserve](RESOURCES.md#choose-a-limit).
 
-**Trust persists until revoked** and covers all supported Ramo workloads within local limits. Each computer separately enables model revisions. During cluster generation, the prompt text stays on the Mac and each peer reads its own weights. Intermediate values can reveal prompt information. Use trusted computers and non-sensitive inputs.
+**Trust persists until revoked** and covers all supported Ramo workloads within local limits. Each computer separately enables model revisions. During split generation the prompt stays on the Mac, though intermediate values can reveal prompt information. Independent agent tasks share the full prompt as readable token IDs, including any history or text you include. Use trusted computers and non-sensitive inputs.
 
 **Stop** ends a session. Removing a member changes routing. To end future access, [revoke trust on the provider](RESOURCES.md#grant-and-revoke-access).
 

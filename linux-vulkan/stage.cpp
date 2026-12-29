@@ -12,7 +12,7 @@ namespace ramo {
 namespace {
 constexpr int layers = 27, width = 2048, vocab = 102400;
 constexpr int heads = 16, head = 128, rotary = 64, latent = 512;
-constexpr int experts = 64, top = 6, inner = 1408;
+constexpr int experts = 64, top = 6, inner = 1408, denseInner = 10944;
 static_assert(heads * head == width);
 
 void check(bool valid) {
@@ -93,7 +93,7 @@ struct Stage::Impl {
 
     Impl(Weights& w, int firstLayer, int limit, int skipped)
         : weights(w), first(firstLayer), capacity(limit), skip(skipped) {
-        check(first >= 1 && first < layers && capacity >= 1 && capacity <= 512 &&
+        check(first >= 0 && first < layers && capacity >= 1 && capacity <= 512 &&
               skip >= 0 && skip < capacity);
         for (int i = first; i < layers; ++i) history[i].reserve(capacity);
     }
@@ -206,7 +206,9 @@ struct Stage::Impl {
                                   base + "self_attn.", rotation, cacheOnly);
             if (cacheOnly) break;
             for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
-            auto delta = mixture(norm(x, base + "post_attention_layernorm"), layer, base + "mlp.");
+            auto hidden = norm(x, base + "post_attention_layernorm");
+            auto delta = layer == 0 ? glu(hidden, base + "mlp.", denseInner)
+                                    : mixture(hidden, layer, base + "mlp.");
             for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
         }
         uint32_t token = UINT32_MAX;

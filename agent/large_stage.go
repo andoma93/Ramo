@@ -43,7 +43,8 @@ func (m largeModel) header(phase, split byte, position uint16) []byte {
 
 // Phase 0 only checks/prepares an opted-in local copy. Phase 1 consumes the
 // entire reservation. Phase 2 accepts one finite BF16 row in sequence order.
-// The network has no fields for paths, executable code, prompts or weights.
+// Phases 3–5 run one independent text task, with token IDs on the wire.
+// There are no fields for paths, executable code or weights.
 func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 	if len(body) < largeHeader || body[0] != largeOp {
 		return bank, 0, errProtocol
@@ -64,8 +65,10 @@ func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 		if phase == 1 && split > 0 && split < m.layers && pos < maxPrompt {
 			return expertBank{largeCode: m.code, largeSplit: split, largeLimit: pos + maxAnswer, size: largeBudgetMiB * MiB}, 1, nil
 		}
+	case agentInit, agentSubmit, agentCollect:
+		return bank.planAgent(m, body)
 	case 2:
-		if len(body) != largeHeader+stageRowBytes || bank.largeCode != m.code || bank.largeSplit != split ||
+		if split == 0 || len(body) != largeHeader+stageRowBytes || bank.largeCode != m.code || bank.largeSplit != split ||
 			pos != bank.largePosition || pos >= bank.largeLimit || pos >= largeContext || bank.size != largeBudgetMiB*MiB {
 			return bank, 0, errProtocol
 		}
@@ -107,7 +110,7 @@ func (e *engine) largeStep(input []byte, expected int) ([]byte, error) {
 }
 
 func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16) (*engine, error) {
-	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && skip != 0 {
+	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && end != m.layers && skip != 0 {
 		return nil, errWorkload
 	}
 	vulkan := a.vulkan != ""
@@ -115,7 +118,7 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		a.mu.Lock()
 		ready := a.vulkanReadyLocked()
 		a.mu.Unlock()
-		if !ready || m != largeModels[vulkanModelCode] || first != vulkanSplit || end != m.layers {
+		if !ready || m != largeModels[vulkanModelCode] || (first != vulkanSplit && first != 0) || end != m.layers {
 			return nil, errWorkload
 		}
 	} else if !validExpertHelper(a.expert) {
@@ -125,7 +128,7 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 	if !ok {
 		return nil, errWorkload
 	}
-	if _, err := a.catalog.verified(ctx, m.id); err != nil {
+	if _, err := a.catalog.verifyInstalled(ctx, m.id, first == 0 && end == m.layers); err != nil {
 		return nil, err
 	}
 	process, stop := context.WithCancel(ctx)
@@ -133,7 +136,11 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 	pressureOK := wholeNormalPressure
 	footprintOf := wholeFootprint
 	if vulkan {
-		cmd = vulkanCommand(process, a.vulkan, "--large-stage")
+		mode := "--large-stage"
+		if first == 0 {
+			mode = "--agent-model"
+		}
+		cmd = vulkanCommand(process, a.vulkan, mode)
 		// Linux's available-memory estimate also observes cgroup limits.
 		// Resident host memory and device-local VRAM are separate budgets.
 		pressureOK = func() bool { return !hardware.Pressure() }
@@ -201,7 +208,9 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 			status = vulkanReadyStatus
 		}
 		return []byte{1, status}, nil
-	case 1:
+	case agentSubmit, agentCollect:
+		return a.agentReply(s, m, body)
+	case 1, agentInit:
 		// Reap the empty bank before loading any stage. This also invalidates the
 		// old worker's exit callback. Revoking the grant still cancels both.
 		a.mu.Lock()

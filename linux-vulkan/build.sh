@@ -27,6 +27,9 @@ if [ "${2:-}" = test ]; then
     done
     compile -DRAMO_SOFTWARE_TEST linux-vulkan/main.cpp "$build/"*.o -lvulkan -lcrypto -o "$build/test-vulkan"
     test "$("$build/test-vulkan" --probe)" = RAMO_SOFTWARE_TEST
+    if [ -n "${RAMO_TEST_DEEPSEEK:-}" ]; then
+        python3 -IB linux-vulkan/verify-agent.py --helper "$build/test-vulkan" --checkpoint "$RAMO_TEST_DEEPSEEK"
+    fi
     if "$out/ramo-vulkan" --probe 2>/dev/null; then
         echo 'A software GPU was accepted as a production provider.' >&2
         exit 1

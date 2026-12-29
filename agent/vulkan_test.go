@@ -70,7 +70,8 @@ func vulkanFixture() int {
 		os.Stdout.WriteString("RAMO_VULKAN_OK\n")
 		return 0
 	}
-	if os.Args[1] != "--large-stage" {
+	agentMode := os.Args[1] == "--agent-model"
+	if !agentMode && os.Args[1] != "--large-stage" {
 		return 2
 	}
 	for i := 0; i < 4; i++ {
@@ -98,11 +99,15 @@ func vulkanFixture() int {
 		}
 		reply := []byte{1}
 		if frame == 0 {
-			if !bytes.Equal(data, []byte{4, 23, 27, 0, 2, 1, 0}) {
+			want := []byte{4, 23, 27, 0, 2, 1, 0}
+			if agentMode {
+				want[1] = 0
+			}
+			if !bytes.Equal(data, want) {
 				return 5
 			}
 		} else {
-			if n != stageRowBytes {
+			if agentMode && n != 4 || !agentMode && n != stageRowBytes {
 				return 6
 			}
 			token := uint32(42)
@@ -133,7 +138,8 @@ func (d vulkanFiles) OpenVerified(_ context.Context, id, name string) (*os.File,
 }
 func (d vulkanFiles) Remove(string) error { return errWorkload }
 
-func TestLinuxVulkanGrant(t *testing.T) {
+func vulkanTestProvider(t *testing.T) (*agent, *agent, route) {
+	t.Helper()
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Skip("Linux x64 provider only")
 	}
@@ -164,7 +170,41 @@ func TestLinuxVulkanGrant(t *testing.T) {
 	if index != 4 {
 		t.Fatal("unexpected checkpoint layout")
 	}
-	a, b, r := newVulkanPair(t, path, vulkanFiles(dir))
+	return newVulkanPair(t, path, vulkanFiles(dir))
+}
+
+func TestLinuxVulkanAgent(t *testing.T) {
+	a, b, r := vulkanTestProvider(t)
+	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	s, problem := a.largeSession(ctx, []route{r})
+	if s == nil {
+		t.Fatalf("no Vulkan grant: %s (%s)", problem, b.snapshot().Notice)
+	}
+	m := largeModels[vulkanModelCode]
+	// Opening the full model must verify the installed files without a prepare call.
+	if _, err := a.expertCall(s, m.header(agentInit, 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	body := binary.LittleEndian.AppendUint32(m.header(agentSubmit, 2, 2), 1)
+	body = binary.LittleEndian.AppendUint32(body, 2)
+	if _, err := a.expertCall(s, body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.expertCall(s, body); !errors.Is(err, errProtocol) {
+		t.Fatal("second prompt accepted")
+	}
+	reply, err := a.expertCall(s, m.header(agentCollect, 0, 0))
+	if err != nil || len(reply) != agentReplySize || reply[1] != 2 || binary.LittleEndian.Uint32(reply[18:]) != 42 || binary.LittleEndian.Uint32(reply[22:]) != 42 {
+		t.Fatal("wrong full-model result", err)
+	}
+	b.action(catalogToggle(b.me, m.id, false))
+	waitFor(t, a, func(v screen) bool { return len(v.Outgoings) == 0 })
+}
+
+func TestLinuxVulkanGrant(t *testing.T) {
+	m := largeModels[vulkanModelCode]
+	a, b, r := vulkanTestProvider(t)
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
 	s, problem := a.largeSession(ctx, []route{r})

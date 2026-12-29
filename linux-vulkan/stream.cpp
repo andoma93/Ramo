@@ -89,6 +89,7 @@ struct Stream::Impl {
     };
     Device& gpu;
     const Planes planes;
+    const int firstLayer;
     std::map<std::string, Slot> resident;
     std::map<std::string, Vec> norms;
     std::map<std::string, std::future<Data>> pending;
@@ -104,7 +105,9 @@ struct Stream::Impl {
     unsigned groups = 0;
     int serial = 0;
 
-    Impl(Device& d, Planes p) : gpu(d), planes(std::move(p)) {}
+    Impl(Device& d, Planes p, int first) : gpu(d), planes(std::move(p)), firstLayer(first) {
+        require(first == 0 || first == 23);
+    }
     ~Impl() {
         for (const auto& [name, entry] : resident) gpu.drop(entry.id);
     }
@@ -129,6 +132,14 @@ struct Stream::Impl {
             for (auto it = resident.begin(); it != resident.end(); ++it) {
                 if (!it->second.routed || active.contains(it->first)) continue;
                 if (victim == resident.end() || priority(it->second) < priority(victim->second)) victim = it;
+            }
+            // The full model's dense projections and head alone use 2,101.5
+            // MiB. On smaller budgets stream those too, after routed misses.
+            if (victim == resident.end() && firstLayer == 0) {
+                for (auto it = resident.begin(); it != resident.end(); ++it) {
+                    if (it->second.routed) continue;
+                    if (victim == resident.end() || it->second.age < victim->second.age) victim = it;
+                }
             }
             require(victim != resident.end());
             gpu.drop(victim->second.id);
@@ -238,12 +249,26 @@ struct Stream::Impl {
     }
 };
 
-Stream::Stream(Device& d, Planes p) : impl(std::make_unique<Impl>(d, std::move(p))) {}
+Stream::Stream(Device& d, Planes p, int firstLayer)
+    : impl(std::make_unique<Impl>(d, std::move(p), firstLayer)) {}
 Stream::~Stream() = default;
 StreamStats Stream::stats() const { return impl->counters; }
 void Stream::warmIdle(int firstLayer, const std::function<bool()>& inputReady) {
-    require(firstLayer == 23);
+    require(firstLayer == 23 && impl->firstLayer == 23);
     impl->idle(firstLayer, inputReady);
+}
+
+Vec Stream::embedding(uint32_t token) {
+    require(impl->firstLayer == 0 && token < 102400);
+    auto row = impl->plane("model.embed_tokens.weight", 102400, 2048);
+    row.rows = 1;
+    row.offset += token * row.bytes();
+    const auto raw = load(row);
+    impl->counters.readBytes += row.bytes();
+    Vec output;
+    output.reserve(raw.size());
+    for (auto b : raw) output.push_back(std::bit_cast<float>(uint32_t(b) << 16));
+    return output;
 }
 
 Vec Stream::vector(const std::string& name, int length) {
@@ -268,7 +293,7 @@ Vec Stream::linear(const std::string& name, int rows, const Vec& x) {
 }
 
 void Stream::prepare(int layer, const std::vector<int>& ids) {
-    require(impl->pending.empty() && layer >= 23 && layer <= 26 && ids.size() == 6);
+    require(impl->pending.empty() && layer > 0 && layer >= impl->firstLayer && layer <= 26 && ids.size() == 6);
     impl->active.clear();
     std::vector<std::pair<std::string, Plane>> requests;
     for (int id : ids) {

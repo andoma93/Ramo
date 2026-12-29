@@ -27,6 +27,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	team                 *agentTeam
 	placements           placementHistory
 	cluster              *clusterState
 	openCode             *openCodeBridge
@@ -78,6 +79,7 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
+	answer          <-chan []byte // one autonomous prompt per authenticated catalog lease
 	clusterBorrow   bool
 	batch           string
 	promptLinks     *promptLinks // Negotiated only for generation on a trusted catalog lease.

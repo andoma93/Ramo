@@ -119,6 +119,57 @@ void burst(const Planes& planes) {
               << " MiB after a two-group scan (LRU 99 MiB).\n";
 }
 
+void fullModel(Planes planes, int fd) {
+    // The test file has a hole between the first and last embedding rows.
+    constexpr size_t offset = 54 * matrix;
+    constexpr size_t end = offset + 102400ULL * 4096;
+    uint16_t one = 0x3f80, minusTwo = 0xc000;
+    check(pwrite(fd, &one, 2, offset) == 2 && pwrite(fd, &minusTwo, 2, end-2) == 2);
+    planes.emplace("model.embed_tokens.weight", Plane{fd,offset,102400,2048});
+    const std::string dense = "model.layers.0.mlp.gate_proj.weight";
+    planes.emplace(dense, planes.at(prefix(0) + "gate_proj.weight"));
+    for (int id = 0; id < 6; ++id) {
+        for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+            const auto key = "model.layers.1.mlp.experts." + std::to_string(id) + "." + part;
+            planes.emplace(key, planes.at(prefix(id)+part));
+        }
+    }
+    TestDevice d;
+    reject([&]{ Stream bad(d, planes, 1); });
+    {
+        Stream suffix(d, planes);
+        reject([&]{ suffix.embedding(0); });
+        reject([&]{ suffix.prepare(1, {0,1,2,3,4,5}); });
+        check(suffix.stats().readBytes == 0);
+    }
+    {
+        Stream s(d, planes, 0);
+        reject([&]{ s.warmIdle(23, []{ return false; }); });
+        reject([&]{ s.embedding(102400); });
+        reject([&]{ s.embedding(UINT32_MAX); });
+        reject([&]{ s.prepare(0, {0,1,2,3,4,5}); });
+        auto first = s.embedding(0), last = s.embedding(102399);
+        check(first.size() == 2048 && first[0] == 1.f && first.back() == 0.f &&
+              last.size() == 2048 && last[0] == 0.f && last.back() == -2.f);
+        check(s.stats().readBytes == 8192 && d.slots.empty());
+        // All 18 active projections fit only if a dense slot can be reclaimed.
+        check(s.linear(dense, 1408, Vec(2048)).at(0) == 1.f);
+        s.prepare(1, {0,1,2,3,4,5});
+        for (int id = 0; id < 6; ++id) {
+            int k = id*3;
+            for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+                const auto key = "model.layers.1.mlp.experts." + std::to_string(id) + "." + part;
+                const auto& p = planes.at(key);
+                check(s.linear(key, p.rows, Vec(p.cols)).at(0) == ++k);
+            }
+        }
+        check(s.stats().evictions == 1 && s.stats().peakBytes == d.budget());
+        check(ftruncate(fd, end-4) == 0);
+        reject([&]{ s.embedding(102399); });
+    }
+    check(d.slots.empty());
+}
+
 void exercise() {
     auto closeFile = [](FILE* file) { fclose(file); };
     std::unique_ptr<FILE, decltype(closeFile)> f(tmpfile(), closeFile);
@@ -136,6 +187,7 @@ void exercise() {
     }
     burst(planes);
     idleAndPressure(planes);
+    fullModel(planes, fd);
     TestDevice d;
     {
         Stream s(d, planes);

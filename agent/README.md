@@ -291,7 +291,21 @@ The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 f
 
 On a Mac, the provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.
 
-#### Automatic link selection for operation 14
+#### Independent agent tasks in the source preview
+
+[OpenCode and the local batch API](../integrations/opencode/AGENT_TASKS.md) share a queue on the requesting Mac. Independent tasks require the exact `agents-v1` capability in the authenticated `nodeStatusReply.id`, readiness for the selected revision, a named cluster and mutual trust. The discovery version alone never enables this path. An older client can ignore the capability and continue to use phases 0–2.
+
+[Agent frames](agent_protocol.go) reuse the operation 14 header on a fresh 2,048 MiB catalog grant. No secondary prompt link is used. **Token IDs disclose the full task to the provider.** A prompt does not carry paths, weights or instructions for executing tools.
+
+| Phase | Split byte | Field | Request payload | Success payload after byte 1 |
+| --- | --- | --- | --- | --- |
+| 3, open full model | 0 | Prompt length minus one, 0–447 | Empty | Empty |
+| 4, submit once | Reply budget, 1–64 | Prompt length, 1–448 | One little-endian uint32 per prompt token | Empty |
+| 5, collect | 0 | 0 | Empty | Count byte, two big-endian uint64 durations in ns and 64 little-endian uint32 token slots |
+
+Opening verifies the approved files offline. The provider owns the full attention cache and runs until a stop token, the reply budget or cancellation. A zero count is a heartbeat after five seconds. A final response contains 1–64 valid token IDs, time to the first token and total inference time. The requester validates timing and token bounds, decodes locally and closes the grant. Once submission starts, a lost response ends the task without replay.
+
+#### Automatic link selection for split generation
 
 The requester measures approved routes before sending model data. For a 4,096-byte activation it ranks links by the midpoint of median and p95 round-trip time plus the estimated transfer time of the request and reply (4,137 bytes including both frame headers). The primary link carries setup, the final prompt row and every generated token. Other workloads keep their existing selection rules.
 
@@ -306,4 +320,4 @@ A second link can overlap two different prompt rows. Both links need 21 timing s
 
 ### Linux Vulkan provider
 
-A Linux x86-64 desktop with [AMD GPU support](../linux-vulkan/README.md) accepts operation 14 only on an unlimited, mutually trusted 2,048 MiB catalog grant. The local user must have granted the GPU-specific opt-in for the pinned DeepSeek BF16 revision. It starts without an empty Metal worker. Phase 0 returns status 3 for verified Vulkan readiness, preserving 0 for failure, 1 for preparation and 2 for Metal. Older requesters reject the new status. Phase 1 requires model 4, split 23 and fewer than 448 prompt-only positions. Phase 2 keeps the original monotonically increasing position, row and token bounds. Other catalog operations remain unavailable on this provider. The helper receives verified descriptors and no peer-supplied paths. Disabling the model ends the grant.
+A Linux x86-64 desktop with [AMD GPU support](../linux-vulkan/README.md) accepts operation 14 only on an unlimited, mutually trusted 2,048 MiB catalog grant. The local user must have granted the GPU-specific opt-in for the pinned DeepSeek BF16 revision. It starts without an empty Metal worker. Phase 0 returns status 3 for verified Vulkan readiness, preserving 0 for failure, 1 for preparation and 2 for Metal. Older requesters reject the new status. Phase 1 requires model 4, split 23 and fewer than 448 prompt-only positions. Phase 2 keeps the original monotonically increasing position, row and token bounds. For independent tasks, phases 3–5 use the same GPU permission and model 4 with the full 27-layer helper. Other catalog operations remain unavailable on this provider. The helper receives verified descriptors and no peer-supplied paths. Disabling the model ends the grant.

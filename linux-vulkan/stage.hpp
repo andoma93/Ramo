@@ -12,8 +12,8 @@ public:
     virtual void prepare(int layer, const std::vector<int>& ids) = 0;
 };
 
-// One DeepSeek V2 Lite BF16 suffix, ending after layer 26 and the LM head.
-// Input is a 2048-wide BF16 row decoded to float. Stop at capacity.
+// One DeepSeek V2 Lite BF16 sequence ending after layer 26 and the LM head.
+// Layer zero starts from a local embedding. A suffix starts from a hidden row.
 class Stage {
     struct Impl;
     std::unique_ptr<Impl> impl;

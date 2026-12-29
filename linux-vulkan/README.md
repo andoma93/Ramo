@@ -1,6 +1,8 @@
 # DeepSeek on a Mac and an AMD Linux PC
 
-The Mac processes layers 0–22. The Linux PC processes layers 23–26, final normalization and token selection. The first target is a Radeon RX 580 with 8 GB of dedicated memory on Debian 13 amd64. The [experimental RX 580 measurements](../RESULTS.md#experimental-middle-layers-on-a-radeon) used a different placement. Validation of the full 23 + 4 split on this card is pending. Windows and the other model formats do not use this path.
+Ramo supports two ways to run DeepSeek V2 Lite Chat BF16 on a dedicated AMD GPU under Linux. In a split generation, the Mac processes layers 0–22 and the PC processes layers 23–26, final normalization and token selection. For an independent [agent task](#independent-agent-tasks), the PC runs all 27 layers while the Mac can work on a different request.
+
+The first target is a Radeon RX 580 with 8 GB of dedicated memory on Debian 13 amd64. The [experimental RX 580 measurements](../RESULTS.md#experimental-middle-layers-on-a-radeon) used a different placement. Validation of the full 23 + 4 split on this card is pending. Windows and the other model formats do not use this path.
 
 ## Install on the PC
 
@@ -20,7 +22,15 @@ The Mac processes layers 0–22. The Linux PC processes layers 23–26, final no
 
 If the setup card is missing, verify the Linux app version and saved identity. If the GPU is unavailable, run `/opt/ramo/_internal/ramo-vulkan --probe` on Debian as your desktop user. It must print `RAMO_VULKAN_OK`. On the Ramo image, **Ramo Hardware Check** shows which GPU the [Mesa RADV driver](https://docs.mesa3d.org/drivers/radv.html) can see. Check access to the render device, AMD firmware, Vulkan 1.1 and VK_EXT_memory_budget. Ramo rejects integrated graphics, software devices and cards without sufficient available memory for this workload. RAM sharing remains independent.
 
-## What happens during generation
+## Independent agent tasks
+
+The 0.39.0 package supports split generation. For independent tasks, both computers need a build with agent support, mutual trust and the verified model. The Linux operator must have enabled DeepSeek and GPU use. The requester sends **the tokenized prompt** to the selected computer over the authenticated session. Token IDs can reveal the original text. Send only tasks whose content you can share with that computer.
+
+The Linux agent starts a fresh local helper in `--agent-model` mode. It feeds the prompt and subsequent generated token IDs through pipes. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.
+
+Each token starts with a single 4 KiB embedding read. Layer zero has a dense feed-forward block. Layers 1–26 select six routed experts per layer and include the shared branch. All weights come from the same four verified read-only files. The helper loads projections on demand and keeps a private attention cache. The GPU weight budget is still at most 5 GiB. If the dense matrices and output head (2,101.5 MiB) do not fit alongside the active experts, the full-model worker can evict and reload dense matrices. SSD bandwidth and cache misses can dominate the runtime. No command, tool or local file path is accepted from the requester.
+
+## What happens during split generation
 
 - Both computers read their own checkpoint. The provider receives a 4 KiB BF16 activation per position over the existing authenticated channel. Intermediate values can reveal information about the prompt. The provider returns a token ID or the prompt-only marker. The PC never accepts a path, shader, download address or executable from the requester.
 - The local helper accepts only four verified read-only shard descriptors and a bounded binary protocol. It checks the exact pinned safetensors headers, tensor shapes and offsets. It runs under the desktop user as a supervised subprocess. Its Linux permissions differ from the macOS app sandbox.
@@ -39,6 +49,20 @@ sh linux-vulkan/build.sh dist test
 ```
 
 For a normal build including on a real GPU, use `sh linux-vulkan/build.sh dist` without `test`. The output must reside next to the Linux agent. The software test executable is temporary and never packaged. On a PC with hardware acceleration, run the production probe. The [desktop build](../desktop/README.md#package-and-verify) packages the helper.
+
+### Verify an independent agent
+
+With Python 3.11 or later and the complete local checkpoint, set `RAMO_TEST_DEEPSEEK` to the directory containing the four safetensors files and metadata. The [offline verifier](verify-agent.py) hashes the catalog files before passing their open descriptors to the helper. It checks every prompt-only marker and feeds each generated prediction back into the model. Start with the short public prompt. Omit `--case 0` to check all three prompts against the Metal reference.
+
+```sh
+python3 -IB linux-vulkan/verify-agent.py --helper dist/ramo-vulkan --checkpoint "$RAMO_TEST_DEEPSEEK" --case 0
+```
+
+In the isolated software test environment, exporting `RAMO_TEST_DEEPSEEK` before `sh linux-vulkan/build.sh dist test` enables all three full-model cases on Mesa. The default tests require no model. Timings from this verifier start after initialization, exclude network and verification, and measure only the selected machine.
+
+On Debian amd64 with Mesa llvmpipe and a 768 MiB weight cache, the full model matched all 58 prompt-only markers and all 24 greedy token IDs across three public prompts. This checks local generation from token IDs. Performance on a physical RX 580 and the time to finish a distributed batch require separate measurements.
+
+### Verify a split generation
 
 The offline reference comparison on an M5 used the same pinned checkpoint for Metal and an isolated x86-64 Linux worker with Mesa software Vulkan. The three public prompts produced 15, 36 and 31 input rows, including eight predictions per case. All 82 replies matched, including 24 greedy token IDs. This compares the same input rows and does not establish parity on all prompts or on a physical RX 580. A separate Linux TLS loopback run used a test-only software worker, checked 12 replies and revoked the model. A physical RX 580 run with this complete stage, subgroup path and measured Ethernet link remains open.
 

@@ -24,7 +24,7 @@ template<class F> void reject(F attempt) {
 struct Fixture : ramo::Weights {
     enum class Mode { Route, Attention, Short, Nan, Overflow, FailLoad };
     Mode mode = Mode::Route;
-    int rowsSeen = 0, queries = 0, predictions = 0, routed = 0, shared = 0;
+    int rowsSeen = 0, queries = 0, predictions = 0, routed = 0, shared = 0, dense = 0;
     std::vector<int> scheduled;
     Vec context;
 
@@ -70,6 +70,17 @@ struct Fixture : ramo::Weights {
         } else if (name.ends_with(".self_attn.o_proj.weight")) {
             expect(rows == 2048 && x.size() == 2048);
             context = x;
+        } else if (name.starts_with("model.layers.0.mlp.")) {
+            if (name == "model.layers.0.mlp.down_proj.weight") {
+                expect(rows == 2048 && x.size() == 10944 && x[0] == 1.4609375f);
+                ++dense;
+                y[0] = 4.f;
+            } else {
+                expect(name == "model.layers.0.mlp.gate_proj.weight" ||
+                       name == "model.layers.0.mlp.up_proj.weight");
+                expect(rows == 10944 && x.size() == 2048);
+                y[0] = name.ends_with("gate_proj.weight") ? 1.f : 2.f;
+            }
         } else if (name.ends_with(".mlp.gate.weight")) {
             expect(rows == 64 && x.size() == 2048);
             if (mode != Mode::Route)
@@ -77,7 +88,9 @@ struct Fixture : ramo::Weights {
         } else if (name == "lm_head.weight") {
             expect(rows == 102400 && x.size() == 2048);
             ++predictions;
-            if (mode == Mode::Route) {
+            if (dense) {
+                expect(x[0] > 0.f && x[1] == 0.f);
+            } else if (mode == Mode::Route) {
                 // Six experts weighted by 1/64, plus the shared branch.
                 // RMSNorm of ones with x[4] = 7 and x[9] = 3.
                 expect(x[0] == 0.98828125f && x[4] == 6.90625f && x[9] == 2.953125f);
@@ -121,6 +134,21 @@ void routing() {
     reject([&] { stage.step(Vec(2048)); });
 }
 
+void fullModel() {
+    Fixture weights;
+    Stage model(weights, 0, 2, 1);
+    expect(model.step(Vec(2048)) == UINT32_MAX);
+    expect(weights.dense == 1 && weights.scheduled.size() == 25 && weights.predictions == 0);
+    expect(model.step(Vec(2048)) == 42);
+    expect(weights.dense == 2 && weights.rowsSeen == 54 && weights.predictions == 1);
+    expect(weights.routed == 51*6 && weights.shared == 51);
+    for (int i = 0; i < 26; ++i) {
+        if (i < 25) expect(weights.scheduled.at(i) == i+1);
+        expect(weights.scheduled.at(i+25) == i+1);
+    }
+    reject([&] { model.step(Vec(2048)); });
+}
+
 void attention(int count, float first, float second, float last) {
     Fixture weights;
     weights.mode = Fixture::Mode::Attention;
@@ -139,7 +167,7 @@ void attention(int count, float first, float second, float last) {
 
 void guards() {
     Fixture weights;
-    reject([&] { Stage stage(weights, 0, 1, 0); });
+    reject([&] { Stage stage(weights, -1, 1, 0); });
     reject([&] { Stage stage(weights, 27, 1, 0); });
     reject([&] { Stage stage(weights, 1, 0, 0); });
     reject([&] { Stage stage(weights, 1, 513, 0); });
@@ -162,6 +190,7 @@ void guards() {
 
 int main() {
     routing();
+    fullModel();
     // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
     attention(4, 1.f, 0.94921875f, -0.65234375f);
     attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);
@@ -171,5 +200,5 @@ int main() {
     expect(suffix.step(Vec(2048)) == UINT32_MAX && suffix.step(Vec(2048)) == 42);
     expect(weights.scheduled == std::vector<int>({25, 25, 26}));
     guards();
-    std::cout << "DeepSeek suffix, routing, prompt KV, YaRN and bounds passed\n";
+    std::cout << "DeepSeek full model, suffix, routing, prompt KV, YaRN and bounds passed\n";
 }

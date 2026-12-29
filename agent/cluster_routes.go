@@ -22,6 +22,7 @@ type clusterRoute struct {
 	clusterAdvert
 	pin, peer string
 	legacy    bool
+	agents    bool
 	observed  time.Time
 	latency   time.Duration // authenticated status exchange, without TLS setup
 }
@@ -35,7 +36,7 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	}
 	osName, _ := systemRelease()
 	info := &clusterAdvert{Name: a.cluster.NodeName, OS: osName, MiB: a.riskLimitLocked(), GPU: validExpertHelper(a.expert) || a.vulkanReadyLocked()}
-	if a.stopGeneration != nil || a.in != nil || a.pressureSamples != 0 || a.remoteRestartReadyLocked() {
+	if a.stopGeneration != nil || a.team.busy() || a.in != nil || a.pressureSamples != 0 || a.remoteRestartReadyLocked() {
 		info.MiB = 0
 	}
 	if a.catalog != nil && info.GPU {
@@ -53,7 +54,11 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 			}
 		}
 	}
-	return &packet{Op: "nodeStatusReply", Run: a.run, Node: info}
+	out := &packet{Op: "nodeStatusReply", Run: a.run, Node: info}
+	if info.Ready != 0 {
+		out.Id = agentCapability
+	}
+	return out
 }
 func modernNode(app string) bool {
 	var major, minor, patch int
@@ -141,6 +146,7 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 				continue
 			}
 			device.clusterAdvert = *answer.Node
+			device.agents = answer.Id == agentCapability
 		}
 		found = device
 		break
@@ -171,6 +177,10 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 	a.changed()
 }
 func (a *agent) clusterTargetsLocked(model byte) []clusterRoute {
+	return a.targetsLocked(model, nil)
+}
+
+func (a *agent) targetsLocked(model byte, reserved map[string]time.Time) []clusterRoute {
 	s := a.cluster
 	if s == nil || s.invalid || !a.browse || !a.settingsReadyLocked() {
 		return nil
@@ -188,8 +198,13 @@ func (a *agent) clusterTargetsLocked(model byte) []clusterRoute {
 				if r.OS != "macOS" && !(r.OS == "Linux" && model == vulkanModelCode) {
 					continue
 				}
-			} else if !r.GPU || r.MiB < largeBudgetMiB || r.Models&(1<<model) == 0 {
+			} else if !r.GPU || r.Models&(1<<model) == 0 {
 				continue
+			} else if r.MiB < largeBudgetMiB {
+				released, ok := reserved[pin]
+				if !ok || r.MiB != 0 || !released.IsZero() && r.observed.After(released) {
+					continue
+				}
 			}
 		} else if r.MiB == 0 && !r.legacy {
 			continue
@@ -246,7 +261,7 @@ func planBorrow(nodes []clusterRoute, need, slots int) []borrowPart {
 	return nil
 }
 func (a *agent) borrowClusterLocked(c command) {
-	if c.ClusterID != a.cluster.ActiveID || a.connecting != nil || a.stopGeneration != nil {
+	if c.ClusterID != a.cluster.ActiveID || a.connecting != nil || a.stopGeneration != nil || a.team.busy() {
 		a.notice = "Check your selected cluster and current sessions."
 		return
 	}

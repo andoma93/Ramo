@@ -101,7 +101,7 @@ func (a *agent) supportsExpertsLocked(work string, mib int) bool {
 }
 
 // An approved Vulkan lease starts without a worker. It may attach only
-// to prepare a checkpoint or start the fixed suffix. The first step
+// to prepare a checkpoint or start a fixed suffix or full model. Each step
 // requires a successfully initialized worker and an exact bank match.
 func (s *session) pendingVulkan() bool {
 	return s.vulkan && s.Workload == "catalog" && s.catalogApproved && s.Trusted && s.Unlimited &&
@@ -117,6 +117,10 @@ func (s *session) validVulkanOperation(body []byte) bool {
 		return s.pendingVulkan()
 	case 1:
 		return s.pendingVulkan() && body[23] == vulkanSplit
+	case agentInit:
+		return s.pendingVulkan() && body[23] == 0
+	case agentSubmit, agentCollect:
+		return s.compute != nil && s.bank.largeCode == vulkanModelCode && s.bank.largeSplit == 0
 	case 2:
 		return s.compute != nil && body[23] == vulkanSplit
 	}

@@ -19,11 +19,23 @@
       "tools": {
         "*": false
       },
-      "description": "Short text answers from two trusted Macs",
+      "description": "Short text answers from Ramo",
       "model": "ramo/deepseek-v2-lite-chat-bf16"
     },
     "summary": {
       "disable": true
+    },
+    "ramo-team": {
+      "mode": "primary",
+      "prompt": "Answer concisely. Use only the conversation. Never use tools.",
+      "permission": {
+        "*": "deny"
+      },
+      "tools": {
+        "*": false
+      },
+      "description": "Two independent perspectives, combined on this Mac. Trusted cluster members can read the prompt.",
+      "model": "ramo/team-deepseek-v2-lite-chat-bf16"
     }
   },
   "provider": {
@@ -47,6 +59,24 @@
         },
         "qwen3-30b-a3b-instruct-2507-8bit": {
           "name": "Qwen3 30B A3B Instruct 8-bit · Ramo",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 512,
+            "output": 64
+          }
+        },
+        "team-deepseek-v2-lite-chat-bf16": {
+          "name": "DeepSeek V2 Lite Chat BF16 · Ramo Team",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 512,
+            "output": 64
+          }
+        },
+        "team-qwen3-30b-a3b-instruct-2507-8bit": {
+          "name": "Qwen3 30B A3B Instruct 8-bit · Ramo Team",
           "tool_call": false,
           "reasoning": false,
           "limit": {

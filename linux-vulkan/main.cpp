@@ -61,12 +61,12 @@ std::unique_ptr<ramo::Device> testedDevice() {
     require(y == ramo::Vec{3072.f,-1024.f,1.f});
     return gpu;
 }
-void run() {
+void run(int first) {
     uint32_t n;
     std::array<uint8_t, 7> config{};
     require(readExact(&n, 4) && (n == 5 || n == 7) && readExact(config.data(), n));
     const int limit = config[3] + 256*config[4], skip = config[5] + 256*config[6];
-    require(config[0] == 4 && config[1] == 23 && config[2] == 27 && limit == 512 &&
+    require(config[0] == 4 && config[1] == first && config[2] == 27 && limit == 512 &&
             (n == 5 || (skip > 0 && skip < 448)));
     // Validate inherited descriptors before the Vulkan loader opens anything.
     auto planes = ramo::checkpoint();
@@ -74,13 +74,13 @@ void run() {
     int channel = dup(STDOUT_FILENO);
     require(channel >= 0 && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0);
     auto gpu = testedDevice();
-    ramo::Stream weights(*gpu, std::move(planes));
-    ramo::Stage stage(weights, 23, limit, skip);
+    ramo::Stream weights(*gpu, std::move(planes), first);
+    ramo::Stage stage(weights, first, limit, skip);
     reply(channel, 0, true);
     std::array<uint16_t, 2048> row;
     int position = 0;
     for (;;) {
-        if (position < skip + 64) {
+        if (first == 23 && position < skip + 64) {
             weights.warmIdle(23, []{
                 pollfd input{STDIN_FILENO, POLLIN, 0};
                 // HUP, invalid descriptors and errors also end warm-up.
@@ -88,12 +88,19 @@ void run() {
             });
         }
         if (!readExact(&n, 4)) break;
-        require(position++ < skip + 64 && n == 4096 && readExact(row.data(), n));
+        require(position++ < skip + 64);
         ramo::Vec x;
-        x.reserve(row.size());
-        for (auto v : row) {
-            require((v & 0x7f80) != 0x7f80);
-            x.push_back(std::bit_cast<float>(uint32_t(v) << 16));
+        if (first == 0) {
+            uint32_t token;
+            require(n == sizeof(token) && readExact(&token, n));
+            x = weights.embedding(token);
+        } else {
+            require(n == 4096 && readExact(row.data(), n));
+            x.reserve(row.size());
+            for (auto v : row) {
+                require((v & 0x7f80) != 0x7f80);
+                x.push_back(std::bit_cast<float>(uint32_t(v) << 16));
+            }
         }
         reply(channel, stage.step(x));
 #ifdef RAMO_SOFTWARE_TEST
@@ -116,7 +123,9 @@ int main(int argc, char** argv) {
             std::puts("RAMO_VULKAN_OK");
 #endif
         } else if (!std::strcmp(argv[1], "--large-stage")) {
-            run();
+            run(23);
+        } else if (!std::strcmp(argv[1], "--agent-model")) {
+            run(0);
         } else return 2;
         return 0;
     } catch (...) {

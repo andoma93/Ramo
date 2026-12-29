@@ -25,8 +25,9 @@ class Stream final : public Weights {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
-    Stream(Device& device, Planes planes);
+    Stream(Device& device, Planes planes, int firstLayer = 23);
     ~Stream();
+    Vec embedding(uint32_t token);
     Vec vector(const std::string& name, int length) override;
     Vec linear(const std::string& name, int rows, const Vec& x) override;
     void prepare(int layer, const std::vector<int>& ids) override;
