@@ -1,8 +1,8 @@
-# Cluster models · 0.37.0 desktop preview
+# Cluster models · 0.38.0 desktop preview
 
 ## Use a Linux PC for DeepSeek
 
-With Ramo 0.37 on both computers, the requester can be an Apple silicon Mac and the provider a [Linux PC with a supported dedicated AMD GPU](linux-vulkan/README.md). Select DeepSeek V2 Lite Chat BF16 on both. The Mac runs 23 layers. The PC runs the final four layers and the output head with a separate 2 GiB RAM limit and up to 5 GiB of GPU weight storage. The PC streams missing projections from local files and retains them within a grant. The 8-bit Qwen path below still requires two Macs.
+With Ramo 0.38 on both computers, the requester can be an Apple silicon Mac and the provider a [Linux PC with a supported dedicated AMD GPU](linux-vulkan/README.md). Select DeepSeek V2 Lite Chat BF16 on both. The Mac runs 23 layers. The PC runs the final four layers and the output head with a separate 2 GiB RAM limit and up to 5 GiB of GPU weight storage. The PC streams missing projections from local files and retains them within a grant. The 8-bit Qwen path below still requires two Macs.
 
 ## Ask a question on two Macs
 
@@ -13,15 +13,19 @@ The app can run one model across two Apple silicon Macs with macOS 15 or later. 
 | [Qwen3 30B A3B Instruct 2507, 8-bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit/tree/cc56d334b04419b9178729f2ced9e4003f18073b) | 30.2 GiB | 48 | `qwen3-30b-a3b-instruct-2507-8bit` |
 | [DeepSeek V2 Lite Chat, BF16](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/tree/85864749cd611b4353ce1decdb286193298f64c7) | 29.3 GiB | 27 | `deepseek-v2-lite-chat-bf16` |
 
-1. Install Ramo 0.37.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
+1. Install Ramo 0.38.0 on both Macs. [Set up a cluster](RESOURCES.md#create-a-cluster) on the requesting Mac. A provider needs at least **2 GiB** of available sharing capacity.
 2. On each Mac open **Settings → Cluster models** and choose the same model. **Set up…** downloads missing files when you confirm. **On this Mac** only means the expected files and sizes are present. Choose **Enable… → Enable & verify** to verify them before use. Keep an additional 5 GiB free. For an external checkpoint, open the model’s options, enable it, then import the folder. Ramo checks its content and keeps a private copy.
-3. Choose **Ask a question** on the home screen or **Ask** next to the model. Select the intended Mac, enter a short question and choose **Ask**. **Stop** ends the run. Open **Details** after generation to see the layer split and timing.
+3. Choose **Ask a question** on the home screen or **Ask** next to the model. Enter a short question and choose **Ask**. **Stop** ends the run. Open **Details** after generation to see the layer split and timing.
 
 No Python environment, SDK switch or central server is needed for this path. Model permission is saved for the selected revision. An enabled model can be prepared on demand. A trusted computer cannot enable a new model for you. Downloads are direct from Hugging Face. Check the upstream model terms before enabling. Ramo includes no model weights or upstream Python code.
 
+### Automatic routing
+
+You can have several compatible computers online. The app and OpenCode stay within the active selection and prefer a member with the model files present, then one with more available capacity. Ramo verifies the checkpoint before inference. It can try another eligible member if setup fails before processing the prompt. After that, a disconnect ends the request. Submit the question again to start fresh. This version uses one remote provider per answer. A group can contain more members than a particular model can use.
+
 ### Connections
 
-On a new installation Ramo browses eligible local networks. Review the selection on both Macs. Your saved choices take priority when you reopen the app. A trusted computer still needs an enabled model and an active offer.
+On a new installation Ramo browses eligible local networks. Review the selection on both Macs. Your saved choices take priority when you reopen the app. A trusted computer still needs an enabled model and enough free memory.
 
 Ramo measures latency and transfer rate on verified routes. When two different links are competitive and there are enough prompt rows to recover connection setup costs, both can carry distinct positions in parallel. The remote Mac processes them in sequence to preserve attention state. Later reply tokens depend on each previous result and use the preferred link. With a much slower backup, an older peer or a short prompt, a single link can be faster. **Details** shows which paths were used.
 
@@ -31,7 +35,7 @@ Ramo verifies the peer over TLS, compares live routes and divides consecutive la
 
 The requester tokenizes the question and computes the earlier layers. [OpenCode](integrations/opencode/README.md) can also send a short text conversation. The provider computes the remaining layers and returns a token ID. Both keep their own attention cache, prioritize dense weights and reuse selected experts when space permits. While reading the prompt, the requester can process one position ahead of the provider. The provider skips output projection for intermediate prompt positions. Generating the next reply token depends on the preceding result.
 
-One 4 KiB intermediate row goes to the provider per position. **Treat these values as sensitive.** They can reveal prompt information. Raw question text, weights, file paths and tokenizer templates stay off the peer link. Quitting, revoking trust, stopping sharing or disabling the model interrupts the session. A new question starts with fresh context.
+One 4 KiB intermediate row goes to the provider per position. **Treat these values as sensitive.** They can reveal prompt information. Raw question text, weights, file paths and tokenizer templates stay off the peer link. Quitting, revoking trust, disconnecting the selected network or disabling the model interrupts the session. A new question starts with fresh context.
 
 This capacity preview supports greedy generation, up to 448 input tokens including formatting and 64 reply tokens. It does not guarantee a speedup over a smaller local model. Time to first token includes preparation and setup. The later rate counts generated tokens after the first. Disk speed, cache pressure and the link all affect the result.
 
@@ -50,7 +54,7 @@ The [embedded catalog](agent/modelstore/manifest.json) pins repositories, revisi
 
 ### Set up 4-bit expert experiments
 
-1. Build the [Mac app](README.md#mac-app) from this source on Apple silicon with macOS 15 or later. Run only one copy per computer. Follow [the pairing instructions](sdk/README.md#use-one-computer-identity). On the provider, trust the requester, select the network and enable **Offer memory** with at least 384 MiB. On the requester enable **Browse nearby** and **SDK & benchmarks**. Select one link with only the intended provider visible for this example.
+1. Build the [Mac app](README.md#mac-app) from this source on Apple silicon with macOS 15 or later. Run only one copy per computer. Follow [the pairing instructions](sdk/README.md#use-one-computer-identity). On the provider, trust the requester, select the network and check that at least 384 MiB is available. On the requester enable **SDK & benchmarks**. Select one link with only the intended provider visible for this example.
 2. On each Mac open **Cluster models…** and enable **one** model. Review the size and access before confirming. This grants permission for that exact revision to the integrated SDK and trusted computers. It persists across launches. Computer trust alone cannot enable a download.
 3. If you have the exact checkpoint, choose **Import…** and select its local folder. This makes an independent, verified private copy. The source remains untouched. Use regular files without links. A failed import has no network fallback. Otherwise use **Prepare now** or let the first catalog request start preparation on both computers. Leave room for missing files plus 5 GiB free.
 

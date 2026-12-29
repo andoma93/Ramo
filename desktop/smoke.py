@@ -4,6 +4,7 @@ import sys
 from tkinter import messagebox, ttk
 
 from engine import binaries
+from groups import ClusterEditor
 
 
 def run(root, desktop):
@@ -68,7 +69,7 @@ def run(root, desktop):
     check(not stub.commands and not app.radeon.box.winfo_manager())
     check(app.tabs.tab(1, "state") == app.tabs.tab(2, "state") == "hidden")
     check(not app.options.winfo_manager() and not app.manual.winfo_manager())
-    app.offer_button.invoke()
+    app.edit_settings.invoke()
     check(app.tabs.select() == app.tabs.tabs()[4] and not stub.commands)
     app.tabs.select(0)
     check(app.add_local.instate(["disabled"]))
@@ -80,14 +81,8 @@ def run(root, desktop):
     check(not app.checked)
     check("unavailable" in app.preference_hint.cget("text"))
     check("8 GiB" in app.hardware.cget("text"))
-    check("High risk" in app.sharing.risk.cget("text"))
-    check("Host reserve 1024" in app.sharing.details.cget("text"))
-    app.sharing.suggest.invoke()
-    check(app.limit.get() == "716" and "Moderate risk" in app.sharing.risk.cget("text"))
-    app.sharing.slider.set(200)
-    check(app.limit.get() == "200" and "Low risk" in app.sharing.risk.cget("text"))
-    app.limit.set("1024")
-    check(app.sharing.slider.get() == 1024)
+    check(app.groups.risk.instate(["disabled"]) and app.groups.new.instate(["disabled"]))
+    check("Host reserve 1,024" in app.capacity_note.cget("text"))
     app.show_cluster()
     cluster = app.cluster
     app.show_cluster()
@@ -105,8 +100,6 @@ def run(root, desktop):
     check(not diagnostics.routes.get_children())
     app.links.selection_set("demo")
     app.toggle()
-    app.browse.set(True)
-    app.offer.set(True)
     app.configure()
     check(stub.commands[-1] == dict(op="configure", configID=1, saveSettings=True, browse=True, offer=True,
                                     limit=1024, links=["demo"]))
@@ -125,7 +118,7 @@ def run(root, desktop):
     app.render(state)
     check(not app.awaiting and all(c.instate(["!disabled"]) for c in app.settings))
     check(app.request_button.instate(["disabled"]) and app.peers.set("peer", "Ramo") == "—")
-    check(app.offer_button.cget("text") == "Turn off offering…")
+    check("1,024 MiB available" in app.capacity.cget("text"))
     app.manual_button.invoke()
     check(app.options.winfo_manager() and app.manual.winfo_manager())
     check(app.move.instate(["disabled"]))
@@ -194,7 +187,7 @@ def run(root, desktop):
     check(len(stub.commands) == 5)
     state["persistent"] = True
     app.render(dict(state, incoming=dict(state["incoming"], caller="temporary")))
-    check("Offer memory" in app.preference_hint.cget("text"))
+    check("automatic sharing" in app.preference_hint.cget("text"))
     check(action(app.pages[1], "Save limits…").instate(["disabled"]))
     check(action(app.pages[1], "Trust computer…").instate(["disabled"]))
     check(action(app.pages[1], "Allow once").instate(["!disabled"]))
@@ -269,7 +262,7 @@ def run(root, desktop):
         app.render(dict(state, sdkEnabled=True, sdkActive=True))
         check(app.sdk_status.cget("text") == "On")
         app.render(dict(state, sdkEnabled=True, browse=False))
-        check("Browse nearby is off" in app.sdk_status.cget("text"))
+        check("Disconnected" in app.sdk_status.cget("text"))
         app.sdk.invoke()
         check(stub.commands[-1] == dict(op="setSDK", fingerprint=state["fingerprint"], sdkEnabled=False))
     finally:
@@ -414,22 +407,101 @@ def run(root, desktop):
     check(stub.commands[-1] == pending)
     check(action(app.pages[2], "Confirm and request").instate(["!disabled"]))
     app.render(state)
+    # Automatic sharing and cluster actions use the same guard as one-off requests.
+    second = "ed12" * 16
+    group = dict(id="1" * 32, name="Office", members=[device, second])
+    profile = dict(nodeName="Desk", risk="medium-high", capacityMiB=768, activeID=group["id"],
+                   managed=True, groups=[group], nodes=[
+                       dict(fingerprint=device, name="Studio", online=True, capacityMiB=96, gpu=True, os="Linux"),
+                       dict(fingerprint=second, name="Laptop", online=False, capacityMiB=0)])
+    managed = dict(state, cluster=profile, limit=768, known=[
+        dict(fingerprint=k, blocked=False, access=dict(trusted=True)) for k in group["members"]])
+    app.render(managed)
+    panel = app.groups
+    check(app.pair_more.winfo_manager() and not app.nearby.winfo_manager())
+    app.pair_more.invoke()
+    check(app.nearby.winfo_manager())
+    check(panel.choice.get() == "Office" and app.alias.cget("text") == "Desk")
+    check(panel.risk.get() == "Medium-high" and panel.risk.instate(["readonly", "!disabled"]))
+    check("Studio" in panel.info.cget("text") and "Offline" in panel.info.cget("text"))
+    check(app.known.set(device, "Computer") == "Studio" and "768 MiB" in app.capacity.cget("text"))
+    check(not any(w.cget("text") == "Offer memory" for w in widgets(root)
+                  if isinstance(w, (ttk.Checkbutton, ttk.Button))))
+    app.links.selection_set("demo")
+    app.toggle()
+    app.render(dict(managed, limit=256, cluster=dict(profile, capacityMiB=256)))
+    check(not app.checked and "256 MiB" in app.capacity.cget("text"))
+    app.toggle()
+    panel.risk.current(0)
+    panel.set_risk()
+    check(stub.commands[-1] == dict(op="setRisk", risk="low"))
+    panel.choice.current(0)
+    panel.select()
+    check(stub.commands[-1] == dict(op="selectCluster", clusterID=""))
+    app.render(managed)
+    for existing in (None, group):
+        editor = ClusterEditor.__new__(ClusterEditor)
+        editor.app, editor.group, editor.owner = app, existing, managed["fingerprint"]
+        body = ttk.Frame(root)
+        editor.body(body)
+        if not existing:
+            editor.name.insert(0, "Office")
+            editor.list.selection_set(0, "end")
+        editor.show_identity(None)
+        check(editor.validate())
+        check(stub.commands[-1] == dict(op="saveCluster", clusterID=group["id"] if existing else "",
+                                         clusterName="Office", members=sorted(group["members"])))
+        body.destroy()
+    panel.amount.set("64")
+    panel.borrow.invoke()
+    check(stub.commands[-1] == dict(op="borrowCluster", clusterID=group["id"], mib=64))
+    loan = dict(session, state="active", clusterBorrow=True, known=True, trusted=True, unlimited=True,
+                workload="", mib=32)
+    other_loan = dict(loan, id="three", fingerprint=second)
+    count = len(stub.commands)
+    app.render(dict(managed, outgoings=[loan, dict(other_loan, state="waiting")]))
+    check(len(stub.commands) == count)
+    app.render(dict(managed, outgoings=[loan, other_loan]))
+    app.render(dict(managed, outgoings=[loan, dict(other_loan, state="testing")]))
+    app.render(dict(managed, outgoings=[dict(loan, result="32 MiB verified", progress=100), other_loan]))
+    check(stub.commands[count:] == [dict(op="test", id="one"), dict(op="test", id="three")])
+    check(any("Verified" in w.cget("text") for w in widgets(app.live) if isinstance(w, ttk.Label)))
+    check(len(app.live.winfo_children()) == 2 and panel.borrow.instate(["disabled"]))
+    action(app.live, "Stop").invoke()
+    check(stub.commands[-1] == dict(op="close", id=session["id"]))
+    app.render(managed)
+    app.peers.selection_set("peer")
+    app.update_request()
+    app.request_button.invoke()
+    check(stub.commands[-1]["op"] == "request" and stub.commands[-1]["mib"] == 1
+          and stub.commands[-1]["seconds"] == 60 and "unlimited" not in stub.commands[-1])
+    app.alert_id = "two"
+    pending = dict(managed, incoming=dict(session, id="two", state="pending", fingerprint="ab90" * 16),
+                   cluster=dict(profile, capacityMiB=0))
+    app.render(pending)
+    review = next(w for w in widgets(app.pages[1]) if isinstance(w, ttk.Checkbutton))
+    review.invoke()
+    app.render(dict(pending, limit=8))
+    check(review.winfo_exists() and review.instate(["selected"]) and app.incoming.amount is None)
+    action(app.pages[1], "Allow once").invoke()
+    check(stub.commands[-1] == dict(op="allow", id="two", mib=8, seconds=60))
+    app.render(managed)
     stub.check = lambda grant=0: "Locked"
     check(not app.send(dict(op="test", id="one")))
     check(stub.commands[-1] == dict(op="reset", configID=2))
     check(not cluster.sessions.get_children() and "Waiting" in cluster.connections.cget("text"))
-    check(not app.offer.get() and not app.browse.get() and not app.checked)
+    check(app.groups.rename.instate(["disabled"]) and not app.checked)
     stub.check = lambda grant=0: ""
     check(app.check())
     # A queued pre-lock snapshot cannot enable offers after the guard clears.
     app.render(dict(state, incoming=None, outgoing=None))
-    check(app.awaiting == "reset" and not app.offer.get() and not app.checked)
+    check(app.awaiting == "reset" and not app.checked and app.groups.borrow.instate(["disabled"]))
     check(not app.send(dict(op="test", id="one")))
     off = dict(state, configID=2, incoming=None, outgoing=None, browse=False, offer=False,
                links=[dict(state["links"][0], enabled=False, port=0)])
     app.render(off)
     app.render(state)
-    check(not app.awaiting and not app.offer.get() and not app.checked)
+    check(not app.awaiting and not app.checked and app.groups.borrow.instate(["disabled"]))
     check(app.tabs.tab(1, "text") == "Pending")
     check(app.tabs.tab(1, "state") == app.tabs.tab(2, "state") == "hidden")
     check(not app.review.winfo_manager())
@@ -446,10 +518,9 @@ def run(root, desktop):
     stub.send = broken
     app.links.selection_set("demo")
     app.toggle()
-    app.offer.set(True)
     app.configure()
     app.render(dict(state, configID=4))
-    check(app.ended and stub.closed and not app.offer.get())
+    check(app.ended and stub.closed and not app.checked and app.groups.borrow.instate(["disabled"]))
     check(cluster.connections.cget("text") == "Agent stopped" and not cluster.sessions.get_children())
     cluster.destroy()
     check(all(c.instate(["disabled"]) for c in app.settings))

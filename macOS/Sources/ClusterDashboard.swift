@@ -268,7 +268,8 @@ struct ClusterDashboard: View {
 
     private func connectionRow(_ connection: ClusterReport.Connection) -> some View {
         let session = connection.session
-        let name = connection.sharing ? "Requester · \(session.fingerprint.prefix(8))" : model.providerName(session)
+        let requester = model.node(session.fingerprint)?.title ?? "Requester"
+        let name = connection.sharing ? "\(requester) · \(session.fingerprint.prefix(8))" : model.providerName(session)
         let timing = session.noTimeLimit ? "No time limit" : "\(session.remaining) sec left"
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {

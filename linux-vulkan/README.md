@@ -4,18 +4,18 @@ The Mac processes layers 0–22. The Linux PC processes layers 23–26, final no
 
 ## Install on the PC
 
-1. Close Ramo. Download [ramo_0.37.0_amd64.deb](https://github.com/andoma93/Ramo/releases/download/v0.37.0/ramo_0.37.0_amd64.deb) and [SHA256SUMS](https://github.com/andoma93/Ramo/releases/download/v0.37.0/SHA256SUMS) from the same release. In their directory, check the package and install it. This updates the copy on the Ramo Debian desktop image. No new USB or OS installation is needed.
+1. Close Ramo. Download [ramo_0.38.0_amd64.deb](https://github.com/andoma93/Ramo/releases/download/v0.38.0/ramo_0.38.0_amd64.deb) and [SHA256SUMS](https://github.com/andoma93/Ramo/releases/download/v0.38.0/SHA256SUMS) from the same release. In their directory, check the package and install it. This updates the copy on the Ramo Debian desktop image. No new USB or OS installation is needed.
 
    ```sh
    sha256sum --check --ignore-missing SHA256SUMS
-   sudo apt install ./ramo_0.37.0_amd64.deb
+   sudo apt install ./ramo_0.38.0_amd64.deb
    ```
 
    Check that the package itself is listed as OK. The checksum detects corruption. The Linux package is distributed through GitHub Releases and does not use Sparkle.
 
 2. Open **Ramo → Settings → DeepSeek V2 Lite · AMD GPU** in an unlocked graphical session. Use your normal account with a working Secret Service keyring. Choose **Set up…**. This saves permission for the pinned model and GPU. A full local copy needs 29.3 GiB plus 5 GiB free. Use the SSD for the home directory. Ramo checks each file against the [catalog](../agent/modelstore/manifest.json) before inference. No Python installation is needed.
-3. Select the local network, set **Limit MiB** to at least **2048**, enable **Offer memory** and choose **Apply**. Ethernet is a good starting point. If the live limit drops below 2048 MiB, wait for more free memory. Choose **Turn off** to revoke the GPU permission. Removing files is a separate action.
-4. On the Mac, use **Check for Updates…** to install Ramo 0.37.0 or later. Open **Settings → Cluster models** and enable **DeepSeek V2 Lite · BF16**. Check full fingerprints when [setting up trust](../RESOURCES.md#grant-and-revoke-access) in both directions. Select **Ask a question** and choose the PC. [OpenCode](../integrations/opencode/README.md) needs exactly one compatible provider available.
+3. Select the local network and choose **Apply**. Ethernet is a good starting point. Check that the automatic budget allows 2048 MiB. Choose **Turn off** to revoke GPU permission. Removing files is a separate action.
+4. On the Mac, use **Check for Updates…** to install Ramo 0.38.0 or later. Open **Settings → Cluster models** and enable **DeepSeek V2 Lite · BF16**. Check full fingerprints when [setting up trust](../RESOURCES.md#grant-and-revoke-access) in both directions. Create a cluster containing just the PC for this test. **Ask a question** and [OpenCode](../integrations/opencode/README.md) both use the selected cluster.
 5. For a first check ask a short question. Look for **Vulkan** and the **23 + 4** layer split in the result. Compare the same input on a second Mac before drawing performance conclusions. A working GPU check alone does not demonstrate generation speed or answer quality.
 
 If the setup card is missing, verify the Linux app version and saved identity. If the GPU is unavailable, run `/opt/ramo/_internal/ramo-vulkan --probe` on Debian as your desktop user. It must print `RAMO_VULKAN_OK`. On the Ramo image, **Ramo Hardware Check** shows which GPU the [Mesa RADV driver](https://docs.mesa3d.org/drivers/radv.html) can see. Check access to the render device, AMD firmware, Vulkan 1.1 and VK_EXT_memory_budget. Ramo rejects integrated graphics, software devices and cards without sufficient available memory for this workload. RAM sharing remains independent.

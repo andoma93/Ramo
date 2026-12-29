@@ -266,6 +266,7 @@ struct Session: Decodable, Identifiable {
     var caller: String?
     var reconnect: Bool?
     var requestID: String?
+    var clusterBorrow: Bool?
 
     // Older agents omit the caller hint. The authenticated fingerprint always
     // determines which permission applies, including for SDK requests.
@@ -298,7 +299,7 @@ struct Session: Decodable, Identifiable {
     struct ReviewKey: Hashable {
         let id, state, fingerprint, peer, route: String
         let caller, requestID: String?
-        let reconnect: Bool
+        let reconnect, clusterBorrow: Bool
         let mib, seconds: Int
         let known, adaptive, automatic, requestedUnlimited, trusted, unlimited: Bool
         let workload: Workload
@@ -306,7 +307,7 @@ struct Session: Decodable, Identifiable {
 
     var reviewKey: ReviewKey {
         ReviewKey(id: id, state: state, fingerprint: fingerprint, peer: peer, route: route,
-                  caller: caller, requestID: requestID, reconnect: reconnect == true,
+                  caller: caller, requestID: requestID, reconnect: reconnect == true, clusterBorrow: clusterBorrow == true,
                   mib: mib, seconds: seconds, known: known, adaptive: adaptive,
                   automatic: automatic == true, requestedUnlimited: requestedUnlimited == true,
                   trusted: trusted == true, unlimited: unlimited == true, workload: workload)
@@ -426,6 +427,49 @@ struct RemoteUpdateRequest: Decodable, Equatable {
     let id, fingerprint, state: String
 }
 
+enum ClusterRisk: String, CaseIterable {
+    case low, medium, mediumHigh = "medium-high", high
+
+    var title: String { rawValue.capitalized.replacingOccurrences(of: "-High", with: "-high") }
+    var percent: Int {
+        switch self {
+        case .low: 40
+        case .medium: 65
+        case .mediumHigh: 85
+        case .high: 100
+        }
+    }
+}
+
+struct ClusterGroup: Decodable, Equatable, Identifiable {
+    let id, name: String
+    let members: [String]
+}
+
+struct ClusterNode: Decodable, Identifiable {
+    let fingerprint, name, peer: String
+    let online: Bool
+    let capacityMiB: Int
+    let os: String
+    let gpu: Bool
+    var id: String { fingerprint }
+    var title: String { name.isEmpty ? "Computer \(fingerprint.prefix(8))" : name }
+    var details: String {
+        guard online else { return "Offline" }
+        return ["Online", os, gpu ? "GPU" : "", capacityMiB > 0 ? Hardware.memory(capacityMiB) : ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+struct ClusterState: Decodable {
+    let nodeName, risk: String
+    let capacityMiB: Int
+    let activeID: String
+    let groups: [ClusterGroup]
+    let nodes: [ClusterNode]
+    let managed: Bool
+}
+
 struct Snapshot: Decodable {
     let alias, fingerprint: String
     let persistent, browse, offer: Bool
@@ -454,6 +498,7 @@ struct Snapshot: Decodable {
     var clusterModels: [ClusterModel]?
     var generation: ClusterGeneration?
     var openCode: OpenCodeStatus?
+    var cluster: ClusterState?
 
     // A network reset leaves an owner's independent local download running.
     // Keep Cancel reachable while still blocking update-driven relaunch.
@@ -500,6 +545,8 @@ struct AgentCommand: Encodable {
     var importFolder: String?
     var prompt: String?
     var openCodeEnabled: Bool?
+    var nodeName, risk, clusterID, clusterName: String?
+    var members: [String]?
 }
 
 @MainActor

@@ -97,7 +97,7 @@ private struct AmountSlider: View {
                in: Double(minimum)...Double(upper), onEditingChanged: { editing in
             draggingLimit = editing ? maximum : nil
         })
-        .accessibilityLabel("Sharing limit")
+        .accessibilityLabel("Requested memory")
         .accessibilityValue(Text(Hardware.memory(value)))
         .disabled(maximum <= minimum)
     }
@@ -184,8 +184,8 @@ private struct TrustScope: View {
             Text("The app and SDK tools using this fingerprint can run public benchmarks automatically, including Qwen3 when enabled.")
             Text("Trust includes app data in RAM, CPU with adaptive placement, models and Metal GPU. Qwen3 experts and complete layers can receive data that reveals prompt tokens.")
             Text("You choose which cluster models to enable. Trusted computers can read memory diagnostics and request signed updates if you enable those features.")
-            Text("While Offer memory is on, this fingerprint can reconnect on any enabled network within your live sharing limit and request sessions with no time limit.")
-            Text("Turning off Offer memory pauses access. Trust survives restarts until you revoke it.").fontWeight(.medium)
+            Text("This computer can reconnect on selected networks, see your chosen name and request sessions with no time limit within the current memory budget.")
+            Text("Trust survives restarts. Revoke it in Fingerprint & devices.").fontWeight(.medium)
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
@@ -282,6 +282,7 @@ struct SessionCard: View {
     @State private var permissions = ComputeConsent()
     @State private var approval = ApprovalChoice.once
     @State private var trustConfirmed = false
+    @State private var pairingFailed = false
     @State private var editingStageLimit = false
     @State private var goal = ScheduleGoal.speed
     @State private var draft: String
@@ -336,6 +337,48 @@ struct SessionCard: View {
     }
 
     var body: some View {
+        if granted && model.cluster != nil && !model.pairing(session) {
+            activeSession
+        } else {
+            reviewCard
+        }
+    }
+
+    private var activeSession: some View {
+        let name = model.node(session.fingerprint)?.title ?? (incoming ?
+            "Computer \(session.fingerprint.prefix(8))" : model.providerName(session))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: incoming ? "arrow.up.right.circle.fill" : "arrow.down.left.circle.fill")
+                    .font(.title2).foregroundStyle(.tint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(incoming ? "Sharing with \(name)" : "Borrowing from \(name)")
+                        .font(.headline).lineLimit(1)
+                    let time = session.noTimeLimit ? "No time limit" : "\(session.remaining) sec left"
+                    let title = session.workload == .memory ? "Memory" : session.workload.title
+                    Text("\(Hardware.memory(session.mib)) · \(title) · \(time)")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !incoming && session.clusterBorrow == true && model.reviewedProvider(session) {
+                    Button("Test memory") { model.test(session) }
+                        .disabled(session.state != "active")
+                        .help("Write, read and verify synthetic data across this grant")
+                }
+                Button("Stop", role: .destructive) { model.close(session) }
+                    .accessibilityLabel(incoming ? "Stop sharing with \(name)" : "Stop borrowing from \(name)")
+            }
+            if session.state == "testing" {
+                ProgressView(value: Double(session.progress), total: 100).controlSize(.small)
+                    .accessibilityLabel("Progress")
+            }
+            if !session.result.isEmpty { Text(verbatim: session.result).textSelection(.enabled) }
+            DisclosureGroup("Session details") { reviewCard.padding(.top, 6) }
+        }
+        .padding(16).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var reviewCard: some View {
         VStack(alignment: .leading, spacing: pending && session.workload == .stage ? 8 : 11) {
             HStack {
                 Label(title, systemImage: incoming ? "arrow.up.right" : "arrow.down.left")
@@ -404,7 +447,22 @@ struct SessionCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
                 }
             }
-            if granted {
+            if granted && model.pairing(session) {
+                if model.node(session.fingerprint) != nil {
+                    Label("Already trusted. Stop the test to use your cluster.", systemImage: "checkmark.shield")
+                } else {
+                    Fingerprint(title: "Computer to trust", value: session.fingerprint)
+                    TrustScope()
+                    if session.trusted != true {
+                        Text("The other owner must also trust this Mac for automatic requests.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if pairingFailed {
+                        Text("Bring Ramo to the front and check the saved fingerprint before trying again.")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } else if granted {
                 if let hardware = session.hardware {
                     DisclosureGroup(incoming ? "Requester resources" : "Provider resources") {
                         HardwareRows(hardware: hardware, local: false).padding(.top, 6)
@@ -448,7 +506,13 @@ struct SessionCard: View {
                     Text(verbatim: session.result).textSelection(.enabled)
                 }
             }
-            if pending && session.workload != .catalog {
+            if pending && session.workload == .memory && session.mib == 1 && session.seconds == 60 &&
+                session.requestedUnlimited != true && model.cluster != nil {
+                Text("For a cluster, choose Trusted. This first check requests 1 MiB for one minute and shares basic hardware information.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if amount == nil { Text(model.budget.pauseAdvice).foregroundStyle(.orange) }
+                accessOptions
+            } else if pending && session.workload != .catalog {
                 if session.workload.usesMetalHelper {
                     if let issue = model.expertIssue {
                         Label(issue, systemImage: "exclamationmark.triangle")
@@ -689,7 +753,15 @@ struct SessionCard: View {
             Spacer()
             if granted {
                 Button(incoming ? "Stop sharing" : "Stop borrowing") { model.close(session) }
-                if !incoming && session.workload.desktopRequestable {
+                if model.pairing(session) {
+                    if model.node(session.fingerprint) == nil {
+                        Button("Trust until revoked") {
+                            pairingFailed = !model.finishPairing(session)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canEditCluster)
+                    }
+                } else if !incoming && session.clusterBorrow != true && session.workload.desktopRequestable && model.reviewedProvider(session) {
                     Button(session.workload == .moe ? "Run benchmark" : "Test memory") {
                         model.test(session)
                     }
@@ -754,16 +826,20 @@ struct DevicesSheet: View {
 
     fileprivate static func connectionHint(_ model: DiscoveryModel, id: String? = nil) -> String? {
         if model.enabled.isEmpty { return "Choose a network in Settings → Networks." }
-        if !model.browsing { return "Turn on Browse nearby to ask from this Mac." }
+        if !model.browsing { return "Connect to a network to ask from this Mac." }
+        if model.cluster != nil && model.clusterNodes.isEmpty { return "Pair and trust another computer on the home screen." }
+        if model.cluster != nil && model.candidates(for: id).isEmpty {
+            return "No compatible member is online. Check the selected cluster and the model on the other computer."
+        }
         if !model.peers.contains(where: { $0.supportsLargeModel(id) }) {
             if model.peers.contains(where: \.available) {
                 return id == "qwen3-30b-a3b-instruct-2507-8bit" ?
                     "Qwen needs another Apple silicon Mac with macOS 15 or later and Ramo 0.34 or later." :
                     "Use an Apple silicon Mac or, for DeepSeek, a Linux PC with a supported AMD GPU and Ramo 0.37 or later."
             }
-            return "On the other computer, turn on Offer memory with at least 2 GiB."
+            return "Keep Ramo open with at least 2 GiB available on the other computer."
         }
-        if model.trustedComputers.isEmpty { return "Choose Request… on the home screen and set up trust on both computers." }
+        if model.trustedComputers.isEmpty { return "Choose Pair on the home screen and set up trust on both computers." }
         return nil
     }
 
@@ -847,7 +923,7 @@ struct DevicesSheet: View {
                 .fontWeight(.medium)
             Text("Each provider enforces its own limits and may approve requests automatically if it trusts this fingerprint.")
             Text("Programs cannot approve incoming requests, join your app sessions or receive your private key through the SDK.")
-            Text("Access works while Ramo is open with Browse nearby on, using only the networks you select. This setting survives restarts.")
+            Text("Access works while Ramo is open on the networks you select. This setting survives restarts.")
             Text("Turning this off ends integrated SDK sessions and keeps your paired devices and permissions.")
                 .foregroundStyle(.secondary)
             reviewActions("Enable SDK & benchmarks", available: model.canSetSDK(true, fingerprint: fingerprint)) {
@@ -876,7 +952,7 @@ struct DevicesSheet: View {
                     }
                     Text("Ramo downloads only missing or damaged files from Hugging Face and leaves 5 GiB free. Enable the same model on the other computer.")
                 }
-                Text("The local SDK or a trusted computer can download this version from Hugging Face later. With Offer memory on, trusted computers can use your CPU, Metal GPU and memory up to your limit.")
+                Text("The local SDK or a trusted computer can download this version from Hugging Face later. Trusted computers can use your CPU, Metal GPU and memory within your current budget.")
                 Text("Shared data can reveal your question. Access stays on after restart until you disable this model.")
                     .foregroundStyle(.secondary)
             }
@@ -1084,7 +1160,7 @@ struct DevicesSheet: View {
         } else if let message = Self.connectionHint(model) {
             Label(message, systemImage: "info.circle")
         } else {
-            Label("Use the same model on both computers. Share at least 2 GiB on the other computer.",
+            Label("Enable the same model on both computers. The other computer needs at least 2 GiB available.",
                   systemImage: "desktopcomputer")
         }
     }
@@ -1202,7 +1278,7 @@ struct DevicesSheet: View {
         if model.browsing && !model.enabled.isEmpty {
             return "Paused. Check your saved settings and close any other copy of Ramo."
         }
-        return "Paused. Keep Ramo open with Browse nearby on and a network selected."
+        return "Paused. Keep Ramo open with a network selected."
     }
 
     private var sdkControls: some View {
@@ -1250,7 +1326,7 @@ struct DevicesSheet: View {
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(devices.sorted { $0.trusted && !$1.trusted }) { device in
                             let status = device.blocked ? "Blocked" : (device.access == nil ? "Ask each time" : "Limited access until revoked")
-                            Fingerprint(title: device.trusted ? "Trusted computer" : status, value: device.fingerprint)
+                            Fingerprint(title: device.trusted ? (model.node(device.id)?.title ?? "Trusted computer") : status, value: device.fingerprint)
                             if device.trusted {
                                 TrustScope()
                             } else if let access = device.access, !device.blocked {
@@ -1316,7 +1392,7 @@ private struct ClusterPrompt: View {
     @FocusState private var focused: Bool
 
     private var peers: [PeerInfo] {
-        model.peers.filter { $0.supportsLargeModel(item.id) }
+        model.candidates(for: item.id)
     }
 
     private var generation: ClusterGeneration? {
@@ -1328,7 +1404,7 @@ private struct ClusterPrompt: View {
 
     private var blocked: String? {
         if let hint = DevicesSheet.connectionHint(model, id: item.id) { return hint }
-        if !selected.isEmpty && !peers.contains(where: { $0.id == selected }) {
+        if model.cluster == nil && !selected.isEmpty && !peers.contains(where: { $0.id == selected }) {
             return "Your previous computer is unavailable. Choose a computer to continue."
         }
         if item.busy { return "Wait for model preparation to finish." }
@@ -1340,7 +1416,10 @@ private struct ClusterPrompt: View {
     }
 
     @ViewBuilder private var destination: some View {
-        if peers.count == 1, let peer = peers.first, peer.id == selected {
+        if model.cluster != nil {
+            Label(model.activeCluster?.name ?? "All trusted computers", systemImage: "square.stack.3d.up")
+                .fontWeight(.medium)
+        } else if peers.count == 1, let peer = peers.first, peer.id == selected {
             Label { Text(verbatim: "This Mac + " + peer.name) } icon: { Image(systemName: "desktopcomputer") }
                 .fontWeight(.medium)
         } else if !peers.isEmpty {
@@ -1354,7 +1433,7 @@ private struct ClusterPrompt: View {
         if let blocked {
             Label(blocked, systemImage: "info.circle").foregroundStyle(.secondary)
         } else {
-            Text("Enable \(item.displayName) and offer at least 2 GiB on the other computer.")
+            Text("Ramo selects an available computer with \(item.displayName) for each question.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -1381,7 +1460,7 @@ private struct ClusterPrompt: View {
         }
         .onChange(of: peers.map(\.id), initial: true) { _, ids in
             // Never silently switch destinations if a selected computer disappears.
-            if selected.isEmpty && ids.count == 1 { selected = ids[0] }
+            if model.cluster == nil && selected.isEmpty && ids.count == 1 { selected = ids[0] }
         }
         .onAppear { focused = true }
     }
@@ -1449,10 +1528,10 @@ private struct ClusterPrompt: View {
                     Text("448 input tokens · 64 reply tokens").font(.caption).foregroundStyle(.secondary)
                         .help("The input limit includes chat formatting.")
                     Button("Ask") {
-                        startFailed = !model.generateCluster(item, peer: selected, prompt: input)
+                        startFailed = !model.generateCluster(item, peer: model.cluster == nil ? selected : "", prompt: input)
                     }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(blocked != nil || selected.isEmpty || input.isEmpty || !model.ready || model.configuring)
+                    .disabled(blocked != nil || (model.cluster == nil && selected.isEmpty) || input.isEmpty || !model.ready || model.configuring)
                 }
             }
         }
@@ -1463,33 +1542,9 @@ private struct ClusterPrompt: View {
 struct QuotaSheet: View {
     @ObservedObject var model: DiscoveryModel
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: String
-    @State private var unit: MemoryUnit
     @State private var diagnosticsFailed = false
     @State private var diagnosticsRequested = false
-
-    init(model: DiscoveryModel) {
-        self.model = model
-        let current = model.sharingLimit ?? 1024
-        let initial: MemoryUnit = current.isMultiple(of: 1024) ? .gib : .mib
-        _unit = State(initialValue: initial)
-        _draft = State(initialValue: initial.format(current))
-    }
-
     private var budget: MemoryBudget { model.budget }
-    private var amount: Int? { unit.parse(draft) }
-    private var valid: Bool { model.ready && (amount ?? Int.max) <= budget.ceiling }
-
-    private var advice: String {
-        guard budget.ceiling > 0 else { return budget.pauseAdvice }
-        guard let amount else { return "Enter 1 MiB to 64 GiB. Fractional GiB are rounded down to whole MiB." }
-        switch budget.risk(amount) {
-        case .unavailable, .exceedsLimit: return "Reduce the amount to keep enough memory for this Mac."
-        case .low: return "Leaves more room for other apps."
-        case .moderate: return "Other apps may slow down as memory use grows."
-        case .high: return "This may cause swapping or slow other apps. Memory pressure can stop sharing."
-        }
-    }
 
     private func statistic(_ label: String, _ amount: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1498,63 +1553,6 @@ struct QuotaSheet: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-    }
-
-    private var limitControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    TextField("Limit", text: $draft).frame(width: 116).monospacedDigit()
-                        .accessibilityLabel("Sharing limit in \(unit.rawValue)")
-                    Picker("Memory unit", selection: Binding(get: { unit }, set: { next in
-                        let converted = amount.map(next.format)
-                        unit = next
-                        draft = converted ?? ""
-                    })) {
-                        Text("MiB").tag(MemoryUnit.mib)
-                        Text("GiB").tag(MemoryUnit.gib)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 110)
-                    Spacer()
-                    if let amount {
-                        Text(unit == .gib ? "\(amount.formatted()) MiB" : "\(MemoryUnit.gib.format(amount)) GiB")
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                AmountSlider(draft: $draft, unit: unit, minimum: 1, maximum: budget.ceiling)
-                HStack {
-                    Text("1 MiB")
-                    Spacer()
-                    if budget.recommendedMiB > 0 && budget.recommendedMiB <= budget.ceiling {
-                        Button("Use recommended · \(Hardware.memory(budget.recommendedMiB))") {
-                            draft = unit.format(budget.recommendedMiB)
-                        }
-                        .buttonStyle(.link)
-                    }
-                    Spacer()
-                    Text(budget.ceiling > 0 ? Hardware.memory(budget.ceiling) : "Paused")
-                }
-                .font(.callout).monospacedDigit()
-                if model.snapshot?.clusterModels?.contains(where: { $0.id == WholeBenchmarkReport.modelID }) == true {
-                    Button("Use 4,096 MiB for the Qwen3 benchmark") {
-                        guard model.ready, budget.benchmarkMemoryIssue == nil else { return }
-                        draft = unit.format(MemoryBudget.benchmarkMiB)
-                    }
-                    .disabled(!model.ready || budget.benchmarkMemoryIssue != nil)
-                    .help(budget.benchmarkMemoryIssue ?? "Sets the draft only. Choose Save limit to apply it to all workloads.")
-                    if let issue = budget.benchmarkMemoryIssue, budget.ceiling > 0 {
-                        Text(issue).font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(advice).fontWeight(.medium)
-                Text("Ramo reserves one eighth of RAM for this Mac, with a minimum of 512 MiB. The recommendation uses 70% of the remaining budget. Amounts above it carry higher risk.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if model.hasSessions { Text("Changing this limit ends all sessions.").foregroundStyle(.orange) }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     private var diagnostics: some View {
@@ -1570,7 +1568,7 @@ struct QuotaSheet: View {
             if model.snapshot?.diagnosticsEnabled == nil {
                 Text("Requires a saved identity and a compatible Ramo agent.")
             } else {
-                Text("While offering memory, only trusted computers on selected networks can request available memory, host reserve, live maximum, pressure status and the saved limit, even before a grant. Discovery never includes these readings.")
+                Text("Only trusted computers on selected networks can request available memory, host reserve, live maximum, pressure status and the current budget, even before a grant. Discovery never includes these readings.")
                 Text("This switch saves immediately and persists across restarts.").fontWeight(.medium)
                 if diagnosticsFailed {
                     Text("Keep this sheet in front and try again.").foregroundStyle(.orange)
@@ -1589,20 +1587,32 @@ struct QuotaSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Sharing limit").font(.system(.title2, design: .rounded).bold())
+                Text("Memory diagnostics").font(.system(.title2, design: .rounded).bold())
                 Spacer()
-                RiskLabel(budget: budget, amount: amount)
+                RiskLabel(budget: budget, amount: model.cluster?.capacityMiB ?? model.sharingLimit)
             }
             HStack(spacing: 10) {
                 statistic("Available now", budget.availableMiB)
                 statistic("Host reserve", budget.reserveMiB)
                 statistic("Live maximum", budget.ceiling)
-                statistic("Saved limit", model.snapshot?.limit ?? 0)
+                statistic("On demand", model.cluster?.capacityMiB ?? model.snapshot?.limit ?? 0)
             }
             .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    limitControls
+                    Text("Ramo allocates memory only when needed. The live maximum leaves a reserve for this Mac. Higher risk gives the cluster more room and may slow down other apps.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(ClusterRisk.allCases, id: \.self) { risk in
+                        HStack {
+                            Text(risk.title)
+                            if risk.rawValue == model.cluster?.risk {
+                                Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityLabel("Selected")
+                            }
+                            Spacer()
+                            Text("\(risk.percent)% of live maximum").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    if budget.ceiling == 0 { Text(budget.pauseAdvice).foregroundStyle(.orange) }
                     diagnostics
                 }
                 .padding(.horizontal, 4)
@@ -1613,13 +1623,7 @@ struct QuotaSheet: View {
             Divider()
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save limit") {
-                    guard valid, let amount else { return }
-                    if amount != model.sharingLimit { model.setLimit(amount) }
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent).disabled(!valid)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(24).frame(width: 520)

@@ -43,7 +43,7 @@ func (a *agent) currentBudgetLocked() memoryBudget {
 }
 
 func (a *agent) canReserveLocked(mib int, workload string) bool {
-	if mib < 1 || mib > a.limit || mib > maxGrantMiB {
+	if mib < 1 || mib > maxGrantMiB || !a.grantPolicyAllowsLocked(mib) {
 		return false
 	}
 	// Never use the cached UI estimate to grant access. Both manual and
@@ -53,13 +53,20 @@ func (a *agent) canReserveLocked(mib int, workload string) bool {
 	if mlxWorkload(workload) && b.AvailableMiB-mib < 512 {
 		return false
 	}
-	return mib <= b.MaximumMiB
+	a.applyRiskLocked()
+	// A running worker can fill its existing grant, subject to the live
+	// reserve. A new or pending grant must fit the current risk setting.
+	if s := a.in; a.managedRisk() && s != nil && s.State == "active" {
+		return mib <= b.MaximumMiB
+	}
+	return mib <= a.riskCapacityLocked(b)
 }
 
 // Small fluctuations must not kill a working session. Stop accepting
 // work immediately, release a busy provider after three consecutive low
 // readings, or immediately below half its reserve.
 func (a *agent) applyPressureLocked(available int) {
+	defer a.applyRiskLocked()
 	b := budgetFor(a.hardware.TotalMiB, available, false)
 	if available > b.ReserveMiB && !hardware.Pressure() {
 		a.pressureSamples = 0

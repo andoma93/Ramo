@@ -27,6 +27,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	cluster              *clusterState
 	openCode             *openCodeBridge
 	openCodeEnabled      bool
 	generation           *clusterGeneration
@@ -76,6 +77,8 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
+	clusterBorrow   bool
+	batch           string
 	promptLinks     *promptLinks // Negotiated only for generation on a trusted catalog lease.
 	whole           bool
 	wholeSent       bool
@@ -154,6 +157,14 @@ func (a *agent) endLocked(s *session, reason string) {
 		a.out = slices.Delete(a.out, index, index+1)
 	}
 	s.cancel()
+	if s.batch != "" {
+		for _, part := range slices.Clone(a.out) {
+			if part.batch == s.batch {
+				part.batch = ""
+				a.endLocked(part, reason)
+			}
+		}
+	}
 	if len(a.order) >= 32 {
 		delete(a.ended, a.order[0])
 		a.order = a.order[1:]
@@ -197,7 +208,8 @@ func (a *agent) rememberLocked(s *session) {
 func (a *agent) snapshot() screen {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := screen{CallerPersistent: a.sdkLinks != nil, Budget: a.currentBudgetLocked(), Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
+	a.applyRiskLocked()
+	v := screen{Cluster: a.clusterViewLocked(), CallerPersistent: a.sdkLinks != nil, Budget: a.currentBudgetLocked(), Hardware: a.hardware, Connecting: a.connecting != nil, Alias: alias(a.run), Fingerprint: a.me.fingerprint, Persistent: a.me.path != "", Browse: a.browse, Offer: a.offer, Limit: a.limit,
 		Links: []linkView{}, Peers: []peerView{}, Known: []person{}, Notice: a.notice}
 	v.Hardware.AvailableMiB = v.Budget.AvailableMiB
 	v.ConfigID = a.configID
@@ -259,6 +271,14 @@ func (a *agent) snapshot() screen {
 			continue
 		}
 		item := p.peerView
+		if v.Cluster != nil {
+			for _, node := range v.Cluster.Nodes {
+				if node.Online && node.Peer == id {
+					item.Name = node.Name
+					break
+				}
+			}
+		}
 		item.Links = []string{}
 		for r, t := range p.routes {
 			if time.Now().After(t) {
@@ -281,6 +301,7 @@ func (a *agent) snapshot() screen {
 			return nil
 		}
 		u := s.sessionView
+		u.ClusterBorrow = s.clusterBorrow
 		u.WholeJob = s.whole
 		if u.State != "active" && u.State != "testing" && u.State != "offer" {
 			u.Unlimited = false
@@ -325,6 +346,7 @@ func (a *agent) tick() {
 	}
 	a.refreshLocked()
 	a.resumeNetworksLocked()
+	a.refreshClusterLocked()
 	a.checkRemoteUpdateLocked()
 	a.syncSDKLocked()
 	a.syncOpenCodeLocked()
@@ -348,12 +370,24 @@ func (a *agent) action(c command) {
 	defer a.checkRemoteUpdateLocked()
 	if a.remoteRestartReadyLocked() {
 		switch c.Op {
-		case "generateCluster", "enableAndPrepare", "request", "manual", "prepareClusterModel", "importClusterModel", "removeClusterModel":
+		case "borrowCluster", "generateCluster", "enableAndPrepare", "request", "manual", "prepareClusterModel", "importClusterModel", "removeClusterModel":
 			a.notice = "Ramo is preparing to restart. Try again after the update."
 			return
 		}
 	}
 	switch c.Op {
+	case "setNodeName", "setRisk", "saveCluster", "deleteCluster", "selectCluster", "borrowCluster":
+		a.clusterActionLocked(c)
+		return
+	case "serveCluster":
+		// Explicitly selected, provider-only service. Never seed desktop browsing.
+		if a.cluster != nil && (a.restorable || a.cluster.Managed && !a.browse) && !a.cluster.invalid && a.settingsReadyLocked() && len(c.Links) == 1 && c.Fingerprint == a.me.fingerprint && a.links[c.Links[0]] != nil {
+			a.restorable = false
+			a.cluster.Managed = true
+			a.applyRiskLocked()
+			a.configureLocked(command{Op: "configure", Links: c.Links, Offer: true, Limit: max(1, a.riskLimitLocked())})
+		}
+		return
 	case "setOpenCode":
 		a.setOpenCodeLocked(c)
 		return
@@ -383,7 +417,7 @@ func (a *agent) action(c command) {
 	if c.Op == "restore" {
 		if a.restorable {
 			a.restorable = false
-			a.restoreSettingsLocked()
+			a.restoreManagedLocked()
 		}
 		return
 	}
@@ -411,7 +445,7 @@ func (a *agent) action(c command) {
 		a.trustLocked(c.Fingerprint)
 		return
 	case "configure":
-		a.configureLocked(c)
+		a.configureManagedLocked(c)
 		if c.SaveSettings {
 			a.saveSettingsLocked()
 		}
@@ -421,12 +455,13 @@ func (a *agent) action(c command) {
 			return
 		}
 		for _, s := range append([]*session{a.in}, a.out...) {
-			if s != nil && s.Fingerprint == c.Fingerprint && (s == a.in || c.Op != "revokeAccess") {
+			if s != nil && s.Fingerprint == c.Fingerprint && (s == a.in || s.clusterBorrow || c.Op != "revokeAccess") {
 				a.endLocked(s, "Access ended by the owner.")
 			}
 		}
 		a.cancelGenerationLocked()
 		a.restrictLocked(c)
+		a.removeMemberLocked(c.Fingerprint)
 		return
 	case "retryAccess":
 		a.retryAccessLocked()
@@ -501,7 +536,7 @@ func (a *agent) action(c command) {
 		s.Result = ""
 		s.Progress = 0
 		go a.demoSchedule(s, goal)
-	case c.Op == "test" && s != a.in && s.State == "active":
+	case c.Op == "test" && s != a.in && s.State == "active" && s.batch == "":
 		if (s.Workload != "" && s.Workload != "moe") || c.Repetitions < 0 || c.Repetitions > 20 {
 			return
 		}
@@ -595,6 +630,7 @@ func main() {
 		a.caller = "temporary"
 	}
 	a.catalog = newDesktopCache(a.me, a.changed, runtime.GOOS == "linux")
+	a.cluster = loadClusters(a.me)
 	a.initVulkan(path)
 	a.sdkEnabled = a.sdkAllowed()
 	a.diagnosticsEnabled = a.diagnosticsAllowed()

@@ -49,9 +49,9 @@ def summary(snapshot, entry):
         return "Stopped. Check storage and internet access, then try again."
     status = "Verified" if entry["state"] == "ready" else "Enabled · Verifies on first use"
     if snapshot.get("limit", 0) < 2048:
-        return status + " · Set Limit to at least 2048 MiB and choose Apply."
+        return status + " · Needs 2048 MiB of shareable memory. Check memory risk and available RAM."
     if not snapshot.get("offer"):
-        return status + " · Turn on Offer memory to share."
+        return status + " · Select a trusted network in Settings to share."
     return status + " · A mutually trusted Mac can request the last four layers."
 
 
@@ -93,7 +93,7 @@ class RadeonCard:
                 "Enable DeepSeek on this PC?",
                 "Verify local files and download any missing weights from Hugging Face "
                 "(29.3 GiB model, keep 5 GiB free).\n\n"
-                "While you offer memory, mutually trusted computers can use the CPU, "
+                "On selected networks, mutually trusted computers can use the CPU, "
                 "2 GiB of RAM and up to 5 GiB of dedicated GPU memory for DeepSeek. "
                 "Ramo reads weights from your drive as needed. This permission stays on until you turn it off.",
                 parent=self.app.root, default="no"

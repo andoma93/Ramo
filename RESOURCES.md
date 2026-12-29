@@ -1,10 +1,19 @@
-# Choosing memory, access and compute
+# Clusters, memory and access
 
-Use matching Ramo 0.37.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.38.0 builds. Each computer can coordinate its own requests and lend resources to trusted peers. Ramo connects directly over selected local networks.
+
+## Create a cluster
+
+1. On each computer, open **Settings** and check **Networks**. Select only links you trust. On Linux and Windows, choose **Apply**.
+2. [Pair the computers and verify trust in both directions](#grant-and-revoke-access). To rename this computer, click the pencil next to its name on macOS or **Rename this computer…** on Linux and Windows. Choose 1–32 printable characters. Trusted peers see the new name after the next status refresh. Public discovery uses a temporary alias.
+3. Choose **New cluster**, name the group and select up to eight trusted computers. Saving makes the group active. Each coordinator keeps up to 16 groups locally. Offline members stay in the group. With no group selected, automatic routing can use all trusted computers.
+4. To check the connection, expand the member list and choose **Borrow 1 MiB** on macOS. On Linux and Windows, enter a test amount and choose **Borrow from cluster**. **Stop** releases a session. You can skip this test and start a [cluster model](CLUSTER_MODELS.md) directly.
+
+A memory test can use several providers. A model request currently uses the requesting Mac and one compatible provider. Each side must enable the model separately. Removing a member changes routing and keeps its trust. Revoke trust on the provider to withdraw permission.
 
 ## Read the cluster dashboard
 
-Open **Activity** on macOS or **Cluster** on Linux or Windows. This view uses the desktop agent's current sessions. Opening it does not start discovery, request a grant or run a benchmark.
+Open **Activity** to inspect current desktop sessions. This view starts no new work.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/Cluster-Dark.png">
@@ -19,19 +28,18 @@ Integrated SDK callers use the desktop fingerprint but have independent sessions
 
 ## Choose a limit
 
-Open **Sharing limit** on the Mac that will lend memory. On Linux and Windows use **Limit MiB** and **Apply**. Move the slider or enter a precise amount. Start with the recommendation, then reduce it if the machine also runs interactive work. Changing a sharing limit ends current sessions.
+Choose **Risk** on macOS or **Memory risk** on Linux and Windows. Ramo computes the maximum for a new grant as available RAM minus a reserve of 512 MiB or one eighth of physical memory, whichever is larger. The maximum stays between zero and 64 GiB. The risk setting selects a share of this maximum, rounded down to whole MiB.
 
-The estimate is refreshed while the app runs. It is a policy based on current conditions, not a guarantee of physical memory residency. Only the local computer sees its available RAM. Ramo never adds borrowed memory or a GPU label to that amount.
+| Risk | Share | Example with 16 GiB installed and 8 GiB available |
+| --- | ---: | ---: |
+| Low | 40% | 2,457 MiB |
+| Medium | 65% | 3,993 MiB |
+| Medium-high (default) | 85% | 5,222 MiB |
+| High | 100% | 6,144 MiB |
 
-| Reading | Calculation | Meaning |
-| --- | --- | --- |
-| System reserve | Larger of 512 MiB and one eighth of physical memory | Space left for other activity |
-| Current maximum | Available memory minus reserve, capped at 64 GiB and floored at zero | Upper bound on one grant |
-| Low risk | Up to 40% of the current maximum | More room for changing workloads |
-| Moderate risk | Above 40%, up to the 70% recommendation | Less spare memory |
-| High risk | Above 70% through the maximum | A change in load can interrupt work |
+In this example, the system keeps a 2 GiB reserve at every level. Ramo grants only the amount requested. Changing risk affects the next grant. An active grant keeps its agreed size unless a safety check ends it. A busy provider reports zero capacity for new work.
 
-For example, with 16 GiB physical and 8 GiB available, the reserve is 2 GiB and the maximum is 6 GiB. The recommendation is 4,300 MiB. The initial setting is at most 1 GiB. A grant above that amount requires an explicit increase by the owner. Older v3 peers may reject grants above 1 GiB.
+Trusted peers can see the amount available to borrow, the OS family, GPU support and readiness of supported cluster models. Sharing detailed memory readings requires separate permission.
 
 On macOS, Ramo counts free pages (including speculative pages) plus the smaller of inactive and file-backed pages. This estimate excludes swap and compressed memory. It accepts a shorter kernel statistics record when all required counters are present. A missing reading, headroom at or below the reserve and macOS memory pressure have distinct pause messages.
 
@@ -41,23 +49,19 @@ Reserving a block charges all its logical bytes immediately. The private Rust wo
 
 ## Saved network settings
 
-On a fresh desktop installation with a saved identity, Ramo selects available local connections and starts **Browse nearby**. **Offer memory** stays off until you enable it. Automatic selection looks for private or link-local addresses on supported Wi-Fi, Ethernet and direct cable adapters. It skips tunnels and unsupported adapters. Private addressing alone does not prove a network is trustworthy. Check the selection before offering memory, especially on guest Wi-Fi.
+On a fresh installation with a persistent identity, Ramo selects eligible private or link-local Wi-Fi, Ethernet and direct cable connections. Discovery and sharing run together on selected networks. Previously selected links with either role enabled now use both. Explicitly deselected links and saved stops stay disconnected.
 
-Ramo keeps existing choices, including switches you turned off. On macOS, expand **Networks** and choose **Select all local networks** to add eligible connections in one step. If **Offer memory** is on, the button reads **Offer on all local networks** and extends sharing to the added links. To browse only, turn off **Offer memory** first. On Linux and Windows, choose individual links and click **Apply**.
+Changing the network selection ends current sessions. **Disconnect all** on macOS or **Stop all** on Linux and Windows also clears the selection. Quitting releases active grants. Lock, sleep and memory safety pauses preserve saved choices. None of these actions removes trust.
 
-The desktop saves the selection, switches and sharing limit. **Stop all** clears the saved network selection. Quitting releases active grants and leaves the saved choices in place. Lock, sleep and memory safety pauses do not overwrite those choices.
-
-A regular launch with a saved desktop identity checks the interface, adapter and private subnets against local records. Allow up to five seconds for links to appear. If the combination changes, review the network and select it again. Two networks can use the same adapter and subnet. Turn **Offer memory** off before moving to an untrusted network. A match never authenticates a computer.
-
-Turning off **Browse nearby** stops searching. Turning off **Offer memory** on the provider stops publishing and accepting requests, including manual connections. Either computer can disable a link. None of these actions removes saved trust. To withdraw it permanently, use **Revoke trust**.
+At launch, Ramo waits up to five seconds for matching adapters and private subnets. Review changed links before adding them. Different networks can use the same subnet. Disconnect before moving to an untrusted network.
 
 ## Grant and revoke access
 
-1. On a trusted network, enable **Offer memory** and choose the interface. Check the full fingerprints on both computers. A discovery name or address is insufficient.
-2. On the provider, open **Pending** and choose one of the three options below. Review the fingerprint and the scope. Trusting a computer requires explicit confirmation.
-3. To trust a previously paired computer on macOS, open **Fingerprint & devices → Trust…**. On Linux and Windows use **Devices → Trust computer…**. Confirm only a device you control or trust with all supported work. Changing a saved rule affects future requests.
-4. To withdraw permission use **Revoke trust** or **Revoke access** in the device list. This also ends current incoming access from that identity. **Stop sharing** ends only the session. Blocking or forgetting removes the rule.
-5. If saving fails, check the warning and retry before restarting. Restoring a full backup of local application state can also restore old approvals. Review saved permissions after restoring a machine.
+1. Choose **Pair** on macOS or **Pair computer** on Linux and Windows. Check the full fingerprints on both screens. Cancel if they differ.
+2. Review the incoming request on the provider. Choose **Trusted** or **Trust computer…** for ongoing access. For a single test, choose **Once** or **Allow once**.
+3. For automatic routing, trust the provider on the requesting computer too. Manage saved permissions in **Settings → Fingerprint & devices** on macOS or **Devices** on Linux and Windows.
+4. **Revoke trust** or **Revoke access** ends incoming access and removes that computer from local groups. **Stop** ends only the current session. Blocking or forgetting also removes the rule.
+5. If saving fails, retry before restarting. Review permissions after restoring a backup, which can restore old approvals.
 
 | Mac approval | Linux and Windows | What the provider allows |
 | --- | --- | --- |
@@ -65,9 +69,9 @@ Turning off **Browse nearby** stops searching. Turning off **Offer memory** on t
 | Limited | Save limits… | Matching requests on one interface, for one workload and its compute options, up to the approved amount and duration. |
 | Trusted | Trust computer… | All current Ramo workloads supported on this provider, up to the provider's live sharing limit, across all enabled links. Sessions may have no time limit. |
 
-**Trust includes application data, CPU work, adaptive scheduling, model weights and Metal computation where available.** The current request's size is not a permanent cap for a trusted computer. Ramo still limits memory, checks the host reserve and runs only built-in operations. Trust gives no general file, shell or system access.
+**Trust includes application data, CPU work, adaptive scheduling, model weights and supported GPU workloads.** The current request's size is not a permanent cap for a trusted computer. Ramo still limits memory, checks the host reserve and runs only built-in operations. Trust gives no general file, shell or system access. Remote update requests and detailed memory diagnostics require separate local permission.
 
-On the requester, **Stay connected if trusted** is on by default in the desktop apps. When both sides agree, the active session shows **No time limit**. A timed request or a provider without support keeps the ordinary duration of up to 600 seconds. Each side can stop the session. Disconnecting, closing the app or pausing sharing ends the live grant and releases its data.
+Automatic cluster borrowing requests an open-ended session. When both sides agree, the active session shows **No time limit**. A timed request or a provider without support keeps the ordinary duration of up to 600 seconds. Each side can stop the session. Disconnecting, closing the app or pausing sharing ends the live grant and releases its data.
 
 Only one saved rule applies to each verified requester identity. A new approval from Pending is saved when the worker is ready. Both saved modes survive relaunch until revoked. When a trusted computer reconnects, the app verifies the certificate and checks the current quota and available memory. A request over budget fails without asking you to repeat trust. Reduced terms still need acceptance. A new device identity requires fresh verification. An interface name alone cannot identify a trusted Wi-Fi network.
 
@@ -75,7 +79,7 @@ Only one saved rule applies to each verified requester identity. A new approval 
 
 The desktop and integrated tools use the same certificate. If the provider already trusts the requester, no second approval is needed for benchmarks. Pair new devices through the desktop apps first. **Once** remains a single grant and limited rules still apply. The provider can revoke trust once to stop incoming access for that fingerprint.
 
-On the requester, enable **SDK & benchmarks** in **Fingerprint & devices** or **Devices**. Keep Ramo open with **Browse nearby** enabled on the selected links. Programs running under this OS account can then request grants as the computer from paired devices. Turn the switch off to close SDK connections without removing device trust. For Python use `Client(persistent=True, reconnect=True)`. For one-time requests use `--temporary`. Older versions used a separate SDK certificate. Review and revoke unwanted legacy grants separately. See [SDK setup](sdk/README.md#use-one-computer-identity).
+On the requester, enable **SDK & benchmarks** in **Fingerprint & devices** or **Devices**. Keep Ramo open on selected networks. An active named cluster restricts the integrated SDK to its trusted members. Programs running under this OS account can then request grants as the computer from paired devices. Turn the switch off to close SDK connections without removing device trust. For Python use `Client(persistent=True, reconnect=True)`. For one-time requests use `--temporary`. Older versions used a separate SDK certificate. Review and revoke unwanted legacy grants separately. See [SDK setup](sdk/README.md#use-one-computer-identity).
 
 ## Use a compatible GPU
 
@@ -84,7 +88,7 @@ Use the [backend setup](MODELS.md#set-up-one-backend) and select a trusted local
 - **MLX** requires Apple silicon and Metal for the supported model path. Qwen3 can delegate one expert bank or [one to four complete decoder layers](MODELS.md#move-consecutive-layers-together). Each mode needs its own model, CPU and Metal approval. Only the requester needs a separate MLX environment. The provider uses the sandboxed helper included in Ramo on Apple silicon with macOS 15 or later.
 - **GGUF** uses the CPU by default. For GPU execution install a compatible llama.cpp build. On macOS, use `-DGGML_METAL=ON` instead of `-DGGML_METAL=OFF` when building the optional dependency. In the Mac model screen enable Metal for the selected GGUF. The SDK can also request partial offload. A missing offload confirmation fails the operation.
 - **Linux with dedicated AMD graphics** can run the last four layers of [DeepSeek V2 Lite BF16](linux-vulkan/README.md). Local model consent, a successful Vulkan test and a trusted requester are required. The 2 GiB RAM budget and up to 5 GiB of dedicated weight buffers are accounted for separately.
-- **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. The Radeon RX 580 has not been tested.
+- **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. See the [Vulkan checks](linux-vulkan/README.md) for the supported Linux path.
 
 With a trusted GGUF path in `GGUF_FILE` and the SDK installed in the active environment, try one generation. Replace `-1` with a positive layer count if the whole model would exceed GPU memory. Remove both GPU options for CPU-only execution.
 

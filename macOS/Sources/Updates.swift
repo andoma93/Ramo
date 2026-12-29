@@ -175,7 +175,7 @@ struct UpdateSettings: View {
                     Text("Open Ramo with a saved computer identity to manage this permission.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                Text("With Offer memory on, any computer you trust can ask this Mac to install the latest signed Ramo update and reopen the app when free. This permission stays on until you turn it off.")
+                Text("On selected networks, any computer you trust can ask this Mac to install the latest signed Ramo update and reopen the app when free. This permission stays on until you turn it off.")
                     .font(.callout).foregroundStyle(.secondary)
                 if !updates.status.isEmpty { Text(updates.status).font(.callout) }
             }

@@ -57,6 +57,173 @@ struct ModelTests {
                         budget: budget, configID: configID)
     }
 
+    @MainActor static func clusterControlTests() throws {
+        let agent = FakeAgent()
+        var foreground = true
+        let model = DiscoveryModel(agent: agent, canApprove: { foreground }, canApproveFromSheet: { foreground },
+                                   canApproveSettings: { foreground })
+        model.start(monitorSystem: false)
+        defer { model.stop() }
+        let update = agent.receive!
+        let json = """
+        {"nodeName":"Studio","risk":"medium-high","managed":true,"capacityMiB":2176,"activeID":"work",
+         "groups":[{"id":"work","name":"Work","members":["\(peerKey)"]},
+                   {"id":"home","name":"Home","members":["\(newKey)"]}],
+         "nodes":[{"fingerprint":"\(peerKey)","peer":"a","online":true,"name":"Desk","os":"macOS","gpu":true,"capacityMiB":2400},
+                  {"fingerprint":"\(newKey)","peer":"b","online":true,"name":"Lab","os":"Linux","gpu":true,"capacityMiB":2120}]}
+        """
+        let data = try JSONDecoder().decode(ClusterState.self, from: Data(json.utf8))
+        let work = data.groups[0], home = data.groups[1]
+        let access = DeviceAccess(workload: .memory, adaptive: false, mib: 0, seconds: 0, link: "", trusted: true)
+        let trusted = DeviceInfo(fingerprint: peerKey, blocked: false, access: access)
+        let lab = DeviceInfo(fingerprint: newKey, blocked: false, access: access)
+        let a = screen().peers[0]
+        let b = PeerInfo(id: "b", name: "Ramo Other", links: ["wifi"], available: true, compatible: true,
+                         appVersion: "0.38.0", os: "Linux")
+        let item = ClusterModel(id: "deepseek-v2-lite-chat-bf16", bytes: 42, enabled: true, state: "ready", done: 42)
+        var state = screen(known: [trusted, lab], persistent: true, browse: true, discovered: [a, b])
+        state.cluster = data
+        state.clusterModels = [item]
+        update(state)
+        precondition(model.activeCluster == work && model.clusterNodes.count == 2 && model.node(peerKey)?.title == "Desk")
+        precondition(model.cluster?.capacityMiB == 2176 && model.cluster?.risk == ClusterRisk.mediumHigh.rawValue)
+        precondition(model.candidates(for: item.id).map(\.id) == ["a"] && DevicesSheet.questionModel(model) == item)
+        precondition(!model.generateCluster(item, peer: "b", prompt: "Hello"))
+        precondition(model.generateCluster(item, peer: "", prompt: "Hello"))
+        let automatic = agent.take("generateCluster")
+        precondition(automatic.peer == nil && automatic.clusterID == "work" && automatic.fingerprint == ourKey)
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(automatic)) as? [String: Any]
+        precondition(encoded?["peer"] == nil && encoded?["clusterID"] as? String == "work")
+        model.testCluster(work)
+        let borrow = agent.take("borrowCluster")
+        precondition(borrow.clusterID == "work" && borrow.mib == 1 && borrow.fingerprint == ourKey)
+        model.testCluster(home)
+        let leaseJSON = """
+        {"id":"lease","state":"active","fingerprint":"\(peerKey)","known":true,"mib":1,"seconds":600,"remaining":0,
+         "used":0,"progress":0,"route":"wifi","reason":"","result":"","workload":"","adaptive":false,"peer":"a",
+         "clusterBorrow":true,"trusted":true,"requestedUnlimited":true,"unlimited":true,"caller":"desktop","reconnect":true}
+        """
+        let lease = try JSONDecoder().decode(Session.self, from: Data(leaseJSON.utf8))
+        func leaseScreen(_ session: Session, known: [DeviceInfo] = [trusted, lab]) -> Snapshot {
+            var active = screen(nil, session, known: known, persistent: true, browse: true, discovered: [a, b])
+            active.cluster = data
+            return active
+        }
+        update(leaseScreen(lease))
+        precondition(model.reviewedProvider(lease))
+        model.test(lease)
+        let checkMemory = agent.take("test")
+        precondition(checkMemory.id == lease.id && checkMemory.repetitions == nil)
+        foreground = false
+        model.test(lease)
+        foreground = true
+        var unmarked = lease
+        unmarked.clusterBorrow = nil
+        update(leaseScreen(unmarked))
+        model.test(lease)
+        model.test(unmarked)
+        precondition(!model.reviewedProvider(unmarked))
+        var untrusted = lease
+        untrusted.trusted = false
+        update(leaseScreen(untrusted))
+        model.test(untrusted)
+        update(leaseScreen(lease, known: [lab]))
+        model.test(lease)
+        var outside = leaseScreen(lease)
+        outside.cluster = ClusterState(nodeName: data.nodeName, risk: data.risk, capacityMiB: data.capacityMiB,
+                                       activeID: home.id, groups: data.groups, nodes: data.nodes, managed: true)
+        update(outside)
+        model.test(lease)
+        let compute = try JSONDecoder().decode(Session.self, from: Data(leaseJSON
+            .replacingOccurrences(of: "\"workload\":\"\"", with: "\"workload\":\"moe\"").utf8))
+        update(leaseScreen(compute))
+        model.test(compute)
+        precondition(!model.reviewedProvider(compute) && agent.commands.isEmpty)
+        update(state)
+        precondition(model.selectCluster(home) && agent.take("selectCluster").clusterID == "home")
+        precondition(model.selectCluster(nil) && agent.take("selectCluster").clusterID == "")
+        precondition(!model.selectCluster(work))
+        precondition(!model.setNodeName("Desk", fingerprint: peerKey))
+        for bad in ["", "  ", "Lab\nDesk", "a\u{202e}b", "Desk\u{fffd}", String(repeating: "x", count: 33)] {
+            precondition(!model.setNodeName(bad, fingerprint: ourKey))
+        }
+        precondition(model.setNodeName("  Studio 2  ", fingerprint: ourKey))
+        let rename = agent.take("setNodeName")
+        precondition(rename.nodeName == "Studio 2" && rename.fingerprint == ourKey)
+        precondition(model.setRisk(.high) && agent.take("setRisk").risk == "high")
+        precondition(!model.setRisk(.mediumHigh))
+        model.setLimit(64)
+        model.setOffering(false)
+        precondition(!model.saveCluster(nil, name: "home", members: [peerKey], fingerprint: ourKey))
+        precondition(!model.saveCluster(nil, name: "Team", members: [ourKey], fingerprint: ourKey))
+        precondition(!model.saveCluster(nil, name: "Team", members: [], fingerprint: ourKey))
+        precondition(model.saveCluster(nil, name: "Team", members: [newKey, peerKey], fingerprint: ourKey))
+        let created = agent.take("saveCluster")
+        precondition(created.clusterID == "" && created.clusterName == "Team" && created.members == [peerKey, newKey])
+        precondition(model.saveCluster(home, name: "Home", members: [peerKey], fingerprint: ourKey))
+        precondition(agent.take("saveCluster").clusterID == home.id)
+        precondition(model.deleteCluster(home, fingerprint: ourKey) && agent.take("deleteCluster").clusterID == home.id)
+        foreground = false
+        precondition(!model.setRisk(.low) && !model.selectCluster(home) && !model.deleteCluster(work, fingerprint: ourKey))
+        precondition(!model.setNodeName("Kitchen", fingerprint: ourKey))
+        precondition(!model.saveCluster(nil, name: "Team", members: [peerKey], fingerprint: ourKey))
+        model.testCluster(work)
+        precondition(agent.commands.isEmpty)
+        foreground = true
+        // A live nonmember cannot silently replace a missing or revoked member.
+        var stale = screen(known: [lab], persistent: true, browse: true, discovered: [a, b])
+        stale.cluster = data
+        stale.clusterModels = [item]
+        update(stale)
+        precondition(model.node(peerKey) == nil && model.candidates(for: item.id).isEmpty)
+        precondition(DevicesSheet.questionModel(model) == nil && !model.canTestCluster)
+        precondition(!model.generateCluster(item, peer: "", prompt: "Hello"))
+        precondition(!model.saveCluster(work, name: "Work", members: [peerKey], fingerprint: ourKey))
+        var disconnected = screen(enabled: false, offer: false, persistent: true)
+        // Safety can skip restore at launch. Selecting a network also asks
+        // the agent to activate its saved risk policy.
+        disconnected.cluster = ClusterState(nodeName: "Studio", risk: "medium-high", capacityMiB: 0,
+                                            activeID: "", groups: [], nodes: [], managed: false)
+        update(disconnected)
+        model.setEnabled("wifi", true)
+        let resumed = agent.take("configure")
+        precondition(resumed.offer == true && resumed.browse == true && resumed.links == ["wifi"])
+        precondition(resumed.saveSettings == true && resumed.risk == "medium-high")
+        update(disconnected)
+        // Establishing a pairing or receiving a grant cannot silently confer trust.
+        func pairingScreen(_ session: Session? = nil, saved: Bool = false) -> Snapshot {
+            let known = saved ? [DeviceInfo(fingerprint: peerKey, blocked: false)] : []
+            var screen = screen(nil, session, known: known, persistent: true, browse: true)
+            screen.cluster = ClusterState(nodeName: "Studio", risk: "medium-high", capacityMiB: 2176,
+                                          activeID: "", groups: [], nodes: [], managed: true)
+            return screen
+        }
+        update(pairingScreen())
+        precondition(HomeAction(model) == .pair && model.canPair)
+        model.pair(a)
+        let pair = agent.take("request")
+        precondition(pair.mib == 1 && pair.seconds == 60 && pair.peer == a.id && pair.id != nil)
+        func check(_ state: String) -> Session {
+            Session(id: "pair", state: state, fingerprint: peerKey, known: state == "active", mib: 1, seconds: 60,
+                    remaining: 60, used: 0, progress: 0, route: "wifi", reason: "", result: "", workload: .memory,
+                    adaptive: false, peer: "a", requestID: pair.id)
+        }
+        let verify = check("verify"), granted = check("active")
+        update(pairingScreen(verify))
+        model.confirm(verify, compared: false)
+        precondition(model.pairing(verify) && !model.canPair && !model.finishPairing(verify) && agent.commands.isEmpty)
+        model.confirm(verify, compared: true)
+        precondition(agent.take("confirm").id == verify.id)
+        update(pairingScreen(granted))
+        precondition(!model.finishPairing(granted))
+        update(pairingScreen(granted, saved: true))
+        foreground = false
+        precondition(!model.finishPairing(granted) && agent.commands.isEmpty)
+        foreground = true
+        precondition(model.finishPairing(granted))
+        precondition(agent.commands.map(\.op) == ["trust", "close"] && agent.commands.first?.fingerprint == peerKey)
+    }
+
     @MainActor static func discoveryTests() throws {
         let agent = FakeAgent()
         let model = DiscoveryModel(agent: agent)
@@ -2020,6 +2187,7 @@ struct ModelTests {
         try remoteUpdateTests()
         try clusterModelTests()
         try largeModelTests()
+        try clusterControlTests()
         try await wholeBenchmarkTests()
         try trustTests()
         reconnectTests()
@@ -2044,6 +2212,6 @@ struct ModelTests {
             print("Bridge expected three complete snapshots before disconnect. Received \(received), disconnected \(failed).")
             exit(1)
         }
-        print("Passed · macOS controls, discovery versions, saved settings, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK access and storage, cluster model permissions, hardware, routes, CPU benchmark repetitions, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
+        print("Passed · macOS controls, discovery versions, saved settings, named clusters, automatic routing, live cluster, memory budget, access rules, trusted reconnects, unlimited sessions, eight providers, consent, SDK access and storage, cluster model permissions, hardware, routes, CPU benchmark repetitions, scheduler, local model replies, expert cache, GGUF offload, Qwen bank and decoder approvals, safety reset and local agent bridge")
     }
 }

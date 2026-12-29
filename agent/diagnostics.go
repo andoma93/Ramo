@@ -39,7 +39,7 @@ func (a *agent) setDiagnosticsLocked(c command) {
 		return
 	}
 	a.diagnosticsEnabled = true
-	a.notice = "Trusted computers can check memory capacity while Offer memory is on."
+	a.notice = "Trusted computers can check memory capacity on selected networks."
 }
 
 // This is an observation, never a reservation. The normal admission checks

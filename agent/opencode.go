@@ -40,7 +40,7 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 	case v.Active:
 		v.Status = "Listening on http://" + openCodeAddr + "/v1"
 	case !a.browse || len(a.enabled) == 0:
-		v.Status = "Turn on Browse nearby on a selected network."
+		v.Status = "Select a local network in Settings."
 	case a.remoteRestartReadyLocked():
 		v.Status = "Waiting for Ramo to restart."
 	case !a.settingsReadyLocked():
@@ -130,6 +130,16 @@ func (b *openCodeBridge) models() ([]string, bool) {
 // generation path authenticates the peer against the owner's trusted pins
 // and verifies reciprocal approval before any prompt processing.
 func (a *agent) openCodePeerLocked(model string) string {
+	if a.cluster != nil {
+		for code, m := range largeModels {
+			if m.id == model {
+				if nodes := a.clusterTargetsLocked(code); len(nodes) > 0 {
+					return nodes[0].peer
+				}
+			}
+		}
+		return ""
+	}
 	peer := ""
 	for id, c := range a.candidates {
 		if c == nil || !c.Compatible || len(a.routesLocked(command{Peer: id})) == 0 {
@@ -169,15 +179,15 @@ func (b *openCodeBridge) start(ctx context.Context, model, prompt string, j *ope
 	peer := a.openCodePeerLocked(model)
 	if peer == "" {
 		if model == largeModels[vulkanModelCode].id {
-			return nil, 503, "Make exactly one Mac or Linux Vulkan provider available for DeepSeek."
+			return nil, 503, "No available DeepSeek provider in this cluster. Check mutual trust, model access and memory."
 		}
-		return nil, 503, "Make exactly one Mac with Ramo 0.34 or later available on the selected networks."
+		return nil, 503, "No available Mac in this cluster. Check mutual trust, model access and memory."
 	}
 	j.allowed = func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		pin := j.peer.Load()
-		return a.openCode == b && a.openCodeReadyLocked() && a.catalog.allowed(model) && (pin == nil || a.trustsLocked(*pin))
+		return a.openCode == b && a.openCodeReadyLocked() && a.catalog.allowed(model) && (pin == nil || a.trustsLocked(*pin) && a.inClusterLocked(*pin))
 	}
 	previous := a.generation
 	a.generationLocked(command{Op: "generateCluster", Peer: peer, CatalogID: model, Prompt: prompt, Fingerprint: a.me.fingerprint, openCodeJob: j})

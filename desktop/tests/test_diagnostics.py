@@ -11,7 +11,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("The desktop requires Python with Tk.") from exc
 
-from ramo import (Budget, Desktop, hardware_summary, memory_size, metric_rows, offer_action,
+from ramo import (Budget, Desktop, hardware_summary, memory_size, metric_rows,
                   peer_row, permission_prompt, schedule_command)
 
 
@@ -61,60 +61,49 @@ class OfferTests(unittest.TestCase):
         app.root, app.send, app.tabs = Mock(), Mock(), Mock()
         app.budget = Budget(maximum=3072, reserve=1024, low=1228, recommended=2150)
         app.checked = {"wired"}
-        for name in ("browse", "offer", "limit"):
-            variable = Mock()
-            variable.get.return_value = str(app.state[name]) if name == "limit" else app.state[name]
-            setattr(app, name, variable)
-
-    def test_only_applied_links_and_limit_are_offered(self):
+    def test_selected_links_enable_both_roles(self):
         app = self.app
-        with patch("ramo.messagebox.askyesno", return_value=False) as prompt:
-            app.quick_offer()
-            app.send.assert_not_called()
-            self.assertIn("768 MiB", prompt.call_args.args[1])
-            self.assertIn("wired", prompt.call_args.args[1])
-            self.assertNotIn("wifi", prompt.call_args.args[1])
-            self.assertEqual(prompt.call_args.kwargs["default"], "no")
-        with patch("ramo.messagebox.askyesno", return_value=True):
-            app.quick_offer()
-            app.send.assert_called_once_with(dict(op="configure", browse=True, offer=True, limit=768,
-                                                  saveSettings=True, links=["wired"]))
+        app.configure()
+        app.send.assert_called_once_with(dict(op="configure", browse=True, offer=True, limit=768,
+                                              saveSettings=True, links=["wired"]))
 
-    def test_network_change_during_confirmation_aborts(self):
+    def test_apply_after_blocked_restore_enables_managed_sharing(self):
         app = self.app
+        app.state.update(cluster=dict(managed=False, risk="medium-high"))
+        app.configure()
+        app.send.assert_called_once_with(dict(op="configure", browse=True, offer=True, limit=768,
+                                              saveSettings=True, risk="medium-high", links=["wired"]))
 
-        def changed(*args, **kwargs):
-            link = dict(app.state["links"][0], address="192.0.2.2")
-            app.state = dict(app.state, links=[link, app.state["links"][1]])
-            return True
-
-        with patch("ramo.messagebox.askyesno", side_effect=changed), self.assertRaises(ValueError):
-            app.quick_offer()
+    def test_limit_refresh_is_not_a_network_change(self):
+        app = self.app
+        app.state.update(offer=True, limit=534)
+        app.configure()
         app.send.assert_not_called()
+        app.checked.add("wifi")
+        app.configure()
+        app.send.assert_called_once_with(dict(op="configure", browse=True, offer=True, limit=534,
+                                              saveSettings=True, links=["wifi", "wired"]))
 
-    def test_offer_never_enables_a_disabled_link_or_submits_draft(self):
+    def test_cannot_submit_stale_links_or_apply_under_lock(self):
         app = self.app
-        app.limit.get.return_value = "1234"
-        with patch("ramo.messagebox.askyesno") as prompt, self.assertRaises(ValueError):
-            app.quick_offer()
-        prompt.assert_not_called()
-        app.state["links"][0]["enabled"] = False
-        self.assertIsNone(offer_action(app.state))
-        app.quick_offer()
-        app.tabs.select.assert_called_with(4)
+        app.checked.add("other")
+        with self.assertRaises(ValueError):
+            app.configure()
+        app.checked.remove("other")
+        for flag in ("ended", "awaiting", "blocked"):
+            setattr(app, flag, True)
+            app.configure()
+            setattr(app, flag, False)
         app.send.assert_not_called()
 
     def test_can_stop_when_budget_or_saved_access_is_unavailable(self):
         app = self.app
         app.budget = Budget()
         app.access_error = "Permissions suspended"
-        with patch("ramo.messagebox.askyesno", return_value=True):
-            with self.assertRaises(ValueError):
-                app.quick_offer()
-            app.state["offer"] = app.offer.get.return_value = True
-            app.quick_offer()
-            app.send.assert_called_once_with(dict(op="configure", browse=True, offer=False, limit=768,
-                                                  saveSettings=True, links=["wired"]))
+        app.checked.clear()
+        app.configure()
+        app.send.assert_called_once_with(dict(op="configure", browse=False, offer=False, limit=768,
+                                              saveSettings=True, links=[]))
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -194,7 +183,7 @@ class PermissionTests(unittest.TestCase):
         cmd = dict(self.command, trust=True)
         prompt = permission_prompt(dict(self.pending, requestedUnlimited=True), cmd)
         for text in ("BC01" * 16, "128 MiB", "No time limit", "RAM", "CPU", "adaptive",
-                     "every link", "survives restarts", "Revoke access", "Offer memory"):
+                     "every link", "survives restarts", "Revoke access", "Stop all"):
             self.assertIn("".join(text.split()), "".join(prompt.split()))
         self.assertNotIn("60 s", prompt)
         self.assertIn("60 s", permission_prompt(self.pending, cmd))
@@ -275,7 +264,7 @@ class SDKAccessTests(unittest.TestCase):
             message = prompt.call_args.args[1]
             self.assertIn(app.state["fingerprint"], "".join(message.split()))
             for scope in ("OS account", "paired devices", "automatically", "cannot join desktop sessions",
-                          "Browse nearby", "survives restarts", "keeps peer trust"):
+                          "selected networks", "survives restarts", "keeps peer trust"):
                 self.assertIn(scope, message)
             prompt.return_value = True
             app.change_sdk()

@@ -53,6 +53,7 @@ final class DiscoveryModel: ObservableObject {
     }
 
     private var requested: AgentCommand?
+    private var pairingRequest: String?
     @Published private var reviews: [String: Review] = [:]
     private var interfaceNames: [String: String] = [:]
 
@@ -126,12 +127,150 @@ final class DiscoveryModel: ObservableObject {
         }.sorted()
     }
 
+    var cluster: ClusterState? { snapshot?.cluster }
+    var activeCluster: ClusterGroup? {
+        guard let cluster, !cluster.activeID.isEmpty else { return nil }
+        return cluster.groups.first { $0.id == cluster.activeID }
+    }
+
+    var clusterNodes: [ClusterNode] {
+        let nodes = cluster?.nodes ?? []
+        // A recently paired computer can be offline before we learn its name.
+        // Match membership by the verified persistent identity only.
+        return trustedRequesters.map { fingerprint in
+            nodes.first { $0.fingerprint == fingerprint } ??
+                ClusterNode(fingerprint: fingerprint, name: "", peer: "", online: false, capacityMiB: 0, os: "", gpu: false)
+        }
+    }
+
+    func node(_ fingerprint: String) -> ClusterNode? {
+        clusterNodes.first { $0.fingerprint == fingerprint }
+    }
+
+    func candidates(for modelID: String?) -> [PeerInfo] {
+        let compatible = peers.filter { $0.supportsLargeModel(modelID) }
+        guard let cluster else { return compatible }
+        let group = activeCluster
+        guard cluster.activeID.isEmpty || group != nil else { return [] }
+        let live = clusterNodes.filter { (group?.members.contains($0.id) ?? true) && $0.online && !$0.peer.isEmpty }
+        return compatible.filter { peer in live.contains { $0.peer == peer.id } }
+    }
+
+    var canEditCluster: Bool {
+        ready && remembersSettings && cluster != nil && !configuring && !localRunActive &&
+            !providingBenchmark && snapshot?.generation?.running != true
+    }
+
+    static func checkedName(_ value: String) -> String? {
+        let name = value.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard (1...32).contains(name.unicodeScalars.count),
+              name.unicodeScalars.allSatisfy({ scalar in
+                  if scalar == "\u{fffd}" { return false }
+                  switch scalar.properties.generalCategory {
+                  case .control, .format, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator: return false
+                  case .spaceSeparator: return scalar == " "
+                  default: return true
+                  }
+              }) else { return nil }
+        return name
+    }
+
+    @discardableResult
+    func setNodeName(_ value: String, fingerprint: String) -> Bool {
+        guard canEditCluster, snapshot?.fingerprint == fingerprint, let name = Self.checkedName(value),
+              name != cluster?.nodeName, canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "setNodeName", fingerprint: fingerprint, nodeName: name))
+        return true
+    }
+
+    @discardableResult
+    func setRisk(_ risk: ClusterRisk) -> Bool {
+        guard canEditCluster, let snapshot, cluster?.managed == true, cluster?.risk != risk.rawValue,
+              canApproveSettings() else { return false }
+        send(AgentCommand(op: "setRisk", fingerprint: snapshot.fingerprint, risk: risk.rawValue))
+        return true
+    }
+
+    func uniqueClusterName(_ name: String, editing group: ClusterGroup?) -> Bool {
+        guard let cluster, let name = Self.checkedName(name) else { return false }
+        return !cluster.groups.contains { $0.id != group?.id && $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    @discardableResult
+    func saveCluster(_ group: ClusterGroup?, name: String, members: Set<String>, fingerprint: String) -> Bool {
+        guard canEditCluster, let cluster, snapshot?.fingerprint == fingerprint,
+              let name = Self.checkedName(name), uniqueClusterName(name, editing: group), (1...8).contains(members.count),
+              group != nil || cluster.groups.count < 16, members.isSubset(of: Set(trustedRequesters)),
+              group.map({ cluster.groups.contains($0) }) ?? true, canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "saveCluster", fingerprint: fingerprint, clusterID: group?.id ?? "",
+                          clusterName: name, members: members.sorted()))
+        return true
+    }
+
+    @discardableResult
+    func selectCluster(_ group: ClusterGroup?) -> Bool {
+        let id = group?.id ?? ""
+        guard canEditCluster, let snapshot, let cluster, cluster.activeID != id,
+              group.map({ cluster.groups.contains($0) }) ?? true, canApproveSettings() else { return false }
+        send(AgentCommand(op: "selectCluster", fingerprint: snapshot.fingerprint, clusterID: id))
+        return true
+    }
+
+    @discardableResult
+    func deleteCluster(_ group: ClusterGroup, fingerprint: String) -> Bool {
+        guard canEditCluster, snapshot?.fingerprint == fingerprint, cluster?.groups.contains(group) == true,
+              canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "deleteCluster", fingerprint: fingerprint, clusterID: group.id))
+        return true
+    }
+
+    var canTestCluster: Bool {
+        guard canEditCluster, canRequest, browsing, !hasSessions, let group = activeCluster else { return false }
+        return clusterNodes.contains { group.members.contains($0.id) && $0.online && !$0.peer.isEmpty }
+    }
+
+    func testCluster(_ group: ClusterGroup) {
+        guard canTestCluster, group == activeCluster, let snapshot, canApprove() else { return }
+        send(AgentCommand(op: "borrowCluster", mib: 1, fingerprint: snapshot.fingerprint, clusterID: group.id))
+    }
+
+    var canPair: Bool {
+        canEditCluster && !providers.contains { pairing($0) }
+    }
+
+    func pair(_ peer: PeerInfo) {
+        guard canPair, canRequest(peer), canApprove() else { return }
+        let old = requested?.id
+        request(peer.id, link: "", mib: 1, seconds: 60)
+        guard requested?.id != old else { return }
+        pairingRequest = requested?.id
+    }
+
+    func pairing(_ session: Session) -> Bool {
+        guard let pairingRequest, let review = reviews[session.id] else { return false }
+        return session.requestID == pairingRequest && review.session.requestID == pairingRequest && review.covers(session) &&
+            session.workload == .memory && session.mib == 1
+    }
+
+    // Only the explicit foreground action on a paired, authenticated session
+    // can upgrade a permission. Pairing alone never establishes trust.
+    @discardableResult
+    func finishPairing(_ session: Session) -> Bool {
+        guard canEditCluster, pairing(session), session.granted, currentProvider(session),
+              reviews[session.id]?.confirmed == true, canApprove(),
+              let devices = snapshot?.known.filter({ $0.id == session.fingerprint }),
+              devices.count == 1, let device = devices.first, canTrust(device) else { return false }
+        send(AgentCommand(op: "trust", fingerprint: session.fingerprint))
+        close(session)
+        return true
+    }
+
     func benchmarkIssue(fingerprint: String) -> String? {
         guard ready, let snapshot, Self.validFingerprint(fingerprint), snapshot.fingerprint == fingerprint,
               remembersSettings else { return "Check this Mac’s identity and saved access settings." }
         if let issue = WholeBenchmark.issue(self, fingerprint: fingerprint) { return issue }
         guard snapshot.offer, enabled.contains(where: { $0.port > 0 }) else {
-            return "Select a network and turn on Offer memory for trusted computers."
+            return "Choose a network in Settings to connect trusted computers."
         }
         if let issue = budget.benchmarkIssue(savedLimitMiB: snapshot.limit) { return issue }
         guard !trustedRequesters.isEmpty else { return "No trusted computers. Review Fingerprint & devices." }
@@ -288,14 +427,16 @@ final class DiscoveryModel: ObservableObject {
     @discardableResult
     func generateCluster(_ item: ClusterModel, peer: String, prompt: String) -> Bool {
         let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let automatic = cluster != nil
+        let eligible = candidates(for: item.id)
         guard ready, browsing, !configuring, !localRunActive, !providingBenchmark, let snapshot,
               snapshot.generation?.running != true, snapshot.persistent,
-              snapshot.peers.contains(where: { $0.id == peer && $0.supportsLargeModel(item.id) }),
+              automatic ? (peer.isEmpty && !eligible.isEmpty) : eligible.contains(where: { $0.id == peer }),
               item.large, item.enabled, !item.busy, snapshot.clusterModels?.contains(item) == true,
               !input.isEmpty, input.utf8.count <= 4096, canApproveFromSheet() else { return false }
         let text = item.id.hasPrefix("qwen3-") ? input.precomposedStringWithCanonicalMapping : input
-        send(AgentCommand(op: "generateCluster", peer: peer, fingerprint: snapshot.fingerprint,
-                          catalogID: item.id, prompt: text))
+        send(AgentCommand(op: "generateCluster", peer: automatic ? nil : peer, fingerprint: snapshot.fingerprint,
+                          catalogID: item.id, prompt: text, clusterID: activeCluster?.id))
         return true
     }
 
@@ -319,7 +460,7 @@ final class DiscoveryModel: ObservableObject {
         !providers.contains { $0.peer == peer.id }
     }
     func providerName(_ session: Session) -> String {
-        let alias = peers.first { $0.id == session.peer }?.name ?? "Provider"
+        let alias = node(session.fingerprint)?.title ?? peers.first { $0.id == session.peer }?.name ?? "Provider"
         return "\(alias) · \(session.fingerprint.prefix(8))"
     }
     var ready: Bool { started && snapshot != nil && !resetting && !pressure && !restartingForUpdate }
@@ -452,9 +593,16 @@ final class DiscoveryModel: ObservableObject {
         let selected = links ?? enabled.map(\.id)
         guard (1...MemoryBudget.protocolLimit).contains(quota) else { return }
         configID += 1
-        let command = AgentCommand(op: "configure", browse: !selected.isEmpty && (browse ?? browsing),
-                                   offer: !selected.isEmpty && (offer ?? offering), links: selected,
-                                   limit: quota, configID: configID, saveSettings: diagnosticLaunch ? nil : true)
+        // Restore can be skipped at login for safety. An explicit network
+        // selection also opts the desktop into its saved risk policy.
+        let risk = remembersSettings ? cluster.flatMap { ClusterRisk(rawValue: $0.risk) } : nil
+        let managed = risk != nil || cluster?.managed == true
+        let connected = !selected.isEmpty && (browse ?? (managed || browsing))
+        if managed, connected, !offering { events?.requestPermission() }
+        let command = AgentCommand(op: "configure", browse: connected,
+                                   offer: managed ? connected : (!selected.isEmpty && (offer ?? offering)), links: selected,
+                                   limit: quota, configID: configID, saveSettings: diagnosticLaunch ? nil : true,
+                                   risk: risk?.rawValue)
         desired = command
         requested = nil
         reviews.removeAll()
@@ -465,13 +613,13 @@ final class DiscoveryModel: ObservableObject {
     func setBrowsing(_ on: Bool) { configure(browse: on) }
 
     func setOffering(_ on: Bool) {
-        guard ready, !on || !enabled.isEmpty else { return }
+        guard cluster?.managed != true, ready, !on || !enabled.isEmpty else { return }
         if on { events?.requestPermission() }
         configure(offer: on)
     }
 
     func setLimit(_ mib: Int) {
-        guard mib > 0, mib <= budget.ceiling else { return }
+        guard cluster?.managed != true, mib > 0, mib <= budget.ceiling else { return }
         configure(limit: mib)
     }
 
@@ -677,11 +825,26 @@ final class DiscoveryModel: ObservableObject {
         reviews[session.id]?.repetitions = count
     }
 
+    func reviewedProvider(_ session: Session) -> Bool {
+        if session.clusterBorrow == true {
+            // The desktop agent already pinned and verified this memory lease.
+            // Recheck local trust and the selected scope on every action.
+            guard ready, remembersSettings, !configuring, let cluster, currentProvider(session),
+                  session.granted, session.workload == .memory, !session.adaptive, session.known,
+                  session.caller == "desktop", session.reconnect == true, session.trusted == true,
+                  session.requestedUnlimited == true, session.noTimeLimit,
+                  trustedRequesters.contains(session.fingerprint) else { return false }
+            return cluster.activeID.isEmpty || activeCluster?.members.contains(session.fingerprint) == true
+        }
+        guard let review = reviews[session.id] else { return false }
+        return review.confirmed && Self.repetitionRange.contains(review.repetitions) && review.covers(session)
+    }
+
     func test(_ session: Session) {
         guard session.state == "active", currentProvider(session), session.workload.desktopRequestable,
-              let review = reviews[session.id], review.confirmed, Self.repetitionRange.contains(review.repetitions),
-              review.covers(session), consent(session, compared: true) else { return }
-        send(AgentCommand(op: "test", id: session.id, repetitions: session.workload == .moe ? review.repetitions : nil))
+              reviewedProvider(session), consent(session, compared: true) else { return }
+        let repetitions = session.workload == .moe ? reviews[session.id]?.repetitions : nil
+        send(AgentCommand(op: "test", id: session.id, repetitions: repetitions))
     }
 
     func schedule(_ session: Session, goal: ScheduleGoal) {

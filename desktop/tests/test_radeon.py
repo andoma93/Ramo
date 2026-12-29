@@ -48,5 +48,5 @@ class RadeonTest(unittest.TestCase):
     def test_setup_next_action(self):
         self.entry.update(enabled=True, state="ready")
         self.assertIn("2048", summary(self.state, self.entry))
-        self.assertIn("Offer memory", summary(dict(self.state, limit=2048), self.entry))
+        self.assertIn("trusted network", summary(dict(self.state, limit=2048), self.entry))
         self.assertIn("trusted", summary(dict(self.state, limit=2048, offer=True), self.entry))

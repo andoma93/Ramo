@@ -4,26 +4,25 @@
 
 **Let an app borrow memory from a nearby computer, with permission.**
 
-Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
+Ramo connects trusted computers directly. Each computer can coordinate its own clusters and lend resources to others. Ramo chooses available members for each request and reserves memory only when needed. There is no central server, relay, cloud account or permanent leader.
 
-> **Developer preview 0.37.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.37.0).
+> **Developer preview 0.38.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.38.0).
 
-**Start on a Mac.** Click **Choose a model** or open **Settings → Cluster models**. Set up [DeepSeek V2 Lite or Qwen3 30B](CLUSTER_MODELS.md) on two trusted Macs. Turn on **Offer memory** on the provider, then choose **Ask a question** on the requester. For short text answers from [OpenCode](integrations/opencode/README.md), open **Settings → OpenCode**.
+**Start a cluster.** [Pair and trust the computers once](RESOURCES.md#create-a-cluster). Click the pencil to name this computer. Choose **New cluster**, name the group and select its members. Offline members return automatically. To ask a question, enable [DeepSeek V2 Lite or Qwen3 30B](CLUSTER_MODELS.md) on compatible computers. Choose **Ask a question** or use [OpenCode](integrations/opencode/README.md).
 
-**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. For DeepSeek V2 Lite, a [Linux PC with an AMD Vulkan GPU](linux-vulkan/README.md) can also run the final four layers. The [Debian package](https://github.com/andoma93/Ramo/releases/download/v0.37.0/ramo_0.37.0_amd64.deb) updates an existing Ramo PC without reinstalling Debian.
+**Upgrading from 0.37 or earlier?** On selected networks, sharing now comes with discovery. Existing trust can allow incoming work even if you previously only browsed. Review your networks and paired devices before upgrading. The default **Medium-high** risk makes 85% of current headroom available after the system reserve. [Review the limits and revoke access](RESOURCES.md#choose-a-limit).
+
+**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. For DeepSeek V2 Lite, a [Linux PC with an AMD Vulkan GPU](linux-vulkan/README.md) can also run the final four layers. The [Debian package](https://github.com/andoma93/Ramo/releases/download/v0.38.0/ramo_0.38.0_amd64.deb) updates an existing Ramo PC without reinstalling Debian.
 
 **How Ramo chooses a connection.** [Measurements and trade-offs](TRANSPORT.md) explain when to use a second connection and how SSD reads affect generation.
 
 The [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) and [paired Qwen benchmark](macOS/PAIRED_BENCHMARK.md) use the smaller 4-bit checkpoint. The paired benchmark requires a matching development runner on the requester. Use a trusted LAN and public test data.
 
-To [check memory on a trusted Mac](macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory), enable **Sharing limit → Share memory diagnostics** on the provider. The optional reading works before a grant, even when a benchmark cannot start.
+To [check memory on a trusted Mac](macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory), enable **Share memory diagnostics** on the provider. The optional reading works before a grant, even when a benchmark cannot start.
 
 [Linux and Windows](desktop/README.md) · [Python SDK and CLI](sdk/) · [Protocol](agent/README.md) · [Test coverage](VALIDATION.md) · [Benchmarks](BENCHMARKS.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/Nearby-Dark.png">
-  <img src="brand/Nearby-Light.png" width="840" alt="Nearby on macOS with sample data, sharing controls and a memory limit">
-</picture>
+![Example cluster with a model ready for automatic routing](brand/Cluster-Example.png)
 
 ## What you can try
 
@@ -36,7 +35,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 - **Choose a stage automatically.** Let Ramo [size a Qwen3 stage](MODELS.md#choose-a-stage-automatically) using available memory, grant limits and measured link latency before sending any weights.
 - **Connect a local application.** Run [`ramo serve`](sdk/API.md) to use chat or text completions with an OpenAI-compatible client. It runs locally by default. Peer delegation requires a separate decision at startup.
 - **Trust a computer.** Open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. [Trust a verified computer](RESOURCES.md#grant-and-revoke-access) to allow all current Ramo workloads supported on this provider, across enabled links. Trust survives quitting. A trusted requester can stay connected without a time limit while you share.
-- **Set a live sharing limit.** Drag the slider, enter an exact number or use the recommendation. The provider keeps a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
+- **Choose a risk level.** Ramo tracks free memory, protects a system reserve and can interrupt transfers under pressure. See [the budget rules](RESOURCES.md#choose-a-limit).
 - **Approve a known peer until revoked.** Save a narrow permission after checking fingerprints. New sessions still require the owner to offer on the approved link. [Review or revoke a decision](RESOURCES.md#grant-and-revoke-access).
 - **Compare CPU and GPU execution.** Test a local GGUF on the GPU and compare independent requests using the [hardware benchmark](RESOURCES.md#benchmark-independent-generations).
 - **Borrow memory from several computers.** Request up to eight direct grants. Each provider enforces its own quota and session lifetime. Check the combined capacity, then revoke one grant and read a block on another provider.
@@ -54,11 +53,11 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 1. On each Apple silicon Mac running macOS 14 or later, [build the matching app from source](#build-on-a-mac) or get the matching DMG from [Releases](https://github.com/andoma93/Ramo/releases). The integrated SDK requires a requester running 0.23.0 or later.
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
-3. On a fresh install Ramo browses eligible local connections together. Review **Settings → Networks** before turning on **Offer memory** on the lender. If you have saved a selection, use **Select all local networks** to include other available links. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
-4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
+3. Allow local network access and review **Settings → Networks**. On a fresh install Ramo selects eligible local links. Both discovery and sharing use these links.
+4. Ramo restores matching saved networks, risk, name and selected cluster on relaunch. **Stop all** saves an empty network selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
 5. Follow the [desktop demo](#desktop-demo). Quitting ends current grants while keeping your choices for next time. To remove recognition, open **Settings → Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
 
-If discovery is empty, check both switches, selected interfaces and **System Settings → Privacy & Security → Local Network**. A firewall, guest isolation or filtered multicast can interfere. **Enter address** accepts a private or link-local IP and port on the selected interface. Use the details shown by the lender. A link-local IPv6 zone, if supplied, must name the requester's selected interface. A manual connection follows the same identity and approval flow.
+If discovery is empty, check selected interfaces and **System Settings → Privacy & Security → Local Network**. A firewall, guest isolation or filtered multicast can interfere. **Enter address** accepts a private or link-local IP and port on the selected interface. Use the details shown by the lender. A link-local IPv6 zone, if supplied, must name the requester's selected interface. A manual connection follows the same identity and approval flow.
 
 ### Build on a Mac
 
@@ -113,12 +112,9 @@ The simulator trusts its in-process endpoints. Identifiers are local to one simu
 
 ## Desktop demo
 
-1. Open Ramo on both computers. Set the lender's **Sharing limit** to at least 256 MiB. Choose the same trusted network on both computers and enable the roles above. No internet connection is needed after installation.
-2. On the requester, select the lender in **Nearby**, choose **Request…**, and review a request for 256 MiB and 600 seconds. Select **Memory test** and choose **Connect**.
-3. On first contact, open **Fingerprint & devices** on the lender. Compare the entire lender fingerprint with the one displayed by the requester. Cancel if they differ. Choose **Confirm & request**. Later requests to a verified trusted peer can proceed directly.
-4. On the lender, open **Pending** or use **Review** in the notification. Compare the requester's entire fingerprint with the one on the requesting screen. Choose **Allow once**. If the lender reduces the amount or duration, the requester must accept the new terms.
-5. On the requester, choose **Test memory**. Ramo probes verified routes, writes generated bytes, reads them back, compares them and releases the block. The permission stays active until stopped or expired.
-6. On the lender, choose **Stop sharing** during another test. The opposite grant, if any, stays active. A matching saved permission can approve a future request. Use **Revoke access** to withdraw the permission itself. Losing a local interface ends sessions using it. Explicitly changing the network settings or quota ends every session in that app.
+1. Select the same local network on both computers. Choose **Pair** and compare both full fingerprints. For ongoing access, [trust each other](RESOURCES.md#grant-and-revoke-access) and stop the pairing session.
+2. Choose **New cluster**, give it a name and select the other computer. To test memory, expand the member list and choose **Borrow 1 MiB**. Ramo chooses an available member and requests a lease. **Test memory** writes generated bytes, reads them back and compares them.
+3. Choose **Stop** on either computer to release the grant. **Revoke access** withdraws permission for future requests. A cluster selection only controls outbound work.
 
 The [Linux and Windows preview](desktop/README.md) uses the same protocol and a separate desktop layout. See [validation](VALIDATION.md) for the limits of current testing.
 
@@ -128,16 +124,16 @@ All computers are equal peers. The requester is the **coordinator** for one job.
 
 | Screen | Information | Actions |
 | --- | --- | --- |
-| Nearby | Unverified discovery names and available connections | Request memory, enter an address, inspect connections |
+| Cluster | Trusted names, active group and availability | Pair, name computers, create groups, test memory |
 | Incoming request | Requesting device, verification state, purpose, memory limit, duration, and optional compute | Allow once, save limits, trust, reduce limits, decline, block |
 | Sharing now | Device, bytes reserved and in use, current connection, time left, and memory pressure | Stop one session or stop all sharing |
-| Settings | Allowed networks, resource limits, paired devices, and notification status | Pause offers, forget a device, change limits |
+| Settings | Networks, paired devices, models and notification status | Choose networks, manage model access, forget a device |
 
 Notifications are local. On macOS, **Review** opens the current request and **Decline** rejects it. Linux and Windows users can always review the request in the window. An alert cannot grant access.
 
 ### Try a second provider
 
-Keep the first lease open and request another computer from **Nearby**. If the first grants 256 MiB and the second offers 128 MiB, accepting the offer gives 384 MiB across two leases. Each block must fit on its own provider. The requester decides where to allocate data. Ramo never moves a block to another provider automatically.
+Add both trusted computers to a cluster. The Linux and Windows RAM test can split one total across multiple providers. Each block must fit on its own provider. A single model answer currently uses the requesting Mac and one compatible member.
 
 The [Python CLI](sdk/README.md) can keep both blocks open for a read-back check. First [enable SDK & benchmarks and pair the providers](sdk/README.md#use-one-computer-identity). Keep the requester app open and run these commands from the repository root with Python 3.10 or later.
 
@@ -201,7 +197,7 @@ Coordinator  <------ local discovery ------>  Provider agent
 
 Only offering peers listen for incoming network requests. The desktop app owns the consent UI. Disabling offers withdraws the announcement. Applying changed settings stops all sessions in that app. Either owner can end an individual grant at any time.
 
-The desktop app and integrated SDK use **one computer fingerprint per OS account**. Pair once in the desktop apps. On the requester, enable **SDK & benchmarks** under **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. Keep Ramo open with **Browse nearby** on and select only the networks you intend to use. The provider can reuse its existing desktop trust, including for Qwen3. A one-time or limited approval keeps its original scope.
+The desktop app and integrated SDK use **one computer fingerprint per OS account**. Pair once in the desktop apps. On the requester, enable **SDK & benchmarks** under **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. Keep Ramo open and select only the networks you intend to use. The provider can reuse its existing desktop trust, including for Qwen3. A one-time or limited approval keeps its original scope.
 
 While enabled, other programs under your OS account can request resources from paired computers. They get isolated sessions and cannot use the SDK to approve requests, edit pairings or obtain the private key. Turning this off ends integrated sessions and preserves computer trust. Peer commands use this mode by default. Python callers opt in with `Client(persistent=True, reconnect=True)`. See [SDK setup and upgrades](sdk/README.md#use-one-computer-identity).
 
@@ -737,6 +733,13 @@ Keep private experiments, machine-specific files and model weights outside the p
 ## License
 
 Ramo is available under the [MIT License](LICENSE). Sparkle and its bundled components retain their [upstream licenses](https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE). The Mac helper includes [MLX](https://github.com/ml-explore/mlx) and Metal C++ license notices. The desktop builds also include third-party dependency notices. No model weights are distributed.
+
+### Automatic clusters · 0.38
+
+- [x] Name computers over authenticated connections, remember trusted names offline and save coordinator-owned groups.
+- [x] Size new grants from current headroom and the local risk level. Retain system pressure checks, explicit revocation and model permissions.
+- [x] Split RAM tests across available members. Route app and OpenCode generations to one eligible provider, retrying setup only before prompt processing. Scope integrated SDK connections to the selected group.
+- [ ] Measure multi-provider generation and per-model latency before extending the current two-computer layer split.
 
 ## First contribution
 

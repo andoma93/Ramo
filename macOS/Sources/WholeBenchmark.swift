@@ -81,7 +81,7 @@ extension MemoryBudget {
     func benchmarkIssue(savedLimitMiB: Int) -> String? {
         let missing = Self.benchmarkMiB - max(0, savedLimitMiB)
         guard missing > 0 else { return benchmarkMemoryIssue }
-        let limit = "Saved limit is \(missing.formatted()) MiB short. Set Sharing limit to at least 4,096 MiB and save."
+        let limit = "Current budget is \(missing.formatted()) MiB short. Free up memory or review the risk level."
         return [limit, benchmarkMemoryIssue].compactMap { $0 }.joined(separator: " ")
     }
 }
@@ -280,7 +280,7 @@ struct WholeBenchmarkPane: View {
                 .font(.system(.title2, design: .rounded).bold())
             if model.providingBenchmark {
                 WholeBenchmarkStatus(model: model)
-                Text("Stopping this run keeps trust in place. To prevent future requests, turn off Offer memory or revoke trust in Fingerprint & devices.")
+                Text("Stopping this run keeps trust in place. To prevent future requests, remove the network or revoke trust in Fingerprint & devices.")
                     .foregroundStyle(.secondary)
             } else if let report = runner.report {
                 Label("24 of 24 replies matched · \(seconds(report.totalNs)) total", systemImage: "checkmark.circle.fill")
@@ -304,7 +304,7 @@ struct WholeBenchmarkPane: View {
                     }
                     Divider()
                     Label("Trusted computers", systemImage: "checkmark.shield").fontWeight(.semibold)
-                    Text("With Offer memory on, trusted computers can run these public groups automatically within a 4,096 MiB budget. They receive verified replies, timings and memory statistics. If a reply differs, Ramo can report the prompt label and first differing token position. No replies from that group are sent.")
+                    Text("On selected networks, trusted computers can run these public groups automatically within a 4,096 MiB budget. They receive verified replies, timings and memory statistics. If a reply differs, Ramo can report the prompt label and first differing token position. No replies from that group are sent.")
                         .font(.callout).foregroundStyle(.secondary)
                     if let issue = model.benchmarkIssue(fingerprint: fingerprint), issue != localIssue {
                         Text(issue).font(.callout).foregroundStyle(.secondary)

@@ -3,6 +3,11 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	NodeName             string   `json:"nodeName,omitempty"`
+	ClusterName          string   `json:"clusterName,omitempty"`
+	ClusterID            string   `json:"clusterID,omitempty"`
+	Members              []string `json:"members,omitempty"`
+	Risk                 string   `json:"risk,omitempty"`
 	openCodeJob          *openCodeJob
 	OpenCodeEnabled      *bool  `json:"openCodeEnabled,omitempty"`
 	Prompt               string `json:"prompt,omitempty"`
@@ -41,6 +46,7 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
+	Cluster              *clusterView       `json:"cluster,omitempty"`
 	Vulkan               string             `json:"vulkan,omitempty"`
 	OpenCode             *openCodeView      `json:"openCode,omitempty"`
 	Generation           *clusterGeneration `json:"generation,omitempty"`
@@ -100,10 +106,11 @@ type person struct {
 	Access      *accessView `json:"access,omitempty"`
 }
 type sessionView struct {
-	WholeJob  bool   `json:"wholeJob,omitempty"`
-	RequestID string `json:"requestID,omitempty"`
-	Reconnect bool   `json:"reconnect,omitempty"`
-	Caller    string `json:"caller,omitempty"`
+	ClusterBorrow bool   `json:"clusterBorrow,omitempty"`
+	WholeJob      bool   `json:"wholeJob,omitempty"`
+	RequestID     string `json:"requestID,omitempty"`
+	Reconnect     bool   `json:"reconnect,omitempty"`
+	Caller        string `json:"caller,omitempty"`
 	// Provider desktop only. Zero means no current measurement.
 	WorkerRSSBytes int64 `json:"workerRSSBytes,omitempty"`
 
@@ -130,6 +137,7 @@ type sessionView struct {
 	Result             string        `json:"result"`
 }
 type packet struct {
+	Node *clusterAdvert `json:"node,omitempty"`
 	// Only a rejected public benchmark can add these to the final close.
 	QwenFailure    byte              `json:"qwenFailure,omitempty"`
 	QwenMismatchAt wholePosition     `json:"qwenMismatchAt,omitempty"`

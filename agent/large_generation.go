@@ -15,6 +15,7 @@ type clusterGeneration struct {
 	// Private routing state for the child session. The optional second
 	// prompt socket has its own interface-scoped cancellation.
 	controlLink, dataLink string
+	startedPrompt         bool
 	openCodeJob           *openCodeJob
 	Model                 string `json:"model"`
 	Status                string `json:"status"`
@@ -68,25 +69,47 @@ func (a *agent) generationLocked(c command) {
 		g.Status = "Enable this model in the full Ramo app on Apple silicon."
 		return
 	}
-	routes := a.routesLocked(c)
-	if len(routes) == 0 {
-		g.Status = "Keep the other computer nearby and select a shared network."
-		return
+	// Freeze routes and a separate TLS allowlist for each attempt. A later
+	// discovery update cannot redirect the prompt to another trusted device.
+	type attempt struct {
+		bridge *sdkBridge
+		routes []route
+		name   string
 	}
-	// A built-in caller has no local SDK socket and cannot access any other
-	// session. Only peers trusted in BOTH directions can process user inputs.
-	b := &sdkBridge{owner: a, catalog: a.catalog, links: map[string]string{}, pins: map[string]bool{}}
-	for pin, blocked := range a.known {
-		if !blocked && a.me.access[pin] == trustedRule() {
-			b.pins[pin] = false
+	var targets []attempt
+	add := func(routes []route, pins map[string]bool, name string) {
+		if len(routes) == 0 || len(pins) == 0 {
+			return
 		}
+		b := &sdkBridge{owner: a, catalog: a.catalog, links: map[string]string{}, pins: pins}
+		for _, r := range routes {
+			b.links[r.link] = a.links[r.link].networkKey(a.me.fingerprint)
+		}
+		targets = append(targets, attempt{b, routes, name})
 	}
-	if len(b.pins) == 0 {
-		g.Status = "Trust the other computer in Fingerprint & devices first."
+	if a.cluster != nil {
+		if c.openCodeJob == nil && c.ClusterID != a.cluster.ActiveID {
+			g.Status = "The selected cluster changed. Try again."
+			return
+		}
+		for _, n := range a.clusterTargetsLocked(m.code) {
+			if c.openCodeJob == nil && c.Peer != "" && c.Peer != n.peer {
+				continue
+			}
+			add(a.routesLocked(command{Peer: n.peer}), map[string]bool{n.pin: false}, n.Name)
+		}
+	} else {
+		pins := map[string]bool{}
+		for pin, blocked := range a.known {
+			if !blocked && a.me.access[pin] == trustedRule() {
+				pins[pin] = false
+			}
+		}
+		add(a.routesLocked(c), pins, "")
+	}
+	if len(targets) == 0 {
+		g.Status = "No available cluster member. Check mutual trust, the model and free memory."
 		return
-	}
-	for _, r := range routes {
-		b.links[r.link] = a.links[r.link].networkKey(a.me.fingerprint)
 	}
 	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
 	worker, run := a.worker, a.run
@@ -94,9 +117,22 @@ func (a *agent) generationLocked(c command) {
 	a.stopGeneration = stop
 	g.Status, g.Running = "Checking both computers…", true
 	go func() {
-		child := b.outbound(&device, worker, run)
 		defer stop()
-		status := a.runGeneration(ctx, child, g, m, routes, c.Prompt)
+		status := "Stopped"
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			child := target.bridge.outbound(&device, worker, run)
+			a.mu.Lock()
+			g.controlLink, g.dataLink, g.Details = "", "", target.name
+			a.mu.Unlock()
+			status = a.runGeneration(ctx, child, g, m, target.routes, c.Prompt)
+			// A partial prompt or answer must never be replayed automatically.
+			if g.startedPrompt {
+				break
+			}
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if ctx.Err() != nil {
@@ -143,7 +179,7 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 		}
 		if len(child.out) != 1 {
 			child.mu.Unlock()
-			return nil, "Check mutual trust, Offer memory and 2 GiB of sharing space on the other computer."
+			return nil, "Check mutual trust and at least 2 GiB of available cluster capacity."
 		}
 		s := child.out[0]
 		state, valid := s.State, child.live(s) && s.Reconnect && s.RequestID == requestID && s.Mib == largeBudgetMiB
@@ -272,12 +308,21 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 	// Generation must wait for the preceding token on the suffix.
 	prefill, stopPrefill := context.WithCancel(s.ctx)
 	defer stopPrefill()
+	if ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+		return "Stopped"
+	}
+	a.mu.Lock()
+	g.startedPrompt = true
+	a.mu.Unlock()
 	rows := prefix.largePrompt(prefill, ids, m.vocabulary)
 	var first, last time.Time
 	defer func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		g.Details = fmt.Sprintf("%d layers here · %d remote · %s", split, m.layers-split, network)
+		if g.Details != "" {
+			g.Details += " · "
+		}
+		g.Details += fmt.Sprintf("%d layers here · %d remote · %s", split, m.layers-split, network)
 		if !first.IsZero() {
 			g.Details += fmt.Sprintf(" · first token %.2f s", first.Sub(started).Seconds())
 			if g.Tokens > 1 && last.After(first) {
@@ -357,7 +402,7 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 func (a *agent) generationAllowed(pin, model string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.browse && a.trustsLocked(pin) && a.catalog.allowed(model)
+	return a.browse && a.trustsLocked(pin) && a.inClusterLocked(pin) && a.catalog.allowed(model)
 }
 
 func (e *engine) largePrompt(ctx context.Context, ids []uint32, vocabulary uint32) <-chan []byte {

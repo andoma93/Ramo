@@ -64,9 +64,12 @@ private struct NetworkIllustration: View {
 
 private enum Panel: Identifiable {
     case devices, clusterModels, question, openCode, quota, local, request(PeerInfo?)
+    case rename, editCluster(ClusterGroup?)
 
     var id: String {
         switch self {
+        case .rename: "rename"
+        case .editCluster(let group): "group-" + (group?.id ?? "new")
         case .devices: "devices"
         case .clusterModels: "clusterModels"
         case .question: "question"
@@ -85,7 +88,7 @@ private enum Workspace {
 // Discovery can suggest a next step. It cannot establish trust, confirm a
 // remote model or authorize a download. All actions keep their normal review.
 enum HomeAction: Equatable {
-    case waiting, offline, networks, browse, choose, manage, progress, ask(String), answer(String)
+    case waiting, offline, networks, browse, pair, choose, manage, progress, ask(String), answer(String)
 
     @MainActor init(_ model: DiscoveryModel) {
         guard model.ready else { self = .waiting; return }
@@ -94,6 +97,7 @@ enum HomeAction: Equatable {
         if model.networks.isEmpty { self = .offline; return }
         if model.enabled.isEmpty { self = .networks; return }
         if !model.browsing { self = .browse; return }
+        if model.cluster != nil && model.clusterNodes.isEmpty && model.remembersSettings { self = .pair; return }
         if let item = DevicesSheet.questionModel(model) {
             if let result = model.snapshot?.generation, result.model == item.id, result.tokens > 0 {
                 self = .answer(item.displayName)
@@ -114,7 +118,7 @@ enum HomeAction: Equatable {
 
     var actionLabel: String? {
         switch self {
-        case .waiting: nil
+        case .waiting, .pair: nil
         case .networks: "Choose networks"
         case .browse: "Start browsing"
         case .offline, .choose: "Choose a model"
@@ -266,6 +270,8 @@ struct NearbyView: View {
             }
         }) { item in
             switch item {
+            case .rename: ClusterEditor(model: model, rename: true)
+            case .editCluster(let group): ClusterEditor(model: model, group: group)
             case .devices: DevicesSheet(model: model)
             case .clusterModels: DevicesSheet(model: model, showingModels: true)
             case .question: DevicesSheet(model: model, showingModels: true, startQuestion: true)
@@ -329,26 +335,109 @@ struct NearbyView: View {
                 SessionCard(model: model, session: session, incoming: false)
                     .id(session.reviewKey)
             }
+            if let cluster = model.cluster, model.remembersSettings,
+               !model.clusterNodes.isEmpty || !cluster.groups.isEmpty {
+                clusterBar(cluster)
+            }
             if !model.hasSessions { startCard(HomeAction(model)) }
             if model.ready && model.browsing && !model.enabled.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Nearby").font(RamoStyle.title).foregroundStyle(ink)
-                        .accessibilityAddTraits(.isHeader)
-                    if model.peers.isEmpty {
-                        HStack(spacing: 14) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.title2).foregroundStyle(accent).accessibilityHidden(true)
-                            Text("Open Ramo on another computer on the same network and turn on Offer memory.")
-                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, 12)
-                    } else {
-                        ForEach(model.peers) { peer in peerCard(peer) }
-                    }
-                }
+                nearbyComputers
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func clusterBar(_ cluster: ClusterState) -> some View {
+        let group = model.activeCluster
+        let nodes = model.clusterNodes.filter { group?.members.contains($0.id) ?? cluster.activeID.isEmpty }
+        let online = nodes.filter(\.online)
+        let names = online.prefix(2).map(\.title).joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(accent).font(.title2)
+                    .accessibilityHidden(true)
+                if cluster.groups.isEmpty {
+                    Text(nodes.isEmpty ? "Pair a computer" : "All trusted computers")
+                        .font(RamoStyle.title).accessibilityAddTraits(.isHeader)
+                } else {
+                    Menu {
+                        Button { model.selectCluster(nil) } label: {
+                            Label("All trusted computers", systemImage: cluster.activeID.isEmpty ? "checkmark" : "desktopcomputer")
+                        }
+                        Divider()
+                        ForEach(cluster.groups) { choice in
+                            Button { model.selectCluster(choice) } label: {
+                                Label(choice.name, systemImage: choice.id == cluster.activeID ? "checkmark" : "square.stack")
+                            }
+                        }
+                    } label: {
+                        Text(verbatim: group?.name ?? "All trusted computers").font(RamoStyle.title).lineLimit(1)
+                    }
+                    .frame(maxWidth: 280, alignment: .leading)
+                    .accessibilityLabel("Active cluster").accessibilityValue(group?.name ?? "All trusted computers")
+                    .disabled(!model.canEditCluster)
+                }
+                Spacer(minLength: 4)
+                if let group {
+                    Button("Edit…") { panel = .editCluster(group) }
+                        .disabled(!model.canEditCluster).accessibilityLabel("Edit cluster")
+                }
+                if !model.clusterNodes.isEmpty {
+                    Button { panel = .editCluster(nil) } label: {
+                        Label("New cluster", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canEditCluster || cluster.groups.count >= 16)
+                }
+            }
+            if !nodes.isEmpty {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(nodes) { node in
+                            HStack {
+                                Image(systemName: node.os == "macOS" ? "laptopcomputer" : "desktopcomputer")
+                                    .foregroundStyle(accent).accessibilityHidden(true)
+                                Text(verbatim: node.title).fontWeight(.medium)
+                                Text(verbatim: String(node.id.prefix(8))).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(verbatim: node.details).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                        if let group {
+                            Button("Borrow 1 MiB") { model.testCluster(group) }
+                                .disabled(!model.canTestCluster)
+                                .help("Test automatic routing. Choose Stop to release the memory.")
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    HStack {
+                        Text("\(online.count) of \(nodes.count) online").monospacedDigit().fixedSize()
+                        if !names.isEmpty {
+                            Text(verbatim: "· " + names + (online.count > 2 ? " +\(online.count - 2)" : ""))
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var nearbyComputers: some View {
+        let known = Set(model.clusterNodes.map(\.peer).filter { !$0.isEmpty })
+        let nearby = model.peers.filter { !known.contains($0.id) }
+        if !nearby.isEmpty || model.clusterNodes.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Nearby").font(.headline).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
+                if nearby.isEmpty {
+                    Label("Open Ramo on another computer on the same network.", systemImage: "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(nearby) { peer in peerCard(peer) }
+                }
+            }
+        }
     }
 
     private func startCard(_ action: HomeAction) -> some View {
@@ -400,15 +489,15 @@ struct NearbyView: View {
         case .networks:
             return ("Choose a network", "Select where to look for nearby computers. You control what this Mac shares.")
         case .browse:
-            return ("Find nearby computers", "Look for Ramo on your selected networks. Your sharing settings stay the same.")
+            return ("Find nearby computers", "Connect to trusted computers and discover new ones on selected networks.")
+        case .pair:
+            return ("Pair a computer", "Choose Pair below and compare fingerprints on both screens. Trust each computer once to use it in a cluster.")
         case .choose:
-            return ("Use two computers", "Choose the same model on both computers. DeepSeek also works with a supported AMD GPU on Linux.")
+            return ("Choose a model", "Enable the same model on the computers you want to use. Ramo handles the connections.")
         case .manage:
-            if model.peers.contains(where: { peer in
-                model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled && peer.supportsLargeModel($0.id) }) == true
-            }) {
+            if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled && !model.candidates(for: $0.id).isEmpty }) == true {
                 if model.trustedComputers.isEmpty {
-                    return ("Pair your computers", "Choose Request… below and verify the fingerprints. Trust must be mutual.")
+                    return ("Pair your computers", "Choose Pair below and verify the fingerprints on both computers.")
                 }
                 return ("Your models", "Open a model to ask a question or check its setup.")
             }
@@ -416,7 +505,7 @@ struct NearbyView: View {
         case .progress:
             return ("Updating model files", "Check progress and manage files on this Mac.")
         case .ask(let name):
-            return (name, "Ramo checks that both computers trust each other before starting.")
+            return (name, "Ramo chooses an available computer for each request.")
         case .answer(let name):
             return (name, "Read your last answer or ask a new question.")
         }
@@ -424,7 +513,7 @@ struct NearbyView: View {
 
     private func perform(_ action: HomeAction) {
         switch action {
-        case .waiting: break
+        case .waiting, .pair: break
         case .networks:
             showNetworks = true
             workspace = .settings
@@ -443,60 +532,60 @@ struct NearbyView: View {
     }
 
     private var sharing: some View {
-        VStack(spacing: 0) {
+        let cluster = model.cluster
+        let risk = ClusterRisk(rawValue: cluster?.risk ?? "") ?? .mediumHigh
+        let name = cluster?.nodeName.isEmpty == false ? cluster?.nodeName ?? model.alias : model.alias
+        return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 16) {
-                Toggle("Offer memory", isOn: Binding(get: { model.offering }, set: { model.setOffering($0) }))
-                    .toggleStyle(.switch).font(.headline)
-                    .disabled(!model.ready || model.enabled.isEmpty)
-                    .help("Advertise this Mac’s alias and software versions on selected networks. Saved permissions apply.")
-                VStack(alignment: .leading, spacing: 3) {
-                    if model.hasSessions {
-                        Text("Changing sharing, networks or the limit ends active sessions.")
-                    } else if model.offering {
-                        Text(model.savedPermissions.isEmpty ? "Your alias and software versions are visible on selected networks." :
-                             "Your alias and software versions are visible. Saved permissions apply.")
-                    } else if model.enabled.isEmpty {
-                        Text("Choose a network in Settings to share.")
-                    } else {
-                        Text(model.savedPermissions.isEmpty ? "Offering shows your alias and software versions on selected networks." :
-                             "Offering shows your alias and software versions. Saved permissions apply.")
+                Image(systemName: "laptopcomputer").font(.title2).foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Button { panel = .rename } label: {
+                        HStack(spacing: 6) {
+                            Text(verbatim: name).font(.headline).lineLimit(1).truncationMode(.middle)
+                            Image(systemName: "pencil").font(.callout)
+                        }
                     }
-                    if model.offering && model.notificationWarning {
-                        Label("Alerts off. Check Pending for requests.", systemImage: "bell.slash")
+                    .buttonStyle(.plain).disabled(!model.canEditCluster)
+                    .accessibilityLabel("Rename this Mac").accessibilityValue(name)
+                    .help("Choose the name shown to trusted computers")
+                    Group {
+                        if !model.offering {
+                            Text("Disconnected")
+                        } else if let incoming = model.snapshot?.incoming {
+                            Text(incoming.granted ? "Sharing \(Hardware.memory(incoming.mib))" : "Incoming request")
+                        } else if model.budget.ceiling == 0 {
+                            Label(model.budget.pauseLabel, systemImage: "pause.circle")
+                        } else if cluster?.capacityMiB == 0 {
+                            Text("No capacity available")
+                        } else {
+                            Text("Up to \(Hardware.memory(cluster?.capacityMiB ?? model.sharingLimit)) on demand")
+                                .monospacedDigit()
+                        }
                     }
-                    if model.ready && model.budget.ceiling == 0 {
-                        Label(model.budget.pauseLabel, systemImage: "pause.circle")
-                    } else if model.ready, let limit = model.sharingLimit, limit > model.budget.ceiling {
-                        Label("Live maximum · \(Hardware.memory(model.budget.ceiling))", systemImage: "exclamationmark.triangle")
-                    } else if model.offering, !model.hasSessions, let limit = model.sharingLimit, limit < 2048,
-                              model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) == true {
-                        Label("Sharing a two-Mac model needs at least 2 GiB.", systemImage: "info.circle")
+                    .foregroundStyle(.secondary).font(.callout)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if model.offering && model.notificationWarning {
+                    Image(systemName: "bell.slash").foregroundStyle(.secondary)
+                        .accessibilityLabel("Alerts off").help("Alerts off. Check Pending for requests.")
+                }
+                Picker("Risk", selection: Binding(get: { risk }, set: { model.setRisk($0) })) {
+                    ForEach(ClusterRisk.allCases, id: \.self) { choice in
+                        Text(choice.title).tag(choice)
                     }
                 }
-                .foregroundStyle(.secondary).font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+                .pickerStyle(.menu).fixedSize()
+                .accessibilityLabel("Memory risk").disabled(!model.canEditCluster || cluster?.managed != true)
+                .help("Use up to \(risk.percent)% of the live maximum. Higher risk leaves less room for other apps.")
                 Button { panel = .quota } label: {
-                    HStack(spacing: 5) {
-                        Text("Limit")
-                        Text(Hardware.memory(model.sharingLimit)).fontWeight(.semibold).monospacedDigit()
-                        Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
-                    }
+                    Image(systemName: "info.circle").font(.title3)
                 }
                 .buttonStyle(.borderless).disabled(!model.ready)
-                .accessibilityLabel("Sharing limit").accessibilityValue(Hardware.memory(model.sharingLimit))
-                .help("Sharing limit and memory diagnostics")
-                if model.hasSessions || model.browsing || model.offering || !model.enabled.isEmpty {
-                    Button(role: .destructive) { model.reset(saveSettings: true) } label: {
-                        Label("Stop all", systemImage: "stop.circle")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Stop all & disconnect")
-                    .help("End all sessions and deselect every network")
-                }
+                .accessibilityLabel("Memory diagnostics").help("Memory diagnostics and risk levels")
             }
-            .padding(.horizontal, 24).padding(.vertical, 17)
+            .padding(.horizontal, 24).padding(.vertical, 16)
             .background(accent.opacity(0.05))
         }
     }
@@ -519,11 +608,14 @@ struct NearbyView: View {
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: Binding(get: { model.browsing }, set: { model.setBrowsing($0) })) {
-                    Text("Browse nearby").fontWeight(.medium)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Text("On selected networks, trusted computers can use this Mac’s available resources automatically.")
+                        .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Disconnect all", role: .destructive) { model.reset(saveSettings: true) }
+                        .disabled(!model.ready || (model.enabled.isEmpty && !model.hasSessions))
+                        .help("End all sessions and deselect every network")
                 }
-                .toggleStyle(.switch).disabled(!model.ready || model.enabled.isEmpty)
                 Divider()
                 networks
             }
@@ -553,6 +645,10 @@ struct NearbyView: View {
                         }
                         .disabled(!model.canRequest)
                         .help("Use an address and port on a selected network")
+                        ForEach(model.peers) { peer in
+                            Button("Request resources from \(peer.name)…") { panel = .request(peer) }
+                                .disabled(!model.canRequest(peer))
+                        }
                         Button { panel = .local } label: {
                             Label("Local model…", systemImage: "text.bubble")
                         }
@@ -562,7 +658,7 @@ struct NearbyView: View {
                                   "Generate text on this Mac using a trusted Python environment")
                         hardwareDetails
                         if model.remembersSettings {
-                            Text("Ramo restores your networks, sharing limit and switches on launch.")
+                            Text("Ramo remembers your networks, clusters and risk level.")
                                 .foregroundStyle(.secondary).font(.callout)
                         }
                     }
@@ -619,11 +715,11 @@ struct NearbyView: View {
                 Text("Select only networks you trust. Ramo compares your selected connections automatically.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if !model.additionalLANs.isEmpty {
-                    Button(model.offering ? "Offer on all local networks" : "Select all local networks") {
+                    Button("Select all local networks") {
                         model.selectAllLANs()
                     }
                     .disabled(!model.ready)
-                    .help("Add available LAN connections without changing your switches")
+                    .help("Connect to trusted computers on all available local networks")
                 }
                 ForEach(model.networks) { link in
                     Toggle(isOn: Binding(get: { link.enabled }, set: { model.setEnabled(link.id, $0) })) {
@@ -707,14 +803,128 @@ struct NearbyView: View {
                 Text(existing.granted ? "Connected" : "Requested").font(.callout).foregroundStyle(accent)
                     .frame(minHeight: 42)
             } else {
-                Button("Request…") { panel = .request(peer) }
-                    .controlSize(.large).frame(minHeight: 42)
-                    .disabled(!model.canRequest(peer))
-                    .help(peer.compatible ? "Review this request" : "Use compatible Ramo versions on both computers.")
-                    .accessibilityLabel("Request resources from \(peer.name)")
+                Button(model.cluster != nil ? "Pair" : "Request…") {
+                    if model.cluster != nil { model.pair(peer) } else { panel = .request(peer) }
+                }
+                    .buttonStyle(.borderedProminent).controlSize(.large).frame(minHeight: 42)
+                    .disabled(!model.canRequest(peer) || (model.cluster != nil && !model.canPair))
+                    .help(peer.compatible ? "Verify this computer using a temporary 1 MiB session" : "Use compatible Ramo versions on both computers.")
+                    .accessibilityLabel("Pair with \(peer.name)")
             }
         }
         .padding(14).background(accent.opacity(0.035), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent.opacity(0.18)))
+    }
+}
+
+@MainActor
+private struct ClusterEditor: View {
+    @ObservedObject var model: DiscoveryModel
+    let group: ClusterGroup?
+    let rename: Bool
+    let fingerprint: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: String
+    @State private var selected: Set<String>
+    @State private var confirmDelete = false
+    @State private var failed = false
+
+    init(model: DiscoveryModel, group: ClusterGroup? = nil, rename: Bool = false) {
+        self.model = model
+        self.group = group
+        self.rename = rename
+        fingerprint = model.snapshot?.fingerprint ?? ""
+        let suggestion = (1...17).map { $0 == 1 ? "My cluster" : "My cluster \($0)" }
+            .first { model.uniqueClusterName($0, editing: group) } ?? ""
+        _draft = State(initialValue: rename ? (model.cluster?.nodeName ?? "") : (group?.name ?? suggestion))
+        let trusted = model.clusterNodes.map(\.id)
+        _selected = State(initialValue: Set(group?.members ?? (trusted.count <= 8 ? trusted : [])))
+    }
+
+    private var valid: Bool {
+        guard model.canEditCluster, fingerprint == model.snapshot?.fingerprint,
+              let name = DiscoveryModel.checkedName(draft) else { return false }
+        if rename { return name != model.cluster?.nodeName }
+        return model.uniqueClusterName(name, editing: group) && (1...8).contains(selected.count) &&
+            selected.isSubset(of: Set(model.clusterNodes.map(\.id)))
+    }
+
+    private func save() {
+        let saved = rename ? model.setNodeName(draft, fingerprint: fingerprint) :
+            model.saveCluster(group, name: draft, members: selected, fingerprint: fingerprint)
+        if saved { dismiss() } else { failed = true }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(rename ? "Rename this Mac" : group == nil ? "New cluster" : "Edit cluster")
+                .font(RamoStyle.title).accessibilityAddTraits(.isHeader)
+            TextField(rename ? "Computer name" : "Cluster name", text: $draft)
+                .textFieldStyle(.roundedBorder).controlSize(.large).autocorrectionDisabled()
+            if DiscoveryModel.checkedName(draft) == nil {
+                Text("Use 1–32 printable characters.").foregroundStyle(.orange)
+            } else if !rename && !model.uniqueClusterName(draft, editing: group) {
+                Text("Choose a different cluster name.").foregroundStyle(.orange)
+            }
+            if rename {
+                Text("Only trusted computers see this name. Nearby computers still see your discovery alias.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                members
+            }
+            if failed {
+                Text("Check your saved permissions and bring Ramo to the front, then try again.")
+                    .foregroundStyle(.orange)
+            }
+            Divider()
+            HStack {
+                if let group {
+                    Button("Delete cluster…", role: .destructive) { confirmDelete = true }
+                        .disabled(!model.canEditCluster)
+                        .confirmationDialog("Delete \(group.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                            Button("Delete cluster", role: .destructive) {
+                                if model.deleteCluster(group, fingerprint: fingerprint) { dismiss() }
+                                else { failed = true }
+                            }
+                        } message: {
+                            Text("Trust stays in place. Without an active cluster, automatic routing can use any trusted computer.")
+                        }
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(rename ? "Rename" : group == nil ? "Create & use" : "Save & use", action: save)
+                    .keyboardShortcut(.defaultAction).disabled(!valid)
+            }
+        }
+        .padding(24).frame(width: 510)
+        .onChange(of: model.clusterNodes.map(\.id)) { _, current in selected.formIntersection(current) }
+    }
+
+    private var members: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Choose up to eight trusted computers. This Mac will use online members automatically. Removing a member keeps its trust.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(model.clusterNodes) { node in
+                        Toggle(isOn: Binding(get: { selected.contains(node.id) }, set: { enabled in
+                            if enabled { selected.insert(node.id) } else { selected.remove(node.id) }
+                        })) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: node.title).fontWeight(.medium)
+                                Text(verbatim: "\(node.details) · \(node.id.prefix(8))")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .toggleStyle(.checkbox).disabled(selected.count >= 8 && !selected.contains(node.id))
+                        .help(node.id)
+                    }
+                }
+                .padding(4)
+            }
+            .frame(height: min(230, CGFloat(max(1, model.clusterNodes.count)) * 55))
+            .scrollBounceBehavior(.basedOnSize)
+        }
     }
 }

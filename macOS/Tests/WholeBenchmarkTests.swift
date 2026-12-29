@@ -162,11 +162,11 @@ extension ModelTests {
         let malformed = DeviceInfo(fingerprint: "bad", blocked: false, access: trusted)
         let smallHost = MemoryBudget(availableMiB: 5632, totalMiB: 8192, lowMiB: 1800,
                                      recommendedMiB: 3200, maximumMiB: 4608, reserveMiB: 1024)
-        // A 14 MiB slider miss and a drop in available RAM need different remedies.
+        // A 14 MiB budget gap and a drop in available RAM need different remedies.
         let enough = MemoryBudget(availableMiB: 6187, totalMiB: 16384, lowMiB: 1648,
                                   recommendedMiB: 2884, maximumMiB: 4120, reserveMiB: 2048)
         update(snapshot([peer], limit: 4082, room: enough))
-        precondition(model.benchmarkIssue(fingerprint: ourKey)?.contains("Saved limit is 14 MiB short") == true)
+        precondition(model.benchmarkIssue(fingerprint: ourKey)?.contains("Current budget is 14 MiB short") == true)
         precondition(enough.benchmarkMemoryIssue == nil)
         update(snapshot([peer], limit: 4096, room: enough))
         precondition(model.benchmarkIssue(fingerprint: ourKey) == nil)

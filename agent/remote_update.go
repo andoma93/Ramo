@@ -60,7 +60,7 @@ func (a *agent) setRemoteUpdatesLocked(c command) {
 		return
 	}
 	a.remoteUpdatesEnabled = true
-	a.notice = "Trusted computers can request signed updates and relaunch Ramo while Offer memory is on."
+	a.notice = "Trusted computers can request signed updates and relaunch Ramo on selected networks."
 }
 
 func (a *agent) canRequestUpdateLocked(ctx context.Context, link, pin string) bool {

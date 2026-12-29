@@ -87,7 +87,7 @@ def overview(snapshot):
     peers, workloads, rows = set(), Counter(), []
     borrowed, shared = [], []
     resident = "—"
-    names = {"": "RAM test", "blocks": "SDK storage", "moe": "Mini MoE CPU"}
+    names = {"": "RAM test", "blocks": "SDK storage", "moe": "Mini MoE CPU", "catalog": "DeepSeek GPU"}
     for direction, session in sessions:
         if session["state"] not in ("active", "testing"):
             continue
@@ -118,7 +118,9 @@ def overview(snapshot):
         counts.append(f"Other  {workloads['Other']}")
     threads = profile.get("threads") or "unknown"
     gpu = profile.get("gpu") or "Unknown"
+    gpu_mode = ("AMD Vulkan ready. Check DeepSeek in Settings." if snapshot.get("vulkan") == "ready"
+                else "GPU execution disabled in this desktop.")
     compute = (f"Mini MoE runs on CPU  ·  Logical threads {threads}  ·  Local worker RSS {resident}\n"
-               f"GPU label  {gpu}\nGPU execution disabled in this desktop. CPU and GPU utilization unavailable.")
+               f"GPU label  {gpu}\n{gpu_mode} CPU and GPU utilization unavailable.")
     return Cluster(connections, "    ·    ".join(counts), compute,
                    (host_meter(profile), storage_meter(borrowed), storage_meter(shared)), tuple(rows))

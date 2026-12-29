@@ -10,6 +10,7 @@ from uuid import uuid4
 from cluster import Meter, memory_size, overview, providers
 from engine import MAX_MIB, Agent, Budget, decision, fingerprint, number, reconnect_confirmation
 from guard import Guard, MIB, alert
+from groups import ClusterPanel, capacity, enrolled, node_label, profile
 from radeon import RadeonCard
 
 
@@ -159,10 +160,11 @@ def work_name(session):
             "catalog": "DeepSeek V2 Lite · AMD GPU"}.get(session.get("workload", ""), "Unsupported workload")
 
 
-TRUST_SCOPE = ("While Offer memory is on, this computer can use all supported Ramo workloads "
+TRUST_SCOPE = ("This computer can use all supported Ramo workloads "
                "without another prompt, including RAM, CPU and adaptive expert placement. "
+               "It can see your Ramo name, OS family, shareable memory, GPU availability and model readiness. "
                "GPU inference also requires enabling the model locally. "
-               "This applies on every link you enable, up to your current limit and live memory budget. "
+               "This applies on every link you enable, within your live memory budget. "
                "It can request sessions with no time limit. Trust covers the app and any SDK tools "
                "using this fingerprint.")
 
@@ -170,7 +172,7 @@ TRUST_SCOPE = ("While Offer memory is on, this computer can use all supported Ra
 def trust_prompt(key, current=""):
     return (f"{fingerprint(key)}\n\n{current}{TRUST_SCOPE}\n\n"
             "Trust replaces any saved limits for this identity and survives restarts. "
-            "Turning off Offer memory pauses access. "
+            "Stop all pauses access. "
             "To remove it, choose Devices → Revoke access.")
 
 
@@ -193,7 +195,7 @@ def permission_prompt(session, command):
                             f"{command['mib']} MiB · {duration}\n\n")
     access = dict(command, link=session["route"])
     return (f"{fingerprint(session['fingerprint'])}\n\n{source}{access_summary(access)}\n\n"
-            "While offering is on, this identity can repeat matching requests without another prompt. "
+            "On selected networks, this identity can repeat matching requests without another prompt. "
             "This replaces any saved permission for the device. Stop sharing ends only the current grant. "
             "Choose Devices → Revoke access to remove this permission.")
 
@@ -234,13 +236,13 @@ class ClusterWindow(tk.Toplevel):
     def __init__(self, root):
         super().__init__(root)
         self.transient(root)
-        self.title("Ramo cluster")
+        self.title("Ramo activity")
         self.bind("<Escape>", lambda _: self.destroy())
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         head = ttk.Frame(body, padding=(14, 10), style="Header.TFrame")
         head.pack(fill="x")
-        ttk.Label(head, text="Cluster", style="Brand.TLabel").pack(side="left")
+        ttk.Label(head, text="Activity", style="Brand.TLabel").pack(side="left")
         self.connections = ttk.Label(head, style="Header.TLabel")
         self.connections.pack(side="right")
         band = ttk.Frame(body)
@@ -336,7 +338,7 @@ class Diagnostics(tk.Toplevel):
         self.labels.configure(text=f"CPU   {hardware.get('cpu') or 'Unknown'}\n"
                               f"Display   {hardware.get('gpu') or 'Unknown'}\n{ready}\n{cpu}\n"
                               "Use Test memory or Run benchmark on an approved grant to verify execution. "
-                              "Device names are local OS labels. This desktop does not test or enable GPU execution.")
+                              "Device names are local OS labels. For supported AMD GPUs, check DeepSeek in Settings.")
         active = provider and provider["state"] in ("active", "testing")
         self.heading.configure(text=f"Borrowing · Provider {index + 1}" if active else "Provider diagnostics")
         self.remote.configure(text=hardware_summary(provider.get("hardware")) if active
@@ -360,9 +362,12 @@ class SessionPane:
                   "automatic", "trusted", "unlimited", "requestedUnlimited", "caller")
         signature = tuple(session.get(k) for k in fields) if session else ()
         if session and session["state"] == "pending":
-            signature += (session["route"], self.app.state["persistent"], self.app.access_error, limit)
+            signature += (session["route"], self.app.state["persistent"], self.app.access_error,
+                          profile(self.app.state).get("managed"))
         elif session and self.incoming:
             signature += (bool(self.app.saved_permission(session["fingerprint"])),)
+        elif session and session["state"] == "active":
+            signature += (self.app.can_trust(session["fingerprint"]),)
         if signature != self.signature:
             self.signature = signature
             for child in self.page.winfo_children():
@@ -371,12 +376,19 @@ class SessionPane:
                 self.build(session, limit)
             else:
                 line(self.page, "No incoming request" if self.incoming else "No outgoing request", "Heading.TLabel")
-                line(self.page, "Turn on Offer memory to receive requests." if self.incoming
-                     else "Choose a computer in Nearby to request memory.")
+                line(self.page, "Select a trusted network in Settings to receive requests." if self.incoming
+                     else "Choose a computer in Cluster to pair.")
         if session:
             if session["state"] == "pending":
-                self.amount.update_budget(self.app.budget, min(limit, session["mib"]),
-                                          16 if session.get("workload") == "moe" else 1)
+                minimum = 16 if session.get("workload") == "moe" else 1
+                maximum = min(limit, session["mib"], self.app.budget.maximum)
+                if self.amount is None:
+                    self.automatic.configure(text=(f"Can share {maximum} MiB now" if maximum >= minimum
+                                                   else "Not enough memory available"))
+                    for action, permitted in self.approvals:
+                        action.state(["!disabled" if permitted and maximum >= minimum else "disabled"])
+                else:
+                    self.amount.update_budget(self.app.budget, min(limit, session["mib"]), minimum)
             if not self.incoming and session["state"] in ("active", "testing"):
                 self.provider.configure(text=hardware_summary(session.get("hardware")))
             rss = session.get("workerRSSBytes")
@@ -447,22 +459,28 @@ class SessionPane:
                 checks[name] = tk.BooleanVar()
                 ttk.Checkbutton(choices, text=title, variable=checks[name]).pack(side="left", padx=(0, 10))
         if state == "pending":
-            maximum = min(limit, session["mib"])
-            self.amount = MemoryControl(self.page, "Offer MiB", min(maximum, self.app.budget.maximum or maximum),
-                                        seconds=session["seconds"])
+            self.amount = None
+            if profile(self.app.state).get("managed"):
+                self.automatic = line(self.page, style="Quiet.TLabel")
+            else:
+                maximum = min(limit, session["mib"])
+                self.amount = MemoryControl(self.page, "Offer MiB", min(maximum, self.app.budget.maximum or maximum),
+                                            seconds=session["seconds"])
 
         def approve(op, remember=False, trust=False):
             def send():
                 offer = self.amount if op == "allow" else None
-                cmd = decision(op, session, checked.get(), min(limit, self.app.budget.maximum),
-                               offer.value.get() if offer else None, offer.seconds.get() if offer else None,
+                available = min(self.app.state["limit"], self.app.budget.maximum)
+                cmd = decision(op, session, checked.get(), available,
+                               offer.value.get() if offer else min(available, session["mib"]),
+                               offer.seconds.get() if offer else session["seconds"],
                                remember=remember, trust=trust, persistent=self.app.state["persistent"],
                                **{name: value.get() for name, value in checks.items()})
                 title = "Trust this computer until revoked?" if trust else "Save these limits until revoked?"
                 if remember and not messagebox.askyesno(title, permission_prompt(session, cmd),
                                                         default=messagebox.NO, parent=self.app.root):
                     return
-                if offer:
+                if op == "allow":
                     self.app.approve(session, cmd)
                 else:
                     self.app.send(cmd)
@@ -478,14 +496,15 @@ class SessionPane:
         actions = row(self.page)
         if state == "pending":
             once = button(actions, "Allow once", lambda: approve("allow"), "Primary.TButton")
-            remember = button(actions, "Save limits…", lambda: approve("allow", remember=True))
             trust = button(actions, "Trust computer…", lambda: approve("allow", remember=True, trust=True))
             supported = session.get("workload", "") in ("", "moe", "blocks")
             temporary = session.get("caller") == "temporary"
             ongoing = (self.app.state["persistent"] and bool(session["route"])
                        and not self.app.access_error and not temporary)
-            self.amount.approvals = [(once, supported), (remember, supported and ongoing),
-                                     (trust, supported and ongoing)]
+            self.approvals = [(once, supported), (trust, supported and ongoing)]
+            if self.amount is not None:
+                remember = button(actions, "Save limits…", lambda: approve("allow", remember=True))
+                self.amount.approvals = self.approvals + [(remember, supported and ongoing)]
             if temporary:
                 line(self.page, "Allow once only. To save access, reconnect with a persistent identity.",
                      "Quiet.TLabel", wraplength=455)
@@ -510,6 +529,11 @@ class SessionPane:
             close = "Cancel"
         button(actions, close, lambda: self.app.send({"op": "close", "id": key}))
         button(actions, "Block", lambda: self.app.send({"op": "block", "fingerprint": session["fingerprint"]}))
+        if state == "active" and not self.incoming and self.app.can_trust(session["fingerprint"]):
+            line(self.page, "To use this computer in a cluster, verify it here and trust it on both sides.",
+                 "Quiet.TLabel", wraplength=480)
+            button(row(self.page), "Trust computer…", lambda: self.app.try_action(
+                lambda: self.app.trust_provider(session)))
         if self.incoming and state != "pending" and self.app.saved_permission(session["fingerprint"]):
             button(actions, "Revoke access", lambda: self.app.send(
                 {"op": "revokeAccess", "fingerprint": session["fingerprint"]}))
@@ -530,15 +554,6 @@ class SessionPane:
                 self.progress.configure(mode="indeterminate")
                 self.progress.start()
         self.note = line(self.page, wraplength=480)
-
-
-def offer_action(snapshot):
-    """Offer changes only the role. Never apply hidden draft settings."""
-    active = sorted(link["id"] for link in snapshot.get("links") or [] if link["enabled"])
-    if not active:
-        return None
-    return dict(op="configure", saveSettings=True, browse=snapshot["browse"],
-                offer=not snapshot["offer"], limit=number(snapshot["limit"], MAX_MIB), links=active)
 
 
 class ScrollPage(ttk.Frame):
@@ -593,7 +608,7 @@ class Desktop:
         self.root, self.agent, self.guard = root, agent, guard
         self.state = {}
         self.budget = Budget()
-        self.config = self.peer_rows = self.known_rows = None
+        self.config = self.peer_rows = self.known_rows = self.node_names = None
         self.pending_request = None
         self.confirming = None
         self.config_id = 0
@@ -668,7 +683,7 @@ class Desktop:
         self.alias = ttk.Label(head, text="", style="Header.TLabel", padding=(6, 0))
         self.alias.pack(side="left")
         ttk.Button(head, text="Stop all", command=self.reset).pack(side="right")
-        ttk.Button(head, text="Cluster", command=self.show_cluster).pack(side="right", padx=8)
+        ttk.Button(head, text="Activity", command=self.show_cluster).pack(side="right", padx=8)
         self.show_key = ttk.Button(head, text="My fingerprint…", command=self.show_fingerprint)
         self.show_key.pack(side="right")
         self.show_key.state(["disabled"])
@@ -681,7 +696,7 @@ class Desktop:
         self.tabs = ttk.Notebook(outer)
         self.tabs.pack(fill="both", expand=True, pady=(8, 0))
         self.pages = []
-        for label in ("Nearby", "Pending", "Borrowing", "Devices", "Settings"):
+        for label in ("Cluster", "Pending", "Borrowing", "Devices", "Settings"):
             page = ScrollPage(self.tabs)
             self.tabs.add(page, text=label)
             self.pages.append(page.content)
@@ -698,12 +713,8 @@ class Desktop:
         for i in range(2):
             settings.columnconfigure(i, weight=1, uniform="settings")
         line(networks, "Networks", "Heading.TLabel")
-        modes = row(networks)
-        self.browse, self.offer = tk.BooleanVar(), tk.BooleanVar()
-        browse = ttk.Checkbutton(modes, text="Browse nearby", variable=self.browse)
-        browse.pack(side="left", padx=(0, 12))
-        offer = ttk.Checkbutton(modes, text="Offer memory", variable=self.offer)
-        offer.pack(side="left")
+        line(networks, "Ramo discovers computers and shares resources on the networks you select.",
+             "Quiet.TLabel", wraplength=370)
         self.links = table(networks, [("Use", 55), ("Link", 185), ("Port", 75)], 3)
         self.links.bind("<Double-1>", self.toggle)
         self.links.bind("<space>", self.toggle)
@@ -712,11 +723,9 @@ class Desktop:
         toggle = button(links, "Toggle selected link", self.toggle)
         self.add_local = button(links, "Select local networks", self.select_local)
         self.link_address = line(networks, style="Quiet.TLabel", wraplength=370)
-        line(networks, "Offer only on trusted networks. Nearby devices can see your temporary name, "
+        line(networks, "Choose only trusted networks. Nearby devices can see your temporary name, "
              "Ramo and protocol versions and OS details.", "Quiet.TLabel", wraplength=370)
-        line(limits, "Sharing limit", "Heading.TLabel")
-        self.sharing = MemoryControl(limits, "Limit MiB", 1024)
-        self.limit = self.sharing.value
+        line(limits, "This computer", "Heading.TLabel")
         self.hardware = line(limits, style="Quiet.TLabel", wraplength=370)
         button(row(limits), "Diagnostics", self.show_diagnostics)
         self.radeon = RadeonCard(limits, self)
@@ -738,6 +747,8 @@ class Desktop:
         home = self.pages[0]
         self.review = ttk.Button(home, text="Review incoming request", command=lambda: self.tabs.select(1),
                                  style="Primary.TButton")
+        self.live = ttk.Frame(home)
+        self.live.pack(fill="x")
         self.columns = ttk.Frame(home)
         self.columns.pack(fill="x")
         share = ttk.Frame(self.columns, padding=(16, 14), style="Meter.TFrame")
@@ -749,29 +760,33 @@ class Desktop:
         self.meter = ttk.Progressbar(share, maximum=100, style="Usage.Horizontal.TProgressbar")
         self.meter.pack(fill="x", pady=(6, 8))
         self.capacity_note = line(share, style="Meter.TLabel", wraplength=210)
-        self.offer_button = ttk.Button(share, text="Offer memory…", style="Primary.TButton",
-                                       command=lambda: self.try_action(self.quick_offer))
-        self.offer_button.pack(fill="x", pady=(14, 6))
-        self.edit_settings = ttk.Button(share, text="Networks & limit", command=lambda: self.tabs.select(4))
-        self.offer_note = line(share, style="Meter.TLabel", wraplength=210, padding=(0, 10, 0, 0))
+        self.edit_settings = ttk.Button(share, text="Networks & settings", command=lambda: self.tabs.select(4))
+        self.edit_settings.pack(fill="x", pady=6)
         self.storage = line(share, style="Meter.TLabel", wraplength=210)
-        self.settings = (toggle, browse, offer, apply, self.offer_button)
+        self.settings = (toggle, apply)
 
-        nearby = ttk.Frame(self.columns)
-        nearby.grid(row=0, column=1, sticky="nsew")
+        main = ttk.Frame(self.columns)
+        main.grid(row=0, column=1, sticky="nsew")
+        groups = ttk.Frame(main)
+        groups.pack(fill="x", pady=(0, 6))
+        self.groups = ClusterPanel(self, share, groups, self.live)
+        ttk.Separator(main).pack(fill="x", pady=6)
+        self.pair_more = ttk.Button(main, text="Pair another computer…", command=self.toggle_nearby)
+        self.show_nearby = False
+        nearby = self.nearby = ttk.Frame(main)
         line(nearby, "Nearby computers", "Heading.TLabel")
         self.discovery = line(nearby, style="Quiet.TLabel", wraplength=530)
         self.peer_columns = [("Computer", 124), ("Ramo", 68), ("System", 108),
                              ("Protocol", 144), ("Links", 86)]
-        self.peers = table(nearby, self.peer_columns, 4)
+        self.peers = table(nearby, self.peer_columns, 3)
         self.peers.configure(displaycolumns=("Computer", "System", "Protocol"))
         self.peers.bind("<<TreeviewSelect>>", self.update_request)
         self.empty_peers = ttk.Label(self.peers, background="white", style="Quiet.TLabel",
                                      wraplength=440, justify="center")
         self.request_overview = line(nearby, style="Quiet.TLabel", wraplength=530)
         target = row(nearby)
-        self.request_button = button(target, "Request memory", lambda: self.try_action(
-            lambda: self.request(False)), "Primary.TButton")
+        self.request_button = button(target, "Pair computer", lambda: self.try_action(
+            lambda: self.request(False, pair=not self.options.winfo_manager())), "Primary.TButton")
         self.request_button.state(["disabled"])
         self.options_button = button(target, "Options", self.toggle_options)
         self.manual_button = button(target, "Enter address…", self.toggle_manual)
@@ -804,7 +819,7 @@ class Desktop:
 
         people = self.pages[3]
         line(people, "Saved computers", "Heading.TLabel")
-        self.known = table(people, [("Fingerprint prefix", 200), ("State", 175)], 3)
+        self.known = table(people, [("Computer", 180), ("Fingerprint prefix", 200), ("State", 175)], 3)
         self.known.bind("<<TreeviewSelect>>", self.show_identity)
         self.known_identity = line(people, style="Code.TLabel")
         self.access = line(people, wraplength=765)
@@ -835,6 +850,10 @@ class Desktop:
             messagebox.showinfo("This computer’s fingerprint", fingerprint(self.state["fingerprint"]) +
                                 "\n\nCompare all groups on the other computer before approval.", parent=self.root)
 
+    def toggle_nearby(self):
+        self.show_nearby = not self.show_nearby
+        self.home_status()
+
     def toggle_options(self):
         if self.options.winfo_manager():
             self.manual.pack_forget()
@@ -864,11 +883,15 @@ class Desktop:
             self.pages[0].after_idle(self.pages[0].master.yview_moveto, 1)
 
     def describe_request(self, *_):
-        # The exact request stays visible even when the editor is collapsed.
         compute = self.compute.get()
         self.move.state(["!disabled" if compute else "disabled"])
         if not compute and self.adaptive.get():
             self.adaptive.set(False)
+        expanded = bool(self.options.winfo_manager())
+        self.request_button.configure(text="Request memory" if expanded else "Pair computer")
+        if not expanded:
+            self.request_overview.configure(text="Pairing requests a 1 MiB test for 60 seconds.")
+            return
         try:
             amount = number(self.mib.get(), MAX_MIB)
             seconds = number(self.seconds.get(), 600)
@@ -889,47 +912,22 @@ class Desktop:
                 self.checked.add(link["id"])
                 self.links.set(link["id"], "Use", "Yes")
 
-    def quick_offer(self):
-        if self.awaiting or self.ended or self.blocked or not self.state:
-            return
-        state = self.state
-        cmd = offer_action(state)
-        if cmd is None:
-            self.tabs.select(4)
-            return
-        if self.checked != set(cmd["links"]) or self.offer.get() != state["offer"] or (
-                self.browse.get() != state["browse"] or self.limit.get() != str(state["limit"])):
-            self.tabs.select(4)
-            raise ValueError("Check your pending changes in Settings and choose Apply.")
-        enable = cmd["offer"]
-        if enable and (self.budget.maximum < 1 or self.access_error):
-            self.tabs.select(4)
-            raise ValueError("Review available memory and saved permissions before offering.")
-        if enable:
-            title = "Offer memory?"
-            text = (f"Share up to {cmd['limit']} MiB on {', '.join(cmd['links'])}. Ramo also checks available RAM. "
-                    "Nearby devices can see your temporary name, OS details, app and protocol versions.\n\n"
-                    "Existing permissions may allow access automatically. Other requests need approval.")
-        else:
-            title = "Turn off offering?"
-            text = "Stop accepting requests. Your saved permissions will stay in place."
-        if state["persistent"]:
-            text += "\n\nRamo saves this choice for the next launch."
-        else:
-            text += "\n\nThis identity is temporary. Settings will not be saved."
-        if not messagebox.askyesno(title, text + " Applying ends all current sessions.",
-                                   default=messagebox.NO, parent=self.root):
-            return
-        # The native confirmation keeps pumping events. Never apply a stale network or role.
-        if (self.ended or self.awaiting or self.blocked or state["links"] != self.state.get("links")
-                or state["persistent"] != self.state.get("persistent")
-                or state["fingerprint"] != self.state.get("fingerprint")
-                or cmd != offer_action(self.state) or (enable and (self.budget.maximum < 1 or self.access_error))):
-            raise ValueError("Sharing conditions changed. Review Settings and try again.")
-        self.send(cmd)
-
     def home_status(self):
         state = self.state
+        self.groups.render()
+        paired = bool(enrolled(state))
+        if paired:
+            self.pair_more.configure(text="Hide nearby computers" if self.show_nearby else "Pair another computer…")
+            if not self.pair_more.winfo_manager():
+                self.nearby.pack_forget()
+                self.pair_more.pack(anchor="w", pady=4)
+        else:
+            self.pair_more.pack_forget()
+        if not paired or self.show_nearby:
+            if not self.nearby.winfo_manager():
+                self.nearby.pack(fill="x")
+        else:
+            self.nearby.pack_forget()
         self.show_key.state(["!disabled" if state.get("fingerprint") and not self.ended else "disabled"])
         incoming = state.get("incoming") or {}
         pending = incoming.get("state") == "pending" and not self.ended and not self.awaiting and not self.blocked
@@ -944,45 +942,30 @@ class Desktop:
         self.add_local.state(["!disabled" if selectable else "disabled"])
         if self.awaiting or self.ended or self.blocked or not state:
             self.offer_heading.configure(text="Please wait" if self.awaiting or not state else "Sharing stopped")
-            self.offer_button.configure(text="Offer memory…")
             self.meter.configure(value=0)
             self.capacity.configure(text="")
             self.capacity_note.configure(text="")
-            self.offer_note.configure(text="")
             self.discovery.configure(text="Waiting for Ramo…")
             self.empty_peers.place_forget()
             return
-        offering = state["offer"]
         sharing = incoming.get("state") in ("active", "testing")
-        title = "Sharing now" if sharing else "Offering memory" if offering else "Sharing is off"
-        self.offer_heading.configure(text=title)
-        self.offer_button.configure(text="Choose networks" if not count else
-                                    "Turn off offering…" if offering else "Offer memory…")
-        if count and not self.edit_settings.winfo_manager():
-            self.edit_settings.pack(before=self.offer_note, fill="x")
-        elif not count:
-            self.edit_settings.pack_forget()
-        limit = state["limit"]
-        available = min(limit, self.budget.maximum)
-        self.capacity.configure(text=f"Limit  ·  {limit} MiB")
+        self.offer_heading.configure(text="Sharing now" if sharing else "This computer")
         maximum = self.budget.maximum
-        self.meter.configure(value=100 * available / maximum if maximum else 0)
-        self.capacity_note.configure(text=f"Live maximum  ·  {maximum} MiB" if maximum
-                                     else "No RAM available to share")
-        self.offer_note.configure(text=("Saved permissions apply. Review access in Devices." if offering else
-                                        "Share RAM on a trusted network. You choose who can connect."))
-        if not count:
-            discovery = "In Settings, select local networks and choose Browse nearby or Offer memory, then Apply."
-            empty = "No network selected"
-        elif not state["browse"]:
-            discovery = "Turn on Browse nearby in Settings to find computers."
-            empty = "Browsing is off"
+        available = min(capacity(state), maximum)
+        self.capacity.configure(text=f"{available:,} MiB available to share" if count and state["offer"]
+                                else "Choose a network to join")
+        self.meter.configure(value=100 * available / maximum if count and maximum and state["offer"] else 0)
+        self.capacity_note.configure(text=f"Host reserve {self.budget.reserve:,} MiB" if self.budget.reserve
+                                     else "Waiting for a memory estimate")
+        self.edit_settings.configure(text="Networks & settings" if count else "Choose networks")
+        if not count or not state["browse"]:
+            discovery = "Select trusted networks in Settings and choose Apply."
+            empty = "Not connected"
         else:
             discovery = f"Searching {count} local network{'s' if count != 1 else ''}."
             if state.get("peers"):
-                discovery = ("Listings are unverified. Check both fingerprints before sharing. "
-                             "Trusted requests can start immediately.")
-            empty = "No computers found yet.\nTurn on Offer memory on another computer."
+                discovery = "Nearby names are unverified. Check both fingerprints when pairing."
+            empty = "No computers found yet.\nOpen Ramo on another computer."
         self.discovery.configure(text=discovery)
         if not state.get("peers"):
             self.peers.configure(show="")
@@ -1015,14 +998,19 @@ class Desktop:
     def configure(self):
         if self.awaiting or self.ended or self.blocked:
             return
-        if (self.browse.get() or self.offer.get()) and not self.checked:
-            raise ValueError("Select a trusted link before enabling discovery or offers.")
-        cmd = dict(op="configure", saveSettings=True, browse=self.browse.get(), offer=self.offer.get(),
-                   limit=number(self.limit.get(), MAX_MIB), links=sorted(self.checked))
-        enabled = {link["id"] for link in self.state.get("links") or [] if link["enabled"]}
-        if self.checked == enabled and all(self.state.get(k) == cmd[k] for k in ("browse", "offer", "limit")):
+        links = self.state.get("links") or []
+        if not self.checked.issubset(link["id"] for link in links):
+            raise ValueError("The networks changed. Review the current selection.")
+        enabled = {link["id"] for link in links if link["enabled"]}
+        online = bool(self.checked)
+        if self.checked == enabled and self.state.get("browse") == self.state.get("offer") == online:
             return
-        self.send(cmd)
+        command = dict(op="configure", saveSettings=True, browse=online, offer=online,
+                       limit=number(self.state["limit"], MAX_MIB), links=sorted(self.checked))
+        if profile(self.state).get("risk"):
+            # Confirm managed sharing even if the session guard blocked restore at launch.
+            command["risk"] = profile(self.state)["risk"]
+        self.send(command)
 
     def selected_peer(self):
         key = selected(self.peers)
@@ -1032,25 +1020,24 @@ class Desktop:
     def update_request(self, _event=None):
         ready = not (self.ended or self.awaiting or self.blocked) and self.selected_peer() is not None
         self.request_button.state(["!disabled" if ready else "disabled"])
-        if ready or self.options.winfo_manager():
-            self.describe_request()
-        else:
-            self.request_overview.configure(text="Choose an available computer to request memory." if self.peer_rows
+        self.describe_request()
+        if not ready and not self.options.winfo_manager():
+            self.request_overview.configure(text="Choose a compatible computer to pair." if self.peer_rows
                                             else "You can also connect by address.")
 
-    def request(self, manual):
+    def request(self, manual, pair=False):
         if len(providers(self.state)) >= 8 or self.state.get("connecting"):
             raise ValueError("Wait for review or close one of the eight providers.")
-        route = self.route.get() if self.route.current() > 0 else ""
-        cmd = dict(id=uuid4().hex, link=route, mib=number(self.mib.get(), MAX_MIB),
-                   seconds=number(self.seconds.get(), 600))
-        if self.unlimited.get():
+        route = self.route.get() if not pair and self.route.current() > 0 else ""
+        cmd = dict(id=uuid4().hex, link=route, mib=1 if pair else number(self.mib.get(), MAX_MIB),
+                   seconds=60 if pair else number(self.seconds.get(), 600))
+        if not pair and self.unlimited.get():
             cmd["unlimited"] = True
-        if self.compute.get():
+        if not pair and self.compute.get():
             if cmd["mib"] < 16:
                 raise ValueError("This model needs at least 16 MiB.")
             cmd.update(workload="moe", model=True, cpu=True, adaptive=self.adaptive.get())
-        elif self.adaptive.get():
+        elif not pair and self.adaptive.get():
             raise ValueError("Adaptive placement requires a model and CPU permission.")
         if manual:
             if not route or not self.address.get().strip():
@@ -1137,7 +1124,8 @@ class Desktop:
                     self.confirming = confirmation["id"]
         focus = fresh[-1] if fresh else old
         self.provider_ids = new_ids
-        labels = [f"{i + 1} · {s['fingerprint'][:12]} · {s['mib']} MiB · {s['state']}"
+        nodes = enrolled(self.state)
+        labels = [f"{i + 1} · {node_label(s['fingerprint'], nodes)} · {s['mib']} MiB · {s['state']}"
                   + (" · No time limit" if s.get("unlimited") else "")
                   for i, s in enumerate(sessions)]
         self.selection.configure(values=labels)
@@ -1206,7 +1194,7 @@ class Desktop:
                       "Programs under your OS account can request resources and run benchmarks as this "
                       "computer with paired devices. Providers that trust this fingerprint can approve "
                       "requests automatically. Programs cannot join desktop sessions or approve incoming work.\n\n"
-                      "Keep Ramo open with Browse nearby on. Access uses only selected networks. "
+                      "Keep Ramo open on selected networks. Access uses only selected networks. "
                       "This choice survives restarts. Disabling it stops SDK access and keeps peer trust.")
             if messagebox.askyesno("Enable SDK & benchmarks?", prompt, default=messagebox.NO,
                                    parent=self.root) is not True:
@@ -1215,6 +1203,15 @@ class Desktop:
                     or self.state.get("sdkEnabled") is not False or not self.sdk_foreground()):
                 raise ValueError("This computer's state changed. Review SDK access again.")
         self.send(dict(op="setSDK", fingerprint=owner, sdkEnabled=enable))
+
+    def trust_provider(self, session):
+        current = self.selected_provider()
+        key = session["fingerprint"]
+        if (not current or current["id"] != session["id"] or current["state"] != "active"
+                or current["fingerprint"] != key or not self.can_trust(key) or not self.known.exists(key)):
+            raise ValueError("Check the active computer and its identity in Devices.")
+        self.known.selection_set(key)
+        self.change_device("trust")
 
     def change_device(self, op):
         key = selected(self.known)
@@ -1268,7 +1265,7 @@ class Desktop:
                               or self.state.get("retryAccess")):
                 status = "On · Paused"
             elif enabled and not self.state.get("browse"):
-                status = "On · Browse nearby is off"
+                status = "On · Disconnected"
             elif enabled:
                 status = "On" if self.state.get("sdkActive") is True else "On · Paused"
             else:
@@ -1277,8 +1274,6 @@ class Desktop:
         self.home_status()
 
     def clear_selection(self):
-        self.offer.set(False)
-        self.browse.set(False)
         self.checked.clear()
         for key in self.links.get_children():
             self.links.set(key, "Use", "—")
@@ -1356,26 +1351,22 @@ class Desktop:
         else:
             self.retry.pack_forget()
         self.budget = Budget.read(state)
-        self.sharing.update_budget(self.budget)
         self.update_settings()
-        self.alias.configure(text=state["alias"].removeprefix("Ramo "))
+        name = profile(state).get("nodeName") or state["alias"].removeprefix("Ramo ")
+        self.alias.configure(text=name if len(name) <= 23 else name[:22] + "…")
         fingerprint(state["fingerprint"])  # Require a full valid identity even while the dialog is closed.
-        self.storage.configure(text="Saved device identity" if state["persistent"] else "Temporary identity for this launch")
+        self.storage.configure(text=f"Nearby name · {state['alias']}" if state["persistent"] else "Temporary identity for this launch")
         self.preference_hint.configure(text=(
-            "Apply ends sessions and saves settings. Browse and Offer memory resume on matching links at launch."
+            "Apply ends sessions. Discovery and automatic sharing resume on saved networks at launch."
             if state["persistent"] and not self.access_error else
             "Apply ends sessions. Saving network settings is unavailable."))
         self.hardware.configure(text=hardware_summary(state.get("hardware")))
         self.radeon.render(state)
-        mode = "Browsing" if state["browse"] else "Browsing off"
-        self.summary.configure(text=mode + ("  •  Offering" if state["offer"] else ""))
+        self.summary.configure(text="Connected" if state["browse"] else "Disconnected")
         links = state["links"] or []
-        config = (links, state["browse"], state["offer"], state["limit"])
+        config = (links, state["browse"], state["offer"])
         if self.config != config:
             self.config = config
-            self.browse.set(state["browse"])
-            self.offer.set(state["offer"])
-            self.limit.set(state["limit"])
             self.checked = {l["id"] for l in links if l["enabled"]}
             replace_rows(self.links, [(l["id"], (
                 "Yes" if l["enabled"] else "—", l["title"], l["port"] or "—")) for l in links])
@@ -1388,10 +1379,13 @@ class Desktop:
             self.peer_rows = state["peers"] or []
             replace_rows(self.peers, [peer_row(p) for p in self.peer_rows])
             self.update_request()
-        if self.known_rows != (state["known"] or []) or previous_error != self.access_error:
+        names = {key: n.get("name") for key, n in enrolled(state).items()}
+        if (self.known_rows != (state["known"] or []) or previous_error != self.access_error
+                or self.node_names != names):
             self.known_rows = state["known"] or []
+            self.node_names = names
             replace_rows(self.known, [(p["fingerprint"], (
-                p["fingerprint"][:20], "Blocked" if p["blocked"] else
+                names.get(p["fingerprint"]) or "—", p["fingerprint"][:20], "Blocked" if p["blocked"] else
                 "Suspended" if p.get("access") and self.access_error else
                 "Trusted" if (p.get("access") or {}).get("trusted") else
                 "Saved limits" if p.get("access") else "Remembered"
@@ -1411,6 +1405,7 @@ class Desktop:
         self.show_notice()
         if confirmation:
             self.send(confirmation)
+        self.groups.test_loans()
 
     def start(self):
         self.send({"op": "restore"})  # send() checks the local session and memory guard first.
@@ -1448,7 +1443,6 @@ class Desktop:
                               + "The local agent stopped. Close and reopen Ramo.")
         self.state = {"limit": 0}
         self.budget = Budget()
-        self.sharing.update_budget(self.budget)
         self.selection.configure(values=[], state="disabled")
         self.retry.pack_forget()
         self.revoke.state(["disabled"])

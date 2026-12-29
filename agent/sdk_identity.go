@@ -89,7 +89,8 @@ func (a *agent) syncSDKLocked() {
 		}
 		links[name] = n.networkKey(a.me.fingerprint)
 	}
-	if b := a.bridge; b != nil && maps.Equal(b.links, links) && maps.Equal(b.pins, a.known) {
+	pins := a.sdkPinsLocked()
+	if b := a.bridge; b != nil && maps.Equal(b.links, links) && maps.Equal(b.pins, pins) {
 		return
 	}
 	a.closeSDKLocked()
@@ -99,7 +100,7 @@ func (a *agent) syncSDKLocked() {
 		return
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	b.stop, b.links, b.pins = stop, links, maps.Clone(a.known)
+	b.stop, b.links, b.pins = stop, links, pins
 	b.catalog, b.owner = a.catalog, a
 	a.bridge = b
 	device := identity{cert: a.me.cert, fingerprint: a.me.fingerprint}
@@ -233,4 +234,18 @@ func (b *sdkBridge) outbound(d *identity, worker, run string) *agent {
 	child.run, child.caller = run, "sdk"
 	child.sdkLinks, child.known = b.links, b.pins
 	return child
+}
+
+// A named group scopes every new SDK connection, including benchmarks.
+// Changing groups closes open bridges before the new scope takes effect.
+func (a *agent) sdkPinsLocked() map[string]bool {
+	pins := maps.Clone(a.known)
+	if a.cluster != nil && (a.cluster.invalid || a.cluster.ActiveID != "") {
+		for pin := range pins {
+			if !a.inClusterLocked(pin) || a.me.access[pin] != trustedRule() {
+				delete(pins, pin)
+			}
+		}
+	}
+	return pins
 }

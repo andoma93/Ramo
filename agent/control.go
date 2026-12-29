@@ -40,7 +40,7 @@ func receive(c net.Conn) (packet, error) {
 		return p, e
 	}
 	err := strictJSON(b, &p)
-	if !p.validWholeFailure() {
+	if !p.validWholeFailure() || p.Node != nil && p.Op != "nodeStatusReply" {
 		return packet{}, errProtocol
 	}
 	return p, err
@@ -111,6 +111,12 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		return
 	}
 	switch p.Op {
+	case "nodeStatus":
+		response := a.nodeResponseLocked(p, pin)
+		a.mu.Unlock()
+		if response != nil && ctx.Err() == nil {
+			send(c, *response)
+		}
 	case "requestUpdate":
 		allowed := p == (packet{Op: "requestUpdate", Run: a.run, Caller: "sdk"}) && a.canRequestUpdateLocked(ctx, link, pin)
 		a.mu.Unlock()
@@ -521,6 +527,9 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 	}
 	switch p.Op {
 	case "offer":
+		if s.clusterBorrow && (!p.Trusted || !p.Unlimited || p.Mib != s.Mib || p.Seconds != s.Seconds || !a.trustsLocked(s.Fingerprint) || !a.inClusterLocked(s.Fingerprint)) {
+			return false
+		}
 		if s.accepted || p.Mib > s.Mib || p.Seconds > s.Seconds {
 			return false
 		}
@@ -536,6 +545,14 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 			return false
 		}
 		s.State = "active"
+		if s.batch != "" && !slices.ContainsFunc(a.out, func(x *session) bool { return x.batch == s.batch && x.State != "active" }) {
+			batch := s.batch
+			for _, p := range a.out {
+				if p.batch == batch {
+					p.batch = ""
+				}
+			}
+		}
 		s.deadline = s.leaseEnd
 		a.rememberLocked(s)
 		go a.fetchProfile(s)

@@ -6,13 +6,13 @@ The source SDK can [read an opted-in provider’s memory limits](../macOS/PAIRED
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.37.0 on both computers and the matching SDK on the **requester**. The desktop app and integrated benchmarks now use one computer fingerprint. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.38.0 on both computers and the matching SDK on the **requester**. The desktop app and integrated benchmarks now use one computer fingerprint. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Use one computer identity
 
-1. **On the provider**, select a trusted network, choose a sharing limit and turn on **Offer memory**. On the requester, open Ramo, select the network and turn on **Browse nearby**. On Linux and Windows click **Apply**.
+1. On each computer select the same trusted network. On Linux and Windows click **Apply**. Sharing follows the selected networks.
 2. **Pair once in the desktop apps.** Skip this step if the devices are already paired. Request a small memory test, compare both complete fingerprints and close the grant after approval. Choose **Allow once** for one request or **Trusted** for ongoing access. Trust is directional. The provider must trust the requester to approve its future requests automatically.
-3. **On the requester**, open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. Enable **SDK & benchmarks** once. Leave the app open and browsing on the networks you intend to use. The requester can leave **Offer memory** off.
+3. **On the requester**, open **Fingerprint & devices** on macOS or **Devices** on Linux and Windows. Enable **SDK & benchmarks** once. Leave the app open and browsing on the networks you intend to use. Selecting a named cluster restricts new integrated SDK connections to trusted members of that group. Changing scope can close open connections.
 4. To check the identity, run `python -m ramo --persistent info` in the SDK environment or from the `sdk` directory. Its fingerprint should match the requester's desktop app. Then try `python -m ramo demo --mib 1 --unlimited`. A provider with an existing trust decision can grant this request without another approval.
 
 **Local access is off by default.** Once enabled, programs under your OS account can request grants from paired, unblocked providers as this computer. Only enable it on an account you trust. The setting persists across launches. Turning it off, quitting the requester app, stopping browsing or changing the selected networks ends integrated sessions. Turning off SDK access leaves computer trust intact. The SDK cannot grant access, change pairings or attach to a desktop session.
@@ -162,7 +162,7 @@ if lease is not None:
 
 After [desktop pairing and local setup](#use-one-computer-identity), `demo`, peer-backed `generate` and `serve`, and `python -m ramo.expert_trial` use the computer identity by default. For a one-time caller use `python -m ramo --temporary demo` or `python -m ramo.expert_trial --temporary`. Temporary callers cannot reuse saved permissions.
 
-The provider can choose **Once**, save a **Limited** permission for one scope, or select **Trusted** and confirm **Trust & allow**. Trust covers all supported Ramo workloads, including CPU and Metal work, within the provider's active networks, sharing limit and live memory budget. The provider can revoke trust in the device list or pause incoming access by switching off **Offer memory**. Requester-side confirmation for model data or compute remains separate.
+The provider can choose **Once**, save a **Limited** permission for one scope, or select **Trusted** and confirm **Trust & allow**. Trust covers all supported Ramo workloads, including CPU and Metal work, within the provider's active networks, sharing limit and live memory budget. The provider can revoke trust in the device list or disconnect from the selected networks. Requester-side confirmation for model data or compute remains separate.
 
 | Python client | Identity | Verification |
 | --- | --- | --- |
@@ -188,7 +188,7 @@ To compare single-worker and concurrent generation, see the [hardware guide](htt
 
 Select one **resident** layer by its zero-based index. With `--resident-layers N`, the index must be below N. Ramo uploads that layer's entire expert bank once to one provider. Routing stays local. Use only weights you may share and a trusted provider. The owner can inspect weights and access patterns. Remote computation also exposes activations, selected expert IDs and routing weights, which can reveal prompt information.
 
-1. On the provider, open Ramo, choose a trusted link and enable **Offer memory**. Keep both computers awake and unlocked. Storage works on macOS, Linux and Windows. Remote computation requires an Apple silicon Mac with Metal and macOS 15 or later.
+1. On the provider, open Ramo, choose a trusted link and check the available capacity. Keep both computers awake and unlocked. Storage works on macOS, Linux and Windows. Remote computation requires an Apple silicon Mac with Metal and macOS 15 or later.
 2. On the requester, [enable integrated access](#use-one-computer-identity) and run one of the commands below. The CLI asks for the prompt and runs the local reference first. Review each sharing permission, select a trusted interface and choose the provider. To bypass discovery, add one `--manual LINK IP PORT` using the requester's link ID and the provider's numeric address and port.
 3. If prompted, compare both full fingerprints. The provider can approve the request or offer reduced terms. Any reduction needs separate acceptance. The CLI requests 384 MiB for 600 seconds by default. Change the quota with `--mib`. The bank must fit in the grant, with additional headroom for the runtime and temporary buffers.
 
@@ -314,7 +314,7 @@ By default the SDK checks repository build locations, common installed Ramo loca
 python3 -m ramo --temporary demo --providers 2 --mib 256 --partial --hold
 ```
 
-For manual connections, supply one `--manual LINK IP PORT` per provider. The SDK skips discovery. In integrated mode, the requester app still needs **Browse nearby** and the selected networks. Replace the documentation addresses below with addresses and ports from the providers and link IDs from the requester's `info` output. Numeric IPv4 and IPv6 addresses are supported, including scoped IPv6 where applicable.
+For manual connections, supply one `--manual LINK IP PORT` per provider. The SDK skips discovery. In integrated mode, the requester app still needs the selected networks. Replace the documentation addresses below with addresses and ports from the providers and link IDs from the requester's `info` output. Numeric IPv4 and IPv6 addresses are supported, including scoped IPv6 where applicable.
 
 ```sh
 python3 -m ramo --temporary demo --manual linkA 192.0.2.1 5001 --manual linkB 192.0.2.2 5002 --partial --hold

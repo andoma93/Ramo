@@ -1,10 +1,10 @@
 # Ramo protocol v3
 
-**Developer preview 0.37.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.38.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
-The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. On a first desktop launch, restore can start browsing on eligible local interfaces. Offering requires a separate choice. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request, save a limited permission or trust a computer for all current workloads.
+The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. A persistent desktop runs discovery and sharing together on selected local networks. Each host can coordinate its own requests and lend resources to another coordinator. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request, save a limited permission or trust a computer for all current workloads.
 
 The desktop tags each local `configure` or `reset` command with an increasing positive `configID`. Snapshots echo the last processed ID so the UI can ignore earlier network settings. An acknowledgement indicates that the agent processed the command. The new snapshot supplies the actual enabled links, sharing state and limit.
 
@@ -12,7 +12,7 @@ The [Python SDK and CLI](../sdk/) start a fresh outbound-only child for each cal
 
 `Client(persistent=True)` launches `ramo-agent --sdk-computer`. This relay uses an account-private Unix-domain socket to the open [desktop agent](sdk_identity.go). It never loads a key or falls back to another identity. Only the desktop can send `setSDK` with its own `fingerprint` and an explicit `sdkEnabled` boolean. Local consent is off initially. Enabling it lets programs under the same OS account request resources as this computer. The saved choice is bound to the local fingerprint.
 
-The desktop reports `sdkEnabled` and `sdkActive` separately. The bridge accepts up to eight connections while browsing on selected networks with current pairing decisions. Each connection gets a fresh outbound engine inside the desktop agent. Only paired, unblocked certificates can complete TLS on the permitted network adapters. The SDK sees its own sessions and `callerPersistent=true`, `sdkComputer=true` and `supportsReconnect=true`. The desktop `persistent` flag stays false, `known` is empty and no private key crosses the socket. Only the desktop retains control of network defaults, incoming offers and pairing decisions. Any change to the set of paired or blocked devices refreshes the bridge and disconnects its clients. Disabling the SDK, changing the network selection, stopping browsing or quitting closes integrated sessions. No SDK TCP port is opened.
+The desktop reports `sdkEnabled` and `sdkActive` separately. The bridge accepts up to eight connections while browsing on selected networks with current pairing decisions. Each connection gets a fresh outbound engine inside the desktop agent. Only paired, unblocked certificates can complete TLS on permitted network adapters. An active named cluster further restricts the integrated SDK to trusted members. The SDK sees its own sessions and `callerPersistent=true`, `sdkComputer=true` and `supportsReconnect=true`. The desktop `persistent` flag stays false, `known` is empty and no private key crosses the socket. Only the desktop retains control of network defaults, incoming offers and pairing decisions. Any change to the set of paired or blocked devices refreshes the bridge and disconnects its clients. Disabling the SDK, changing the network selection, stopping browsing or quitting closes integrated sessions. No SDK TCP port is opened.
 
 [SDK commands](sdk.go) use strictly increasing positive sequence numbers. Each command receives a matching reply with the current screen, an error string and any result fields. The SDK polls with `snapshot` for revocation, expiry and link loss. It retires stale handles using the current outgoing sessions and the agent's recorded end reasons. The agent bounds input lines at 384 KiB. The Python client bounds replies at 1 MiB. Binary block payloads and expert packet bodies are base64 on these local JSON pipes only.
 
@@ -22,10 +22,10 @@ The desktop reports `sdkEnabled` and `sdkActive` separately. The bridge accepts 
 | `blocks` | SDK allocation, sequential write, read and release | Application data, memory and duration |
 | `moe` | Fixed CPU predictions, independent jobs or pairwise benchmark | Model, CPU, quota, duration and any requested adaptive placement |
 | `qwen` | Evaluate one uploaded 4-bit MLX expert bank at a time | Model, CPU, Metal GPU, at least 384 MiB and duration. Adaptive placement disabled |
-| `catalog` (source preview) | Load selected pinned experts from the provider's disk | Existing trusted integrated SDK, open-ended grant, separate local permission for the selected revision, CPU, Metal GPU and at least 384 MiB |
+| `catalog` | Load pinned experts or run a supported generation stage from local files | Trusted open-ended grant, separate provider permission for the revision, supported GPU and the operation’s minimum memory |
 | `stage` | Run one to four consecutive Qwen3 decoder layers with attention, routing and a KV cache | Separate model, CPU and Metal GPU approval, at least 448 MiB and duration. Adaptive placement disabled |
 
-Each grant has one workload. Only `qwen` and `stage` allow GPU use. A one-time or limited approval for either workload cannot authorize the other. Trusting a computer allows separate requests for both. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
+Each grant has one workload. GPU workloads include `qwen`, `stage` and `catalog`. A one-time or limited approval for `qwen` cannot authorize `stage` or vice versa. Trusting a computer allows separate requests for both. The SDK also exposes a local prediction with separate model and CPU consent and no peer connection.
 
 The [trained model client](../MODELS.md) supports three ways to share Qwen3 weights.
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.37.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.38.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -51,13 +51,25 @@ These are unverified display hints. Missing or invalid optional fields stay abse
 
 ## Network settings on relaunch
 
-Only an ordinary desktop launch may request `restore` once, before any configuration or reset. User actions send `saveSettings=true` with `configure` or an explicit `reset`. The private [settings file](preferences.go) binds the two roles, limit and selected network digests to the local desktop identity. It contains no peer addresses, SSIDs, private keys or sessions. The digest includes the adapter name, hardware address and masked private subnets. Link-local host addresses do not affect it. This is a coarse change check. A different LAN can use the same subnet. During a five-second startup window only matching links can resume. New user settings and safety resets cancel pending restoration. Quitting ends all leases. The SDK cannot restore or change desktop choices.
+A persistent desktop sends `restore` once before any configuration or reset. A first launch can select eligible local interfaces. Matching saved links with either role enabled now run both roles. Deselecting a link or explicitly resetting with `saveSettings=true` persists the change. A safety reset preserves saved choices.
+
+The private [network settings](preferences.go) bind selected network digests to the local identity. The digest includes the adapter name, hardware address and masked private subnets. Link-local host addresses can change. Two LANs can share a subnet. During a five-second startup window only matching links can resume. New settings and safety resets cancel pending restoration. Quitting ends all leases.
+
+When startup prevents restoration, a desktop `configure` command with `saveSettings=true` and a valid `risk` also enters managed mode. Only `setRisk` changes the stored level. A standalone provider that directly configures a fixed budget keeps that limit. The `serveCluster` command starts a managed provider on one selected interface without desktop browsing. The SDK cannot restore or change desktop choices.
+
+## Named clusters and node status
+
+The desktop saves its own label, risk, active group and up to 16 [named groups](clusters.go) with one to eight trusted fingerprints each. `setNodeName` accepts 1–32 printable characters. `saveCluster` selects the saved group. `selectCluster` changes the active group. Removing the active group with `deleteCluster` restores automatic routing across all trusted computers. Membership controls outbound cluster selection. The provider separately controls incoming access through its own approvals and trust decisions.
+
+On a fresh authenticated TLS connection, `nodeStatus` carries the provider’s current run ID. A provider with an active offer replies to trusted requesters with `nodeStatusReply`. The [status](cluster_routes.go) includes the chosen label, OS family, available capacity in MiB, supported GPU capability and model availability flags. Busy providers report zero capacity. DNS-SD still exposes the OS family and version but omits labels, capacity and model support. Detailed memory diagnostics still require separate permission. Older peers can confirm trust through `identify` without reporting capacity.
+
+`borrowCluster` plans a synthetic memory request across eligible online members before opening any grants. Each provider must accept the requested size and an open-ended trusted session. Failed setup closes the rest of the pending batch. After activation each grant can end independently. Cluster model generation uses one compatible provider per request. A named cluster also scopes OpenCode and the integrated SDK.
 
 ## Identity and approval
 
 The desktop agent creates a local Ed25519 key and a self-issued certificate. [go-keyring](https://github.com/zalando/go-keyring) uses Keychain, Secret Service or Windows Credential Manager. If protected storage fails, the desktop identity is temporary and pairing decisions apply only until exit. A new key requires another comparison. Blocking cannot stop a device from generating a new identity.
 
-1. Opt in to browse or offer on selected interfaces. Choose a compatible [discovered peer](#discovery) or enter an address manually.
+1. Review the selected interfaces on both computers. Choose a compatible [discovered peer](#discovery) or enter an address manually.
 2. Both peers present certificates in [Go TLS](https://pkg.go.dev/crypto/tls#Config) with TLS 1.3, ALPN `ramo/3` and resumption disabled. An explicit verifier checks the self-signature, lifetime, key type and protocol. A certificate proves control of a key. The owners establish who holds it by comparing the full SHA-256 certificate fingerprints on the two screens. The UI never grants permission through an alert.
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
 4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A timed lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Only trusted computers can negotiate an open-ended session. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
@@ -69,13 +81,13 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 Pairing alone never grants access. On a desktop with a persistent identity the owner can set `remember=true` on a local `allow` decision. The [rule](policy.go) takes effect after both owners accept the final terms and the worker starts successfully. There is one rule per requester certificate for the local identity. Saving another replaces it. A one-time approval leaves an existing rule unchanged.
 
 - A new request must match the requester certificate, workload, revision, adaptive flag, model, CPU and GPU permissions and the provider's selected interface. Memory and seconds must each fit the saved per-session limits. A mismatch requires manual review.
-- The provider must still be offering on that interface. First launch leaves sharing off. Later launches can restore an explicit selection. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
+- The provider must still have that interface selected. Profile, probe and data connections for the saved approval and its later automatic grants must use that same provider interface. The interface name alone cannot identify a trusted Wi-Fi network. Check the network before enabling it.
 - The provider sees `automatic=true` on a session approved by a saved rule. The local `known[].access` view exposes only workload, adaptive flag, MiB, seconds and link. Closing the current session retains the rule. A peer can request another bounded session while sharing remains enabled. There is no cumulative time or byte allowance.
-- `revokeAccess` with the certificate fingerprint removes the rule and ends that peer's incoming session, preserving pairing and outgoing access. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice stay local.
+- `revokeAccess` with the certificate fingerprint removes the rule, ends that peer's incoming session and removes it from local groups. Pairing remains in place. Forgetting or blocking removes the rule and ends sessions in both directions. These actions, the saved rule and the SDK identity choice stay local.
 
 ### Trusted computers
 
-Trust allows the verified certificate to request **all current workloads on any enabled link**, including adaptive Mini MoE, uploaded models, CPU and Metal GPU work where supported. The [fixed catalog](trust.go) binds this decision to the current revisions. The agent still checks workload permissions, platform support, the sharing limit and live memory on each request. The provider must have offering enabled, either manually or through restored settings. No session or memory contents resume automatically.
+Trust allows the verified certificate to request **all current workloads on any enabled link**, including adaptive Mini MoE, uploaded models, CPU and Metal GPU work where supported. The [fixed catalog](trust.go) binds this decision to the current revisions. The agent still checks workload permissions, platform support, the sharing limit and live memory on each request. The provider must have a selected link. Pinned models, remote updates and detailed memory diagnostics retain separate provider permissions. No session or memory contents resume automatically.
 
 The owner can choose `remember=true` and `trust=true` on a local `allow` decision. The first grant still needs every permission for that workload. The agent saves trust after accepting the final terms and starting the worker. The desktop can also send `op=trust` with a paired, unblocked certificate fingerprint. Promotion applies to future requests and leaves the current session unchanged. Both actions require a persistent provider identity. The SDK cannot grant trust. A new trust decision replaces a limited rule for that certificate.
 
@@ -107,7 +119,9 @@ From 0.31.0, [a trusted requester can ask a Mac to check for a signed update](..
 
 From 0.30.0 a provider can opt in to [trusted memory diagnostics](../macOS/PAIRED_BENCHMARK.md#check-a-trusted-providers-memory). The separate `capacitySnapshot` request is scoped to the current discovery run and selected link over mutually authenticated TLS. It requires the provider's saved opt-in, an active offer and existing trust in that requester. The desktop SDK checks the paired provider certificate. It never uses a manual endpoint or falls back to asking for a grant. Older or unavailable providers yield no reading. The only fields in the snapshot are `availableMiB`, `reserveMiB`, `maximumMiB`, `limitMiB` and `pressure`. They are absent from discovery and normal profile replies.
 
-The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The current maximum is the remaining available memory after this reserve, capped at 65,536 MiB (64 GiB) per grant. The low and recommended values are 40% and 70% of that maximum, rounded down to whole MiB. The initial agent limit is the recommendation clamped to 1–1,024 MiB. Owners must explicitly raise it to share more. An initial limit of 1 MiB cannot override a zero budget.
+The [local budget](budget.go) reserves the larger of 512 MiB and one eighth of physical memory. The remaining headroom is capped at 65,536 MiB (64 GiB) per grant. The [managed offer](risk.go) uses 40% for `low`, 65% for `medium`, 85% for `medium-high` (default) or 100% for `high`, rounded down to whole MiB. Risk changes affect future grants. An active worker remains bounded by its original grant and memory safety checks.
+
+Use `cluster.capacityMiB` for current desktop availability. Legacy settings and diagnostics require a positive `limit`, even when no new grant fits. A value of 1 MiB cannot override zero live capacity.
 
 When the maximum is zero, the local snapshot reports `budget.pauseReason`. A value of `unavailable` means the agent has no positive availability estimate. A value of `reserve` means the estimate is at or below the host reserve. A value of `pressure` means the agent has paused grants following a pressure signal despite apparent headroom. New grants require a fresh positive budget.
 
@@ -183,7 +197,7 @@ Initialization reserves the full bank in `used`, including during upload. Evalua
 
 ### Qwen3 decoder stage frames
 
-The `stage` grant requires revision `qwen3-stage-q4-v1`. Its approved limit determines how many complete layers the requester may initialize together. The count is chosen at initialization. Approval covers any smaller count within the same grant. Three or four layers require an explicit increase above the default desktop ceiling of 1,024 MiB.
+The `stage` grant requires revision `qwen3-stage-q4-v1`. Its approved limit determines how many complete layers the requester may initialize together. The count is chosen at initialization. Approval covers any smaller count within the same grant. The provider’s current capacity must cover the selected depth.
 
 | Layers | Minimum grant (MiB) | Weight bytes charged to `used` |
 | ---: | ---: | ---: |
@@ -223,7 +237,7 @@ The SDK operations `place` and `schedule` are local coordinator commands. They n
 
 Losing a control or data connection ends that lease. A detected local interface loss or change of interface index or prefixes deselects the link, removes its discovery routes and cancels any in-progress connection check. Grants using that link for control or data end. Existing grants on unaffected links continue. The app does not silently select a replacement route.
 
-Explicit network or quota changes, **Stop all** and desktop safety resets on detected sleep, lock or memory pressure end all sessions in that app. Stopping sessions leaves saved rules in place. Use **Revoke access** to withdraw a saved permission.
+Explicit network changes, **Disconnect all** or **Stop all**, and desktop safety resets on detected sleep, lock or memory pressure end all sessions in that app. Stopping sessions leaves saved rules in place. Use **Revoke access** to withdraw a saved permission.
 
 ## Scope
 
@@ -249,7 +263,7 @@ The SDK requires canonical layer order for the full-bank path. For sparse evalua
 
 These source extensions require compatible agents and a matching sandboxed helper. Use the existing trusted catalog lease and a locally enabled revision. Operation 11 takes the same arguments as operation 10. The provider includes a big-endian unsigned 64-bit duration in nanoseconds after the success marker. The requester adds its socket duration for the SDK. Neither duration changes the row contents.
 
-Operation 12 takes the model and revision header used by operation 9 followed by one or more byte triples in slot, layer, expert order. The request names only new coordinates and distinct occupied slots. Both agents validate against the current mapping. The provider streams the nine selected planes from verified files directly into the reserved allocation. The worker accepts only upload chunks until that operation finishes. A failed transfer ends the session. A successful response commits the new mapping on each side. The [measurement guide](../RETENTION.md) covers opt-in flags and compatibility.
+Operation 12 takes the model and revision header used by operation 9 followed by one or more byte triples in slot, layer, expert order. The request names only new coordinates and distinct occupied slots. Both agents validate against the current mapping. The provider streams the nine selected planes from verified files directly into the reserved allocation. The worker accepts only upload chunks until that operation finishes. A failed transfer ends the session. A successful response commits the new mapping on each side. See the [catalog implementation](catalog_bank.go) for slot validation and weight loading.
 
 ### Paired public benchmark
 
@@ -265,7 +279,7 @@ Each success begins with byte 1. Phase 0 has no payload. Each group returns four
 
 ### Streamed generation across two computers
 
-Operation 14 uses a 2,048 MiB trusted catalog grant. The desktop creates an isolated outbound client with its current identity and a snapshot of explicitly trusted providers. This client has no SDK listener. Discovery provides candidate routes. TLS verifies that the peer is in the snapshot and trusts the requester. Each computer must separately enable the pinned model. No grant, model or trust settings carry over from another staged operation.
+Operation 14 uses a 2,048 MiB trusted catalog grant. The desktop creates an isolated outbound client with its current identity and a snapshot of eligible trusted providers in the active selection. This client has no SDK listener. Discovery provides candidate routes. TLS verifies that the peer is in the snapshot and trusts the requester. Each computer must separately enable the pinned model. No grant, model or trust settings carry over from another staged operation.
 
 The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 for DeepSeek V2 Lite Chat BF16), the 20-byte revision from the embedded manifest, one phase byte, one split byte and a big-endian unsigned 16-bit field. The response starts with byte 1.
 

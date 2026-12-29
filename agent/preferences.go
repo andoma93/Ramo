@@ -203,7 +203,10 @@ func (a *agent) resumeNetworksLocked() {
 		return
 	}
 	a.limit = p.Limit
-	if len(p.Links) == 0 {
+	a.applyRiskLocked()
+	// Older desktops allowed a saved selection with both roles disabled.
+	// Keep those links disconnected until the user selects them again.
+	if len(p.Links) == 0 || (a.managedRisk() && !p.Browse && !p.Offer) {
 		return
 	}
 	if a.pressureSamples > 0 || time.Since(p.until) > 2*time.Second {
@@ -225,7 +228,7 @@ func (a *agent) resumeNetworksLocked() {
 	}
 	a.notice = ""
 	if len(selected.Links) > 0 {
-		a.configureLocked(selected)
+		a.configureManagedLocked(selected)
 	}
 	if skipped {
 		a.notice = strings.TrimSpace(a.notice + " Changed or unavailable links were skipped. Review your network selection.")

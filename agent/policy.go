@@ -98,7 +98,7 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 	}
 	if s != a.in || !a.live(s) || s.State != "pending" || c.Id != s.Id || !a.offer || !a.enabled[s.controlLink] ||
 		!validTerms(c.Mib, c.Seconds) || !c.permits(s.Workload, s.Adaptive, c.Mib) ||
-		c.Mib > s.Mib || c.Seconds > s.Seconds || c.Mib > a.limit || a.deniedLocked(s.Fingerprint) {
+		c.Mib > s.Mib || c.Seconds > s.Seconds || !a.grantPolicyAllowsLocked(c.Mib) || a.deniedLocked(s.Fingerprint) {
 		a.notice = "Choose limits within the request and your local quota."
 		return
 	}
@@ -141,7 +141,7 @@ func (a *agent) admitLocked(s *session) bool {
 
 func (a *agent) authorizedLocked(s *session) bool {
 	if s != a.in || !a.live(s) || !a.offer || !a.enabled[s.controlLink] ||
-		a.deniedLocked(s.Fingerprint) || s.Mib > a.limit {
+		a.deniedLocked(s.Fingerprint) || !a.grantPolicyAllowsLocked(s.Mib) {
 		return false
 	}
 	if s.Unlimited && (!s.Trusted || !s.RequestedUnlimited || !s.wireTrust) {
