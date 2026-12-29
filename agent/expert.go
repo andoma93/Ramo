@@ -276,11 +276,23 @@ func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 	return a.planQueuedExpert(s, body, false)
 }
 
-// The requester can validate one prompt row ahead of the outstanding reply.
-// Only ordered acknowledgements publish the new position on that side.
+// The two-link requester can validate one row ahead on its other lane.
 func (a *agent) planQueuedExpert(s *session, body []byte, ahead bool) (expertBank, int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	offset := 0
+	if ahead {
+		if s == nil || s.promptLinks == nil {
+			return expertBank{}, 0, errProtocol
+		}
+		offset = 1
+	}
+	return a.planExpertLocked(s, body, offset)
+}
+
+// Only the requester can plan past outstanding prompt acknowledgements.
+// Advancing this local copy never publishes an unconfirmed KV position.
+func (a *agent) planExpertLocked(s *session, body []byte, offset int) (expertBank, int, error) {
 	if !a.live(s) || s.State != "active" || !mlxWorkload(s.Workload) || !validWork(s.Workload, s.Adaptive, s.Mib) {
 		return expertBank{}, 0, errWorkload
 	}
@@ -295,12 +307,12 @@ func (a *agent) planQueuedExpert(s *session, body []byte, ahead bool) (expertBan
 		return expertBank{}, 0, errWorkload
 	}
 	current := s.bank
-	if ahead {
-		if s == a.in || s.promptLinks == nil || !isPromptStep(body) || current.largeCode == 0 ||
-			int(current.largePosition)+1 >= int(current.largeLimit)-maxAnswer {
+	if offset != 0 {
+		if offset < 0 || offset >= maxPromptWindow || s == a.in || !isPromptStep(body) || current.largeCode == 0 ||
+			int(current.largePosition)+offset >= int(current.largeLimit)-maxAnswer {
 			return expertBank{}, 0, errProtocol
 		}
-		current.largePosition++
+		current.largePosition += uint16(offset)
 	}
 	next, n, err := current.plan(s.Workload, body)
 	if err != nil {

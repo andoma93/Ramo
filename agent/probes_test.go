@@ -211,3 +211,148 @@ func TestProbeAfterApprovalAndBeforePayload(t *testing.T) {
 		t.Fatal("missing approved link measurements", view.Metrics, after)
 	}
 }
+
+func TestProbeBudgetAdaptsToSetup(t *testing.T) {
+	for _, trial := range []struct {
+		setup, remaining time.Duration
+		full             bool
+	}{
+		{time.Millisecond, probeWindow, true},
+		{10 * time.Millisecond, time.Second, true},
+		{150 * time.Millisecond, probeWindow, false},
+		{10 * time.Millisecond, 300 * time.Millisecond, false},
+		{0, 0, false},
+	} {
+		if fullProbeFits(trial.setup, trial.remaining) != trial.full {
+			t.Fatalf("unexpected probe decision: %+v", trial)
+		}
+	}
+}
+
+func TestProbeSingleTrustedLink(t *testing.T) {
+	for _, kind := range []string{"blocks", "moe", "catalog"} {
+		t.Run(kind, func(t *testing.T) {
+			var probes, attachments atomic.Int32
+			a, s := probeFixture(t, 2, func(c net.Conn, op string) {
+				switch op {
+				case "probe":
+					probes.Add(1)
+					serveProbe(c)
+				case "data":
+					attachments.Add(1)
+					send(c, packet{Op: "data"})
+				default:
+					t.Errorf("unexpected operation on a single link: %s", op)
+				}
+			})
+			s.Trusted, s.Caller, s.Workload = true, "sdk", kind
+			if kind == "catalog" {
+				s.promptLinks = &promptLinks{}
+			}
+			// Classify after expired routes and duplicate interfaces are removed.
+			retired, cancel := context.WithCancel(s.ctx)
+			cancel()
+			s.routes[0].scope = retired
+			s.routes = append(s.routes, s.routes[1])
+			c, _, _ := a.openData(s)
+			if c == nil {
+				t.Fatal("single-interface SDK connection failed")
+			}
+			c.Close()
+			if probes.Load() != 1 || attachments.Load() != 1 || len(s.Metrics) != 1 ||
+				s.Metrics[0].Samples != 3 || !s.Metrics[0].Selected || s.Metrics[0].Speed <= 0 {
+				t.Fatal("expected one verified short exchange and one attachment", s.Metrics)
+			}
+		})
+	}
+}
+
+func TestShortProbeBadEchoNeverAttaches(t *testing.T) {
+	var attempts atomic.Int32
+	a, s := probeFixture(t, 1, func(c net.Conn, op string) {
+		attempts.Add(1)
+		if op != "probe" {
+			t.Errorf("unexpected operation %s", op)
+			return
+		}
+		buf := make([]byte, chunk)
+		for _, size := range samples {
+			if _, err := io.ReadFull(c, buf[:size]); err != nil {
+				return
+			}
+			if size == chunk {
+				buf[size-1] ^= 1
+			}
+			c.Write(buf[:size])
+		}
+	})
+	s.Trusted, s.Caller, s.Workload = true, "sdk", "blocks"
+	if c, _, _ := a.openData(s); c != nil || len(s.Metrics) != 0 || attempts.Load() != 1 {
+		t.Fatal("invalid short echo accepted or retried")
+	}
+}
+
+func TestMeasuredDialDropsUnreachablePathBeforeAttachment(t *testing.T) {
+	a, s := probeFixture(t, 2, func(c net.Conn, op string) {
+		t.Error("route selection sent a lease packet", op)
+	})
+	// A measured primary disappears before the new data TCP dial.
+	closed, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.routes[0].target = closed.Addr().(*net.TCPAddr).AddrPort()
+	closed.Close()
+	s.routes[0].run, s.routes[1].run = "same", "same"
+	full := []score{
+		{route: s.routes[0], delay: time.Millisecond, speed: 500, count: 21},
+		{route: s.routes[1], delay: time.Millisecond, speed: 100, count: 21},
+	}
+	c, best, proposal, remaining := a.dialMeasured(s.ctx, s, full, true)
+	if c == nil {
+		t.Fatal("verified alternative not dialed")
+	}
+	c.Close()
+	if best.route.link != s.routes[1].link || len(remaining) != 1 || proposal.other.link != "" {
+		t.Fatal("failed route remained eligible", best, remaining, proposal)
+	}
+}
+
+func TestMeasuredDialRefusesIdentityMismatch(t *testing.T) {
+	never := func(c net.Conn, op string) { t.Error("unexpected request", op) }
+	a, s := probeFixture(t, 2, never)
+	_, other := probeFixture(t, 1, never)
+	s.routes[0].target = other.routes[0].target
+	scores := []score{
+		{route: s.routes[0], speed: 500},
+		{route: s.routes[1], speed: 100},
+	}
+	if c, _, _, _ := a.dialMeasured(s.ctx, s, scores, false); c != nil {
+		c.Close()
+		t.Fatal("identity mismatch treated as a failed TCP dial")
+	}
+}
+
+func TestProbeNoFallbackAfterAttachment(t *testing.T) {
+	var attempts atomic.Int32
+	a, s := probeFixture(t, 2, func(c net.Conn, op string) {
+		switch op {
+		case "probe4":
+			serveProbe4(c)
+		case "probe":
+			serveProbe(c)
+		case "data":
+			attempts.Add(1)
+			// Drop the first acknowledgement. Retrying could duplicate work.
+		}
+	})
+	for range 2 {
+		if c, _, _ := a.openData(s); c != nil {
+			c.Close()
+			t.Fatal("ambiguous data attachment proceeded")
+		}
+	}
+	if attempts.Load() != 1 || len(s.Metrics) != 0 {
+		t.Fatal("retried attachment or published measurements on failure")
+	}
+}

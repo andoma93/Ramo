@@ -156,6 +156,24 @@ final class DiscoveryModel: ObservableObject {
         return compatible.filter { peer in live.contains { $0.peer == peer.id } }
     }
 
+    // Files found at launch still require verification. The agent checks
+    // their contents, current memory and peer permissions before execution.
+    func automaticGenerationHint(for item: ClusterModel) -> String? {
+        guard let cluster, remembersSettings, cluster.activeID.isEmpty || activeCluster != nil else {
+            return "Check your saved settings and selected cluster."
+        }
+        guard browsing, !enabled.isEmpty else { return "Select a network and start browsing." }
+        guard item.large, item.enabled, item.state == "ready" || item.state == "idle",
+              let matches = snapshot?.clusterModels?.filter({ $0.id == item.id }),
+              matches.count == 1, matches.first == item else {
+            return "Finish setting up this model before asking a question."
+        }
+        if item.state == "ready" || item.filesPresent == true || !candidates(for: item.id).isEmpty {
+            return nil
+        }
+        return "Choose Prepare now in the model’s options or connect a trusted computer with this model."
+    }
+
     var canEditCluster: Bool {
         ready && remembersSettings && cluster != nil && !configuring && !localRunActive &&
             !providingBenchmark && snapshot?.generation?.running != true
@@ -428,10 +446,10 @@ final class DiscoveryModel: ObservableObject {
     func generateCluster(_ item: ClusterModel, peer: String, prompt: String) -> Bool {
         let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let automatic = cluster != nil
-        let eligible = candidates(for: item.id)
         guard ready, browsing, !configuring, !localRunActive, !providingBenchmark, let snapshot,
               snapshot.generation?.running != true, snapshot.persistent,
-              automatic ? (peer.isEmpty && !eligible.isEmpty) : eligible.contains(where: { $0.id == peer }),
+              automatic ? (peer.isEmpty && automaticGenerationHint(for: item) == nil)
+                        : candidates(for: item.id).contains(where: { $0.id == peer }),
               item.large, item.enabled, !item.busy, snapshot.clusterModels?.contains(item) == true,
               !input.isEmpty, input.utf8.count <= 4096, canApproveFromSheet() else { return false }
         let text = item.id.hasPrefix("qwen3-") ? input.precomposedStringWithCanonicalMapping : input

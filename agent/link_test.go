@@ -105,6 +105,7 @@ func TestGenerationLinkRetirement(t *testing.T) {
 		{"control", "wifi", "cable", false},
 		{"data", "cable", "wifi", false},
 		{"selecting", "", "", false},
+		{"local", "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newAgent(loadRecord(generate()), "")
@@ -113,7 +114,7 @@ func TestGenerationLinkRetirement(t *testing.T) {
 			a.configureLocked(command{Links: []string{"wifi", "cable"}, Limit: 2048})
 			ctx, stop := context.WithCancel(t.Context())
 			defer stop()
-			a.generation = &clusterGeneration{Running: true, controlLink: tc.control, dataLink: tc.data}
+			a.generation = &clusterGeneration{Running: true, local: tc.name == "local", controlLink: tc.control, dataLink: tc.data}
 			a.stopGeneration = stop
 			a.reconcileLocked(map[string]*network{"cable": testLink("cable")})
 			if (ctx.Err() == nil) != tc.keep {

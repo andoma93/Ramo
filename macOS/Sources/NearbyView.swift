@@ -97,13 +97,15 @@ enum HomeAction: Equatable {
         if model.networks.isEmpty { self = .offline; return }
         if model.enabled.isEmpty { self = .networks; return }
         if !model.browsing { self = .browse; return }
-        if model.cluster != nil && model.clusterNodes.isEmpty && model.remembersSettings { self = .pair; return }
         if let item = DevicesSheet.questionModel(model) {
             if let result = model.snapshot?.generation, result.model == item.id, result.tokens > 0 {
                 self = .answer(item.displayName)
             } else {
                 self = .ask(item.displayName)
             }
+        } else if model.cluster != nil && model.clusterNodes.isEmpty && model.remembersSettings &&
+                  !models.contains(where: { $0.large && $0.enabled }) {
+            self = .pair
         } else {
             self = models.contains { $0.large && $0.enabled } ? .manage : .choose
         }
@@ -176,7 +178,7 @@ struct NearbyView: View {
                 header
                 if let task = model.snapshot?.generation, task.running {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small).accessibilityLabel("Generating on two computers")
+                        ProgressView().controlSize(.small).accessibilityLabel("Generating an answer")
                         Text(verbatim: task.status).font(.callout).monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
@@ -495,6 +497,9 @@ struct NearbyView: View {
         case .choose:
             return ("Choose a model", "Enable the same model on the computers you want to use. Ramo handles the connections.")
         case .manage:
+            if model.cluster != nil {
+                return ("Your models", "Open a model to ask a question or check its setup.")
+            }
             if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled && !model.candidates(for: $0.id).isEmpty }) == true {
                 if model.trustedComputers.isEmpty {
                     return ("Pair your computers", "Choose Pair below and verify the fingerprints on both computers.")
@@ -505,6 +510,9 @@ struct NearbyView: View {
         case .progress:
             return ("Updating model files", "Check progress and manage files on this Mac.")
         case .ask(let name):
+            if model.cluster != nil {
+                return (name, "Ramo runs on this Mac and uses trusted computers when they can help.")
+            }
             return (name, "Ramo chooses an available computer for each request.")
         case .answer(let name):
             return (name, "Read your last answer or ask a new question.")

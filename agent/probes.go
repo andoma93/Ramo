@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -118,10 +119,20 @@ func sampleLink(c net.Conn, r route, sizes []int) *score {
 	return &m
 }
 
+// Decide before writing the opcode. TCP + TLS takes roughly two round trips.
+// If the 21 small echoes alone could consume a quarter of the remaining
+// window, leave room for the bulk transfer by using the shorter v3 sequence.
+// Setup time only selects the test. It is never reported as a measured RTT.
+func fullProbeFits(setup, remaining time.Duration) bool {
+	const echoes = 21
+	return remaining > 0 && setup < remaining/(2*echoes)
+}
+
 // A v3 peer unaware of probe4 closes its connection before sending any
 // response or counting a probe. Only this early close permits a fresh probe.
 // Never retry after readiness, a bad echo, a timeout or data attachment.
 func (a *agent) probe(ctx context.Context, s *session, r route, modern bool) (*score, bool) {
+	started := time.Now()
 	c, _, err := a.connect(ctx, r, s.Fingerprint)
 	if err != nil {
 		return nil, false
@@ -130,6 +141,8 @@ func (a *agent) probe(ctx context.Context, s *session, r route, modern bool) (*s
 	closeSocket := func() { c.NetConn().Close() }
 	defer context.AfterFunc(ctx, closeSocket)()
 	defer context.AfterFunc(r.scope, closeSocket)()
+	deadline, _ := ctx.Deadline()
+	modern = modern && fullProbeFits(time.Since(started), time.Until(deadline))
 	op, sizes := "probe", samples[:]
 	if modern {
 		op, sizes = "probe4", samples4[:]
@@ -137,7 +150,6 @@ func (a *agent) probe(ctx context.Context, s *session, r route, modern bool) (*s
 	if send(c, packet{Op: op, Id: s.wire, Run: r.run}) != nil {
 		return nil, false
 	}
-	deadline, _ := ctx.Deadline()
 	if c.SetDeadline(deadline) != nil {
 		return nil, false
 	}
@@ -187,7 +199,11 @@ func (a *agent) measureRoutes(s *session) []score {
 	}
 	// A lease has exactly one attempt to choose and attach its data channel.
 	s.attached = true
-	clusterJob := s.clusterBorrow && s.Workload == "" || s.Workload == "catalog" && s.promptLinks != nil
+	// A trusted memory/CPU lease with just one route needs a validated echo,
+	// but has no competing interface to rank. Keep the full sequence available
+	// for explicit stage measurements, which need 21 RTT samples for placement.
+	short := s.clusterBorrow || s.promptLinks != nil ||
+		s.Trusted && (s.Workload == "blocks" || s.Workload == "moe")
 	routes := slices.Clone(s.routes)
 	ctx, cancel := context.WithDeadline(s.ctx, minTime(s.deadline, time.Now().Add(probeBudget)))
 	a.mu.Unlock()
@@ -197,10 +213,7 @@ func (a *agent) measureRoutes(s *session) []score {
 	routes = slices.DeleteFunc(routes, func(r route) bool { return r.scope == nil || r.scope.Err() != nil })
 	routes = slices.CompactFunc(routes, func(x, y route) bool { return x.link == y.link })
 	routes = routes[:min(len(routes), maxProbeRoutes)]
-	// With no other path to rank, use the shorter v3 echo exchange for
-	// automatic cluster jobs. A busy link can easily spend four seconds
-	// on 21 round trips. TLS pinning and byte comparison are unchanged.
-	if clusterJob && len(routes) == 1 {
+	if short && len(routes) == 1 {
 		check, stop := context.WithTimeout(ctx, probeWindow)
 		defer stop()
 		m, _ := a.probe(check, s, routes[0], false)
@@ -236,6 +249,44 @@ func (a *agent) measureRoutes(s *session) []score {
 	return scores
 }
 
+func selectDataRoute(scores []score, generation bool, workload string) (score, promptLinks) {
+	if generation {
+		return generationRoutes(scores)
+	}
+	best := scores[0]
+	for _, m := range scores[1:] {
+		if m.betterThan(best, workload) {
+			best = m
+		}
+	}
+	return best, promptLinks{}
+}
+
+// Only a failed TCP dial can move us to another already verified path.
+// No lease ID, attachment request or user payload has been sent here.
+// A TLS error, cancellation or ambiguous attach fails the whole operation.
+func (a *agent) dialMeasured(ctx context.Context, s *session, scores []score, generation bool) (*tls.Conn, score, promptLinks, []score) {
+	dial, cancel := context.WithTimeout(ctx, probeWindow)
+	defer cancel()
+	for dial.Err() == nil {
+		scores = slices.DeleteFunc(scores, func(m score) bool { return m.route.scope.Err() != nil })
+		if len(scores) == 0 {
+			break
+		}
+		best, candidate := selectDataRoute(scores, generation, s.Workload)
+		c, _, err := a.connect(dial, best.route, s.Fingerprint)
+		if err == nil {
+			return c, best, candidate, scores
+		}
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" {
+			break
+		}
+		scores = slices.DeleteFunc(scores, func(m score) bool { return m.route.link == best.route.link })
+	}
+	return nil, score{}, promptLinks{}, nil
+}
+
 func (a *agent) openData(s *session) (net.Conn, string, route) {
 	scores := a.measureRoutes(s)
 	if len(scores) == 0 {
@@ -246,22 +297,11 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 	ctx, cancel := leaseContext(s.ctx, s.deadline)
 	a.mu.Unlock()
 	defer cancel()
-	best := scores[0]
-	var candidate promptLinks
-	if generation {
-		best, candidate = generationRoutes(scores)
-	} else {
-		for _, m := range scores[1:] {
-			if m.betterThan(best, s.Workload) {
-				best = m
-			}
-		}
-	}
-	r := best.route
-	c, _, err := a.connect(ctx, r, s.Fingerprint)
-	if err != nil {
+	c, best, candidate, scores := a.dialMeasured(ctx, s, scores, generation)
+	if c == nil {
 		return nil, "", route{}
 	}
+	r := best.route
 	closeSocket := func() { c.NetConn().Close() }
 	defer context.AfterFunc(ctx, closeSocket)()
 	defer context.AfterFunc(r.scope, closeSocket)()

@@ -17,10 +17,11 @@ template<typename F> void reject(F attempt) {
 class TestDevice : public Device {
 public:
     std::map<int, uint16_t> slots;
+    size_t maxSlots = 18;
     std::string name() const override { return "test"; }
-    size_t budget() const override { return 18*matrix; }
+    size_t budget() const override { return maxSlots * matrix; }
     void upload(int id, const uint16_t *data, size_t count) override {
-        check(slots.size() < 18 && count*2 == matrix && data[count-1] == data[0]);
+        check(slots.size() < maxSlots && count*2 == matrix && data[count-1] == data[0]);
         slots.emplace(id, data[0]);
     }
     void drop(int id) override { slots.erase(id); }
@@ -34,6 +35,90 @@ std::string prefix(int id) {
     return "model.layers.23.mlp.experts." + std::to_string(id) + ".";
 }
 
+void route(Stream& s, const Planes& planes, const std::vector<int>& ids) {
+    s.prepare(23, ids);
+    for (auto id : ids) {
+        int k = id*3;
+        for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+            auto name = prefix(id) + part;
+            const auto& p = planes.at(name);
+            check(s.linear(name, p.rows, Vec(p.cols))[0] == ++k);
+        }
+    }
+}
+
+void idleAndPressure(Planes planes) {
+    TestDevice d;
+    // The test head and attention use smaller stand-in matrices.
+    auto sample = planes.at(prefix(0) + "gate_proj.weight");
+    planes.emplace("model.layers.23.self_attn.q_proj.weight", sample);
+    planes.emplace("lm_head.weight", sample);
+    planes.emplace("model.layers.22.mlp.gate.weight", sample);
+    auto idle = []{ return false; };
+    {
+        Stream s(d, planes);
+        reject([&]{ s.warmIdle(22, idle); });
+        s.warmIdle(23, []{ return true; });
+        check(s.stats().readBytes == 0);
+        // All 54 expert projections plus the head and attention fit.
+        // Interrupt before the next dispatch and reuse the partial work.
+        d.maxSlots = 56;
+        s.warmIdle(23, [&]{ return s.stats().readBytes != 0; });
+        check(s.stats().readBytes == matrix && s.stats().warmUploads == 0);
+        // The live frame consumes that in-flight read before warming resumes.
+        check(s.linear("model.layers.23.self_attn.q_proj.weight", 1408, Vec(2048))[0] == 1);
+        check(s.stats().readBytes == matrix && s.stats().uploads == 1);
+        s.warmIdle(23, idle);
+        check(s.stats().warmUploads == 55 && s.stats().readBytes == d.budget());
+        route(s, planes, {1,2,3,4,5,6});
+        check(s.stats().warmHits == 18 && s.stats().scheduled == 0);
+        // Headroom can fall even when all requested projections are hits.
+        d.maxSlots = 20;
+        route(s, planes, {1,2,3,4,5,6});
+        check(d.slots.size() == 20 && s.stats().evictions == 36);
+        check(s.stats().scheduled == 0 && s.stats().uploads == 56);
+        check(s.linear("lm_head.weight", 1408, Vec(2048))[0] == 1);
+        check(s.stats().warmHits == 19);
+        d.maxSlots = 19;
+        reject([&]{ s.prepare(23, {1,2,3,4,5,6}); });
+    }
+    check(d.slots.empty());
+    {
+        // On a smaller card prefetch only guaranteed dense projections.
+        // A later increase in headroom allows warming the remainder.
+        d.maxSlots = 20;
+        Stream s(d, planes);
+        s.warmIdle(23, idle);
+        check(s.stats().warmUploads == 2 && s.stats().readBytes == 2 * matrix);
+        route(s, planes, {0,1,2,3,4,5});
+        check(s.stats().scheduled == 18);
+        d.maxSlots = 56;
+        s.warmIdle(23, idle);
+        check(s.stats().readBytes == d.budget() && s.stats().warmUploads == 38);
+    }
+    check(d.slots.empty());
+}
+
+void burst(const Planes& planes) {
+    TestDevice d;
+    d.maxSlots = 27;
+    Stream s(d, planes);
+    const std::vector<int> hot{0,1,2,3,4,5};
+    for (int i = 0; i < 4; ++i) route(s, planes, hot);
+    route(s, planes, {6,7,8,9,10,11});
+    route(s, planes, {12,13,14,15,16,17});
+    // Plain LRU would have evicted every hot projection in these two
+    // scans. Credit protects the three most recently reused experts.
+    auto before = s.stats();
+    route(s, planes, hot);
+    auto after = s.stats();
+    check(after.hits - before.hits == 9);
+    check(after.readBytes - before.readBytes == 9 * matrix);
+    check(after.peakBytes == d.budget());
+    std::cout << "Returning hot set reads " << (after.readBytes - before.readBytes) / (1024. * 1024.)
+              << " MiB after a two-group scan (LRU 99 MiB).\n";
+}
+
 void exercise() {
     auto closeFile = [](FILE* file) { fclose(file); };
     std::unique_ptr<FILE, decltype(closeFile)> f(tmpfile(), closeFile);
@@ -41,7 +126,7 @@ void exercise() {
     int fd = fileno(f.get());
     Planes planes;
     uint16_t value = 0;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 18; ++i) {
         for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
             size_t start = matrix*value++;
             check(pwrite(fd, &value, 2, start) == 2 && pwrite(fd, &value, 2, start+matrix-2) == 2);
@@ -49,20 +134,12 @@ void exercise() {
             planes.emplace(prefix(i)+part, Plane{fd,start,down ? 2048 : 1408,down ? 1408 : 2048});
         }
     }
+    burst(planes);
+    idleAndPressure(planes);
     TestDevice d;
     {
         Stream s(d, planes);
-        auto run = [&](const std::vector<int>& ids){
-            s.prepare(23, ids);
-            for (auto id : ids) {
-                int k = id*3;
-                for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
-                    auto name = prefix(id) + part;
-                    const auto& p = planes.at(name);
-                    check(s.linear(name, p.rows, Vec(p.cols))[0] == ++k);
-                }
-            }
-        };
+        auto run = [&](const std::vector<int>& ids){ route(s, planes, ids); };
         reject([&]{ s.prepare(0, {0,1,2,3,4,5}); });
         reject([&]{ s.prepare(23, {1,1,2,3,4,5}); });
         reject([&]{ s.prepare(23, {1,2,3,4,5,64}); });

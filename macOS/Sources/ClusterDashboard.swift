@@ -132,7 +132,7 @@ struct ClusterDashboard: View {
                 .font(.system(size: 24, weight: .medium)).foregroundStyle(accent)
                 .frame(width: 50, height: 50).background(accent.opacity(0.1), in: Circle())
                 .accessibilityHidden(true)
-            Text(waiting ? "Connection pending" : generating ? "Generating on two computers" : "No active sessions")
+            Text(waiting ? "Connection pending" : generating ? "Generating an answer" : "No active sessions")
                 .font(RamoStyle.title).foregroundStyle(ink).accessibilityAddTraits(.isHeader)
             Text(waiting ? "Check the connection request on the home screen." :
                  generating ? "Open View progress above to follow your question." :

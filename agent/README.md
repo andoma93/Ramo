@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.38.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.39.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.38.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.39.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -74,7 +74,7 @@ The desktop agent creates a local Ed25519 key and a self-issued certificate. [go
 3. Identify each candidate route. Refuse mixed certificates. Confirm the provider before opening a fresh pinned control connection. The provider has one incoming slot, prompts at most once every three seconds, checks the request ID again at decision time and may lower either limit. The requester must accept changed limits. Each review has a 60-second deadline. A stale local action cannot accept another request.
 4. The provider checks the final terms, starts the matching worker and checks readiness before acknowledging. Memory workers start empty. A timed lease lasts at most 600 seconds including worker startup. The requester starts counting when it sends `accept` and the provider when it receives `accept`. Each side enforces its own monotonic deadline. Only trusted computers can negotiate an open-ended session. Each lease needs a fresh request and either manual approval or a matching saved rule. The workload and adaptive flag must match the request. Compute peers must agree on the built-in model revision for `moe` or the corresponding layout revision for `qwen` or `stage`.
 5. After the final grant the requester may use one fresh, pinned `profile` connection for a [limited profile](profile.go). The provider verifies the live grant, its wire ID and the requester's identity. An older peer can close this optional channel. The requester treats a missing profile as unknown. The local [hardware inventory](hardware/) never enters DNS-SD.
-6. Before attaching the data channel the [route selector](probes.go) uses the short v3 `probe` directly for a cluster RAM test or large-model generation with just one eligible interface. The full TLS check, echo validation and data attachment still apply. When comparing links and for other workloads it tries `probe4` on each verified interface. A readiness byte precedes a 1 KiB warm-up, 21 small echoes and three 256 KiB echoes. Only an early close or reset before readiness allows a fresh legacy `probe` with its original warm-up, three one-byte echoes and one 256 KiB echo. The provider caps recognized probes at 16 per grant. See [scheduling](../SCHEDULING.md) for selection and timing details.
+6. With one eligible interface, the [route selector](probes.go) uses the short v3 `probe` for cluster RAM, trusted SDK block and CPU jobs, and large-model generation. It also chooses the short exchange on individual links with slow connection setup. Both `probe` and `probe4` use pinned TLS and verify every echo. For a peer that lacks `probe4`, only an early close or reset before readiness allows a fresh `probe`. The provider caps recognized probes at 16 per grant. If a data TCP dial fails, the requester can select another link measured on the same grant before sending an attachment request. TLS failure or a missing attachment acknowledgement ends the attempt. See [scheduling](../SCHEDULING.md) for sampling and timing details.
 
 ### Limited access until revoked
 

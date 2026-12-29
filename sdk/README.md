@@ -6,7 +6,7 @@ The source SDK can [read an opted-in provider’s memory limits](../macOS/PAIRED
 
 A Python program can borrow blocks of memory from up to eight directly connected providers. Each owner approves their own limit and can revoke it at any time. Choose a provider directly or let the agent place a whole block among explicitly selected grants. The SDK supports local text generation with MLX and llama.cpp. For a single Qwen3 MoE layer, try a bounded local cache backed by peer storage or delegate the expert computation to a separately approved Mac.
 
-For peer operations, use Ramo 0.38.0 on both computers and the matching SDK on the **requester**. The desktop app and integrated benchmarks now use one computer fingerprint. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
+For peer operations, use Ramo 0.39.0 on both computers and the matching SDK on the **requester**. The desktop app and integrated benchmarks now use one computer fingerprint. The core client uses Python 3.10 or later and the standard library. The Python package contains no executables or model files. The **provider** runs the packaged desktop app. It needs no Python installation, SDK or local model.
 
 ## Use one computer identity
 

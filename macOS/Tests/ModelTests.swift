@@ -176,9 +176,72 @@ struct ModelTests {
         stale.clusterModels = [item]
         update(stale)
         precondition(model.node(peerKey) == nil && model.candidates(for: item.id).isEmpty)
-        precondition(DevicesSheet.questionModel(model) == nil && !model.canTestCluster)
-        precondition(!model.generateCluster(item, peer: "", prompt: "Hello"))
+        precondition(DevicesSheet.questionModel(model) == item && !model.canTestCluster)
+        precondition(!model.generateCluster(item, peer: "a", prompt: "Hello"))
+        precondition(!model.generateCluster(item, peer: "b", prompt: "Hello"))
+        precondition(model.generateCluster(item, peer: "", prompt: "Hello"))
+        let fallback = agent.take("generateCluster")
+        precondition(fallback.peer == nil && fallback.clusterID == work.id && fallback.catalogID == item.id)
         precondition(!model.saveCluster(work, name: "Work", members: [peerKey], fingerprint: ourKey))
+        // Without local files the same stale group still cannot use the nonmember.
+        let missing = ClusterModel(id: item.id, bytes: 42, enabled: true, state: "idle", done: 0)
+        stale.clusterModels = [missing]
+        update(stale)
+        precondition(DevicesSheet.questionModel(model) == nil && !model.canTestCluster)
+        precondition(!model.generateCluster(missing, peer: "", prompt: "Hello"))
+        precondition(!model.generateCluster(item, peer: "", prompt: "Stale files"))
+        stale.generation = ClusterGeneration(model: item.id, status: "Complete", text: "Last answer", running: false, tokens: 2)
+        update(stale)
+        precondition(HomeAction(model) == .answer(item.displayName))
+        precondition(!model.generateCluster(missing, peer: "", prompt: "New question"))
+        precondition(agent.commands.isEmpty)
+
+        let empty = ClusterState(nodeName: "Studio", risk: "medium-high", capacityMiB: 0,
+                                 activeID: "", groups: [], nodes: [], managed: true)
+        var alone = screen(persistent: true, browse: true, discovered: [])
+        alone.cluster = empty
+        var onDisk = missing
+        onDisk.filesPresent = true
+        alone.clusterModels = [onDisk]
+        update(alone)
+        precondition(model.clusterNodes.isEmpty && HomeAction(model) == .ask(onDisk.displayName))
+        precondition(!model.canTestCluster && !model.generateCluster(onDisk, peer: "a", prompt: "Hello"))
+        foreground = false
+        precondition(!model.generateCluster(onDisk, peer: "", prompt: "Hello"))
+        foreground = true
+        precondition(model.generateCluster(onDisk, peer: "", prompt: "Hello"))
+        let local = agent.take("generateCluster")
+        precondition(local.peer == nil && local.clusterID == nil && local.fingerprint == ourKey)
+        for invalid in [screen(enabled: false, persistent: true, browse: true), screen(persistent: true),
+                        screen(persistent: false, browse: true)] {
+            var broken = invalid
+            broken.cluster = empty
+            broken.clusterModels = [onDisk]
+            update(broken)
+            precondition(!model.generateCluster(onDisk, peer: "", prompt: "Hello"))
+            precondition(DevicesSheet.questionModel(model) == nil)
+        }
+        alone.retryAccess = true
+        update(alone)
+        precondition(!model.generateCluster(onDisk, peer: "", prompt: "Hello"))
+        alone.retryAccess = nil
+        alone.cluster = ClusterState(nodeName: "Studio", risk: "medium-high", capacityMiB: 0,
+                                     activeID: "gone", groups: [], nodes: [], managed: true)
+        update(alone)
+        precondition(!model.generateCluster(onDisk, peer: "", prompt: "Hello"))
+        alone.cluster = empty
+        let disabled = ClusterModel(id: item.id, bytes: 42, enabled: false, state: "ready", done: 42)
+        alone.clusterModels = [disabled]
+        update(alone)
+        precondition(!model.generateCluster(disabled, peer: "", prompt: "Hello"))
+        precondition(DevicesSheet.questionModel(model) == nil)
+        for status in ["preparing", "removing", "failed", "unknown"] {
+            let unavailable = ClusterModel(id: item.id, bytes: 42, enabled: true, state: status, done: 0, filesPresent: true)
+            alone.clusterModels = [unavailable]
+            update(alone)
+            precondition(!model.generateCluster(unavailable, peer: "", prompt: "Hello"))
+        }
+        precondition(agent.commands.isEmpty)
         var disconnected = screen(enabled: false, offer: false, persistent: true)
         // Safety can skip restore at launch. Selecting a network also asks
         // the agent to activate its saved risk policy.

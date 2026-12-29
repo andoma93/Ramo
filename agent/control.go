@@ -144,7 +144,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
 			p.Trusted || (p.Unlimited && !p.TrustV1) ||
 			(p.Caller != "" && (!p.TrustV1 || !validCaller(p.Caller))) ||
-			a.in != nil || a.remoteRestartReadyLocked() || (mlxWorkload(p.Workload) && !a.supportsExpertsLocked(p.Workload, p.Mib)) {
+			a.stopGeneration != nil || a.in != nil || a.remoteRestartReadyLocked() || (mlxWorkload(p.Workload) && !a.supportsExpertsLocked(p.Workload, p.Mib)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return

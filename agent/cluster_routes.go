@@ -23,6 +23,7 @@ type clusterRoute struct {
 	pin, peer string
 	legacy    bool
 	observed  time.Time
+	latency   time.Duration // authenticated status exchange, without TLS setup
 }
 
 func (p clusterAdvert) valid() bool {
@@ -34,7 +35,7 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	}
 	osName, _ := systemRelease()
 	info := &clusterAdvert{Name: a.cluster.NodeName, OS: osName, MiB: a.riskLimitLocked(), GPU: validExpertHelper(a.expert) || a.vulkanReadyLocked()}
-	if a.in != nil || a.pressureSamples != 0 || a.remoteRestartReadyLocked() {
+	if a.stopGeneration != nil || a.in != nil || a.pressureSamples != 0 || a.remoteRestartReadyLocked() {
 		info.MiB = 0
 	}
 	if a.catalog != nil && info.GPU {
@@ -120,14 +121,16 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 		if legacy {
 			ask = packet{Op: "identify", Run: p.Id, Id: trustCapability, Revision: callerCapability}
 		}
+		before := time.Now()
 		e := send(c, ask)
 		answer, err := receive(c)
+		lag := time.Since(before)
 		stop()
 		c.NetConn().Close()
 		if e != nil || err != nil || answer.Run != p.Id || ctx.Err() != nil || r.scope.Err() != nil {
 			continue
 		}
-		device := clusterRoute{pin: pin, peer: p.Id, legacy: legacy, observed: time.Now()}
+		device := clusterRoute{pin: pin, peer: p.Id, legacy: legacy, observed: time.Now(), latency: lag}
 		if legacy {
 			if answer.Op != "identity" || !answer.Trusted || answer.Id != trustCapability || answer.Revision != callerCapability {
 				continue

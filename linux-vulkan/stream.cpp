@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <future>
@@ -33,8 +34,8 @@ Data load(Plane p) {
     return out;
 }
 
-// At most 18 outstanding projections (99 MiB) across three readers.
-// Workers never access the Vulkan queue or the mutable cache.
+// Up to 18 routed reads (99 MiB) can overlap the last idle batch (at most
+// one 400 MiB head or three small projections). Only the owner uses Vulkan.
 class Readers {
     std::mutex lock;
     std::condition_variable changed;
@@ -75,17 +76,32 @@ public:
 }
 
 struct Stream::Impl {
-    struct Slot { int id; size_t bytes; uint64_t age; };
+    struct Slot {
+        int id;
+        size_t bytes;
+        uint64_t age;
+        unsigned reuse;
+        bool routed;
+    };
+    struct Warm {
+        std::string name;
+        std::future<Data> data;
+    };
     Device& gpu;
     const Planes planes;
     std::map<std::string, Slot> resident;
     std::map<std::string, Vec> norms;
     std::map<std::string, std::future<Data>> pending;
     std::set<std::string> active;
+    std::deque<std::string> ahead;
+    std::deque<Warm> warm;
+    size_t footprint = 0;
+    int warmFirst = 0;
     Readers readers;
     StreamStats counters;
     size_t used = 0;
     uint64_t clock = 0;
+    unsigned groups = 0;
     int serial = 0;
 
     Impl(Device& d, Planes p) : gpu(d), planes(std::move(p)) {}
@@ -99,15 +115,20 @@ struct Stream::Impl {
         return p;
     }
 
-    void makeRoom(size_t bytes) {
-        require(bytes <= gpu.budget());
-        while (used > gpu.budget() - bytes) {
+    void makeRoom(size_t bytes, size_t limit) {
+        require(bytes <= limit);
+        // Each reuse protects a projection for half a cache scan. Cap and
+        // age credits so an old hot set cannot crowd out a changing prompt.
+        constexpr size_t projectionBytes = 2048 * 1408 * sizeof(uint16_t);
+        const auto credit = limit / (2 * projectionBytes);
+        auto priority = [credit](const Slot& s) { return s.age + s.reuse * credit; };
+        while (used > limit - bytes) {
             // Keep the head, shared experts, attention and the current six
             // routed experts. Evict old routed projections before new ones.
             auto victim = resident.end();
             for (auto it = resident.begin(); it != resident.end(); ++it) {
-                if (active.contains(it->first) || it->first.find(".experts.") == std::string::npos) continue;
-                if (victim == resident.end() || it->second.age < victim->second.age) victim = it;
+                if (!it->second.routed || active.contains(it->first)) continue;
+                if (victim == resident.end() || priority(it->second) < priority(victim->second)) victim = it;
             }
             require(victim != resident.end());
             gpu.drop(victim->second.id);
@@ -117,29 +138,113 @@ struct Stream::Impl {
         }
     }
 
+    auto warming(const std::string& name) {
+        return std::find_if(warm.begin(), warm.end(), [&](const auto& w){ return w.name == name; });
+    }
+
+    int upload(const std::string& name, const Data& data, bool speculative) {
+        const size_t bytes = data.size() * sizeof(uint16_t);
+        int id = ++serial;
+        gpu.upload(id, data.data(), data.size());
+        bool routed = name.find(".experts.") != std::string::npos;
+        resident.emplace(name, Slot{id, bytes, speculative ? 0 : ++clock, 0, routed});
+        used += bytes;
+        ++counters.uploads;
+        if (speculative) ++counters.warmUploads;
+        counters.peakBytes = std::max<uint64_t>(counters.peakBytes, used);
+        return id;
+    }
+
     int bind(const std::string& name, Plane p) {
         if (auto slot = resident.find(name); slot != resident.end()) {
+            if (!slot->second.age) ++counters.warmHits;
+            else slot->second.reuse = std::min(3u, slot->second.reuse + 1);
             slot->second.age = ++clock;
             ++counters.hits;
             return slot->second.id;
         }
-        makeRoom(p.bytes());
+        makeRoom(p.bytes(), gpu.budget());
+        // A prompt can arrive while a reader is still in flight. Consume
+        // that exact read instead of dispatching it twice.
+        if (auto it = warming(name); it != warm.end()) {
+            auto data = it->data.get();
+            warm.erase(it);
+            return upload(name, data, false);
+        }
         auto job = pending.extract(name);
         auto data = job.empty() ? load(p) : job.mapped().get();
         counters.readBytes += p.bytes();
-        int id = ++serial;
-        gpu.upload(id, data.data(), data.size());
-        resident.emplace(name, Slot{id, p.bytes(), ++clock});
-        used += p.bytes();
-        ++counters.uploads;
-        counters.peakBytes = std::max<uint64_t>(counters.peakBytes, used);
-        return id;
+        return upload(name, data, false);
+    }
+
+    void plan(int first) {
+        warmFirst = first;
+        std::deque<std::string> routed;
+        // Only the approved stage. Never read an embedding or upstream
+        // layer speculatively, even if its descriptor is present.
+        for (int layer = first; layer < first + 4; ++layer) {
+            const auto prefix = "model.layers." + std::to_string(layer) + ".";
+            for (auto it = planes.lower_bound(prefix); it != planes.end() && it->first.starts_with(prefix); ++it) {
+                if (!it->second.cols) continue;
+                footprint += it->second.bytes();
+                if (it->first.find(".experts.") == std::string::npos) ahead.push_back(it->first);
+                else routed.push_back(it->first);
+            }
+        }
+        if (auto it = planes.find("lm_head.weight"); it != planes.end()) {
+            footprint += it->second.bytes();
+            ahead.push_back(it->first);
+        }
+        ahead.insert(ahead.end(), routed.begin(), routed.end());
+    }
+
+    void idle(int first, const std::function<bool()>& ready) {
+        require(pending.empty() && (!warmFirst || warmFirst == first));
+        active.clear();
+        if (ready()) return;
+        if (!warmFirst) plan(first);
+        while (!ready()) {
+            auto limit = gpu.budget();
+            makeRoom(0, limit);
+            // Three small projections or one 400 MiB head may be in
+            // flight. The six routed experts still get demand priority.
+            while (warm.size() < 3 && !ahead.empty()) {
+                const auto& name = ahead.front();
+                if (resident.contains(name)) {
+                    ahead.pop_front();
+                    continue;
+                }
+                if (footprint > limit && name.find(".experts.") != std::string::npos) break;
+                if (ready()) return;
+                if (!warm.empty() && (warm.front().name == "lm_head.weight" || name == "lm_head.weight"))
+                    break;
+                auto p = planes.at(name);
+                warm.push_back({name, readers.submit(p)});
+                counters.readBytes += p.bytes();
+                ahead.pop_front();
+            }
+            if (warm.empty()) return;
+            auto& w = warm.front();
+            if (w.data.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) continue;
+            if (ready()) return;
+            auto data = w.data.get();
+            // No speculative upload may displace a useful weight. Shrink
+            // or skip unfinished warm-up when another app needs the card.
+            limit = gpu.budget();
+            if (used <= limit && data.size() * sizeof(uint16_t) <= limit - used)
+                upload(w.name, data, true);
+            warm.pop_front();
+        }
     }
 };
 
 Stream::Stream(Device& d, Planes p) : impl(std::make_unique<Impl>(d, std::move(p))) {}
 Stream::~Stream() = default;
 StreamStats Stream::stats() const { return impl->counters; }
+void Stream::warmIdle(int firstLayer, const std::function<bool()>& inputReady) {
+    require(firstLayer == 23);
+    impl->idle(firstLayer, inputReady);
+}
 
 Vec Stream::vector(const std::string& name, int length) {
     if (auto it = impl->norms.find(name); it != impl->norms.end()) {
@@ -174,9 +279,14 @@ void Stream::prepare(int layer, const std::vector<int>& ids) {
             require(impl->active.insert(name).second);
             bool down = part[0] == 'd';
             auto p = impl->plane(name, down ? 2048 : 1408, down ? 1408 : 2048);
-            if (!impl->resident.contains(name)) requests.emplace_back(name, p);
+            if (!impl->resident.contains(name) && impl->warming(name) == impl->warm.end())
+                requests.emplace_back(name, p);
         }
     }
+    if (++impl->groups % 16 == 0) {
+        for (auto& [name, slot] : impl->resident) slot.reuse /= 2;
+    }
+    impl->makeRoom(0, impl->gpu.budget());
     for (const auto& [name, p] : requests) {
         impl->pending.emplace(name, impl->readers.submit(p));
         ++impl->counters.scheduled;

@@ -6,13 +6,15 @@
 
 Ramo connects trusted computers directly. Each computer can coordinate its own clusters and lend resources to others. Ramo chooses available members for each request and reserves memory only when needed. There is no central server, relay, cloud account or permanent leader.
 
-> **Developer preview 0.38.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.38.0).
+> **Developer preview 0.39.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.39.0).
 
 **Start a cluster.** [Pair and trust the computers once](RESOURCES.md#create-a-cluster). Click the pencil to name this computer. Choose **New cluster**, name the group and select its members. Offline members return automatically. To ask a question, enable [DeepSeek V2 Lite or Qwen3 30B](CLUSTER_MODELS.md) on compatible computers. Choose **Ask a question** or use [OpenCode](integrations/opencode/README.md).
 
 **Upgrading from 0.37 or earlier?** On selected networks, sharing now comes with discovery. Existing trust can allow incoming work even if you previously only browsed. Review your networks and paired devices before upgrading. The default **Medium-high** risk makes 85% of current headroom available after the system reserve. [Review the limits and revoke access](RESOURCES.md#choose-a-limit).
 
-**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. For DeepSeek V2 Lite, a [Linux PC with an AMD Vulkan GPU](linux-vulkan/README.md) can also run the final four layers. The [Debian package](https://github.com/andoma93/Ramo/releases/download/v0.38.0/ramo_0.38.0_amd64.deb) updates an existing Ramo PC without reinstalling Debian.
+**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. For DeepSeek V2 Lite, a [Linux PC with an AMD Vulkan GPU](linux-vulkan/README.md) can also run the final four layers. The [Debian package](https://github.com/andoma93/Ramo/releases/download/v0.39.0/ramo_0.39.0_amd64.deb) updates an existing Ramo PC without reinstalling Debian.
+
+**Where the model runs.** With an enabled checkpoint on disk, the Mac can answer on its own. Ramo learns from recent timings and can use one ready cluster member when conditions favor it. [Automatic routing](CLUSTER_MODELS.md#automatic-routing) explains the decision and what crosses the network.
 
 **How Ramo chooses a connection.** [Measurements and trade-offs](TRANSPORT.md) explain when to use a second connection and how SSD reads affect generation.
 

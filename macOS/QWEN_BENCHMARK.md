@@ -5,7 +5,7 @@ This benchmark, introduced in 0.28.0, measures how quickly one Mac can complete 
 ## Run on a Mac
 
 1. Use an Apple silicon Mac with Metal and macOS 15 or later. Connect power. For a comparison run, charge the battery to at least 50%, turn off Low Power Mode and finish other model jobs.
-2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.38.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.38.0). The app is ad hoc signed and has no Apple notarization.
+2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.39.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.39.0). The app is ad hoc signed and has no Apple notarization.
 3. Open **Settings → Cluster models → Smaller models & benchmarks** and review the permission for **Qwen3 30B A3B · 4-bit**. Model permission also covers the normal cluster features, including preparation by approved callers. SDK access can stay off. To prevent incoming jobs during the test, choose **Settings → Disconnect all** after the files are verified. This ends active sessions and clears the network selection. Select your networks again afterwards to reconnect.
 4. Choose **Import** for the exact local checkpoint, or **Prepare now** for a download of about 16 GiB. Keep an extra 5 GiB free. If you already have this revision, verify it again. Wait until it is ready.
 5. Choose **Benchmark…** and **Run 24 public prompts**. Keep the panel open. Cancel to stop. If the run reports insufficient memory, wait until the system has enough headroom. The **Risk** setting applies to incoming requests. This offline job uses its own fixed budget.
@@ -23,4 +23,4 @@ Run from the directory containing the Ramo app. The command requires the verifie
 ./Ramo.app/Contents/MacOS/ramo-agent --benchmark-qwen --allow-public-prompts
 ```
 
-The packaged benchmark is local. It never uses an existing trust decision to share text. The separate [paired benchmark](PAIRED_BENCHMARK.md) uses only built-in group identifiers. In 0.38.0 a trusted requester can start it automatically whenever the provider has enabled and prepared Qwen3, shares a selected network and has at least 4,096 MiB available on demand.
+The packaged benchmark is local. It never uses an existing trust decision to share text. The separate [paired benchmark](PAIRED_BENCHMARK.md) uses only built-in group identifiers. In 0.39.0 a trusted requester can start it automatically whenever the provider has enabled and prepared Qwen3, shares a selected network and has at least 4,096 MiB available on demand.

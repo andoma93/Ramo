@@ -177,7 +177,7 @@ func (b *openCodeBridge) start(ctx context.Context, model, prompt string, j *ope
 		return nil, 404, "Enable this model in Ramo first."
 	}
 	peer := a.openCodePeerLocked(model)
-	if peer == "" {
+	if peer == "" && !a.localModelLocked(model) {
 		if model == largeModels[vulkanModelCode].id {
 			return nil, 503, "No available DeepSeek provider in this cluster. Check mutual trust, model access and memory."
 		}
@@ -305,7 +305,11 @@ type openCodeJob struct {
 
 func (j *openCodeJob) setPeer(peer string) {
 	if j != nil {
-		j.peer.Store(&peer)
+		if peer == "" {
+			j.peer.Store(nil)
+		} else {
+			j.peer.Store(&peer)
+		}
 	}
 }
 

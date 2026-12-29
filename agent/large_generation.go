@@ -16,6 +16,8 @@ type clusterGeneration struct {
 	// prompt socket has its own interface-scoped cancellation.
 	controlLink, dataLink string
 	startedPrompt         bool
+	local                 bool
+	requested             time.Time
 	openCodeJob           *openCodeJob
 	Model                 string `json:"model"`
 	Status                string `json:"status"`
@@ -58,11 +60,15 @@ func (a *agent) generationLocked(c command) {
 	if m.code == 0 {
 		return
 	}
-	g := &clusterGeneration{Model: m.id, openCodeJob: c.openCodeJob}
+	g := &clusterGeneration{requested: time.Now(), Model: m.id, openCodeJob: c.openCodeJob}
 	previous := a.generation
 	a.generation = g
 	if len(c.Prompt) > 8192 || c.openCodeJob == nil && len(c.Prompt) > 4096 || strings.TrimSpace(c.Prompt) == "" || !utf8.ValidString(c.Prompt) {
 		g.Status = "Enter a short question."
+		return
+	}
+	if a.in != nil {
+		g.Status = "Wait for the current sharing session to finish."
 		return
 	}
 	if !a.settingsReadyLocked() || !a.catalog.allowed(m.id) || !validExpertHelper(a.expert) {
@@ -71,13 +77,11 @@ func (a *agent) generationLocked(c command) {
 	}
 	// Freeze routes and a separate TLS allowlist for each attempt. A later
 	// discovery update cannot redirect the prompt to another trusted device.
-	type attempt struct {
-		bridge *sdkBridge
-		routes []route
-		name   string
-	}
-	var targets []attempt
-	add := func(routes []route, pins map[string]bool, name string) {
+	var targets []generationAttempt
+	automatic := c.openCodeJob != nil || c.Peer == ""
+	clustered := a.cluster != nil
+	local := automatic && a.localModelLocked(m.id)
+	add := func(routes []route, pins map[string]bool, node clusterRoute) {
 		if len(routes) == 0 || len(pins) == 0 {
 			return
 		}
@@ -85,7 +89,7 @@ func (a *agent) generationLocked(c command) {
 		for _, r := range routes {
 			b.links[r.link] = a.links[r.link].networkKey(a.me.fingerprint)
 		}
-		targets = append(targets, attempt{b, routes, name})
+		targets = append(targets, generationAttempt{bridge: b, routes: routes, node: node})
 	}
 	if a.cluster != nil {
 		if c.openCodeJob == nil && c.ClusterID != a.cluster.ActiveID {
@@ -96,7 +100,7 @@ func (a *agent) generationLocked(c command) {
 			if c.openCodeJob == nil && c.Peer != "" && c.Peer != n.peer {
 				continue
 			}
-			add(a.routesLocked(command{Peer: n.peer}), map[string]bool{n.pin: false}, n.Name)
+			add(a.routesLocked(command{Peer: n.peer}), map[string]bool{n.pin: false}, n)
 		}
 	} else {
 		pins := map[string]bool{}
@@ -105,9 +109,9 @@ func (a *agent) generationLocked(c command) {
 				pins[pin] = false
 			}
 		}
-		add(a.routesLocked(c), pins, "")
+		add(a.routesLocked(c), pins, clusterRoute{})
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 && !local {
 		g.Status = "No available cluster member. Check mutual trust, the model and free memory."
 		return
 	}
@@ -115,19 +119,56 @@ func (a *agent) generationLocked(c command) {
 	worker, run := a.worker, a.run
 	ctx, stop := context.WithCancel(context.Background())
 	a.stopGeneration = stop
-	g.Status, g.Running = "Checking both computers…", true
+	g.Status, g.Running = "Checking available memory and models…", true
 	go func() {
 		defer stop()
-		status := "Stopped"
-		for _, target := range targets {
+		status := "Leave 4 GiB above the Mac’s reserve or connect a cluster member."
+		input := &generationInput{prompt: c.Prompt}
+		if local {
+			if _, err := a.catalog.verifyInstalled(ctx, m.id, true); err == nil {
+				if problem := a.loadInput(ctx, g, m, input); problem != "" {
+					status, targets = problem, nil
+				} else {
+					if a.localHeadroom() {
+						targets = append(targets, generationAttempt{local: true})
+					}
+				}
+			} else {
+				status = "Check model storage on this Mac and retry preparation."
+			}
+		}
+		if clustered && automatic {
+			targets = a.generationPlan(targets, m, len(input.ids), g.limit())
+		}
+		for i, target := range targets {
 			if ctx.Err() != nil {
 				break
 			}
-			child := target.bridge.outbound(&device, worker, run)
 			a.mu.Lock()
-			g.controlLink, g.dataLink, g.Details = "", "", target.name
+			g.local = target.local
+			g.controlLink, g.dataLink, g.Details = "", "", target.node.Name
 			a.mu.Unlock()
-			status = a.runGeneration(ctx, child, g, m, target.routes, c.Prompt)
+			g.openCodeJob.setPeer("")
+			key := placementKey{m.code, target.node.peer}
+			var cost generationCost
+			start := time.Now()
+			if target.local {
+				status = a.runLocal(ctx, g, m, input, start, &cost)
+			} else {
+				child := target.bridge.outbound(&device, worker, run)
+				fallback := false
+				for _, next := range targets[i+1:] {
+					fallback = fallback || next.local
+				}
+				status = a.runGeneration(ctx, child, g, m, target, fallback, input, start, &cost)
+			}
+			if ctx.Err() == nil && (key.peer != "" || target.local) {
+				if cost.prefill > 0 {
+					a.observePlacement(key, cost)
+				} else {
+					a.observePlacement(key, generationCost{failed: true})
+				}
+			}
 			// A partial prompt or answer must never be replayed automatically.
 			if g.startedPrompt {
 				break
@@ -219,13 +260,69 @@ func (m largeModel) validPreparation(status byte) bool {
 	return status == 1 || status == 2 || status == vulkanReadyStatus && m.code == vulkanModelCode
 }
 
-func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGeneration, m largeModel, routes []route, prompt string) string {
-	started := time.Now()
+type generationInput struct {
+	prompt string
+	ids    []uint32
+	codec  *largeTokenizer
+}
+
+func (g *clusterGeneration) limit() int {
+	if job := g.openCodeJob; job != nil && job.limit > 0 {
+		return min(maxAnswer, job.limit)
+	}
+	return maxAnswer
+}
+
+func (a *agent) loadInput(ctx context.Context, g *clusterGeneration, m largeModel, input *generationInput) string {
+	if input.codec != nil {
+		return ""
+	}
+	store, ok := a.catalog.store.(largeStore)
+	if !ok {
+		return "Local model store unavailable."
+	}
+	f, err := store.OpenVerified(ctx, m.id, "tokenizer.json")
+	if err != nil {
+		return "Verify the model again on this Mac."
+	}
+	codec, err := newLargeTokenizer(m.code, f)
+	f.Close()
+	if err != nil {
+		return "The tokenizer could not be verified."
+	}
+	ids, err := codec.encodeGeneration(input.prompt, g.openCodeJob)
+	if err != nil || len(ids) == 0 || len(ids) > maxPrompt {
+		return "Use a shorter question without special model markers. Maximum 448 tokens including chat formatting."
+	}
+	input.codec, input.ids, input.prompt = codec, ids, ""
+	return ""
+}
+
+func (a *agent) runLocal(ctx context.Context, g *clusterGeneration, m largeModel, input *generationInput, started time.Time, cost *generationCost) string {
+	if !a.generationAllowed("", m.id) || !a.localHeadroom() {
+		return "Check model access and free memory on this Mac."
+	}
+	split := m.localBoundary()
+	a.displayGeneration(g, "Starting on this Mac…", "", 0)
+	prefix, err := a.openLarge(ctx, m, 0, split, 0)
+	if err != nil {
+		return "The local model could not start. Check model access and free memory."
+	}
+	defer func() { prefix.cancel(); <-prefix.done }()
+	suffix, err := a.openLarge(ctx, m, split, m.layers, uint16(len(input.ids)-1))
+	if err != nil {
+		return "The local model could not start its second stage. Check free memory."
+	}
+	defer func() { suffix.cancel(); <-suffix.done }()
+	return a.driveGeneration(ctx, g, m, input, split, prefix, suffix, nil, nil, "", started, cost)
+}
+
+func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGeneration, m largeModel, target generationAttempt, fallback bool, input *generationInput, started time.Time, cost *generationCost) string {
 	reset := func() { child.action(command{Op: "reset"}) }
 	detach := context.AfterFunc(ctx, reset)
 	defer func() { detach(); reset() }()
 	// Prepare only after reciprocal trust was checked on the actual TLS route.
-	s, problem := child.largeSession(ctx, routes)
+	s, problem := child.largeSession(ctx, target.routes)
 	if s == nil {
 		return problem
 	}
@@ -247,10 +344,14 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		// later change to an unrelated interface need not abort this job.
 		child.mu.Lock()
 		control, data := s.controlLink, s.Route
+		metrics := append([]linkMetric(nil), s.Metrics...)
 		child.mu.Unlock()
 		a.mu.Lock()
 		g.controlLink, g.dataLink = control, data
 		a.mu.Unlock()
+		if fallback && (reply[1] == 1 || a.preferLocal(m, len(input.ids), g.limit(), target, metrics)) {
+			return "This Mac is ready sooner."
+		}
 		status, _ := a.catalog.prepare(s.ctx, m.id)
 		if status == 0 {
 			return "Check model storage on this Mac and retry preparation."
@@ -265,23 +366,10 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		case <-time.After(time.Second):
 		}
 	}
-	store, ok := a.catalog.store.(largeStore)
-	if !ok {
-		return "Local model store unavailable."
+	if problem := a.loadInput(s.ctx, g, m, input); problem != "" {
+		return problem
 	}
-	f, err := store.OpenVerified(s.ctx, m.id, "tokenizer.json")
-	if err != nil {
-		return "Verify the model again on this Mac."
-	}
-	codec, err := newLargeTokenizer(m.code, f)
-	f.Close()
-	if err != nil {
-		return "The tokenizer could not be verified."
-	}
-	ids, err := codec.encodeGeneration(prompt, g.openCodeJob)
-	if err != nil || len(ids) == 0 || len(ids) > maxPrompt {
-		return "Use a shorter question without special model markers. Maximum 448 tokens including chat formatting."
-	}
+	ids := input.ids
 	child.mu.Lock()
 	network := s.Route
 	peer := 0
@@ -303,17 +391,27 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		return "Could not load local layers. Check the model and leave at least 2 GiB above the Mac’s reserve."
 	}
 	defer func() { prefix.cancel(); <-prefix.done }()
-	// While the remote GPU finishes prompt row i, the local GPU computes
-	// row i+1. The unbuffered channel bounds speculative work to one row.
-	// Generation must wait for the preceding token on the suffix.
-	prefill, stopPrefill := context.WithCancel(s.ctx)
+	return a.driveGeneration(ctx, g, m, input, split, prefix, nil, child, s, network, started, cost)
+}
+
+// Keep one ordered decode path for local and distributed inference. The
+// suffix can process a prompt row while the prefix computes the next one.
+func (a *agent) driveGeneration(ctx context.Context, g *clusterGeneration, m largeModel, input *generationInput, split byte, prefix, suffix *engine, child *agent, s *session, network string, started time.Time, cost *generationCost) string {
+	ids, codec := input.ids, input.codec
+	run, pin := ctx, ""
+	if s != nil {
+		run, pin = s.ctx, s.Fingerprint
+	}
+	allowed := func() bool { return ctx.Err() == nil && run.Err() == nil && a.generationAllowed(pin, m.id) }
+	prefill, stopPrefill := context.WithCancel(run)
 	defer stopPrefill()
-	if ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+	if !allowed() {
 		return "Stopped"
 	}
 	a.mu.Lock()
 	g.startedPrompt = true
 	a.mu.Unlock()
+	ready := time.Now()
 	rows := prefix.largePrompt(prefill, ids, m.vocabulary)
 	var first, last time.Time
 	defer func() {
@@ -322,32 +420,48 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		if g.Details != "" {
 			g.Details += " · "
 		}
-		g.Details += fmt.Sprintf("%d layers here · %d remote · %s", split, m.layers-split, network)
+		if s == nil {
+			g.Details += fmt.Sprintf("This Mac · %d + %d layers", split, m.layers-split)
+		} else {
+			g.Details += fmt.Sprintf("%d layers here · %d remote · %s", split, m.layers-split, network)
+		}
 		if !first.IsZero() {
-			g.Details += fmt.Sprintf(" · first token %.2f s", first.Sub(started).Seconds())
+			g.Details += fmt.Sprintf(" · first token %.2f s", first.Sub(g.requested).Seconds())
 			if g.Tokens > 1 && last.After(first) {
 				g.Details += fmt.Sprintf(" · %.2f tokens/s after first", float64(g.Tokens-1)/last.Sub(first).Seconds())
 			}
 		}
 	}()
-	answerLimit := maxAnswer
-	if job := g.openCodeJob; job != nil && job.limit > 0 {
-		answerLimit = min(maxAnswer, job.limit)
-	}
+	answerLimit := g.limit()
 	tokens := make([]uint32, 0, answerLimit)
-	paired, otherLink, err := child.pairedPrompt(ctx, s, m, split, len(ids), rows,
-		func() bool { return a.generationAllowed(s.Fingerprint, m.id) },
-		func(n int) {
+	complete := func(status string) string {
+		cost.setup = ready.Sub(started)
+		cost.prefill = max(time.Nanosecond, first.Sub(ready)/time.Duration(len(ids)))
+		if len(tokens) > 1 {
+			cost.decode = last.Sub(first) / time.Duration(len(tokens)-1)
+		}
+		return status
+	}
+	var err error
+	paired := 0
+	if s != nil {
+		var otherLink string
+		paired, otherLink, err = child.pairedPrompt(ctx, s, m, split, len(ids), rows, allowed, func(n int) {
 			a.displayGeneration(g, fmt.Sprintf("Reading question · %d of %d · two links", n, len(ids)), "", 0)
 		})
-	if err != nil {
-		return "Prompt transfer stopped. Check both network connections and model access."
-	}
-	if paired > 0 {
-		network += " + " + otherLink + " for prompt"
+		if paired > 0 {
+			network += " + " + otherLink + " for prompt"
+		} else if err == nil {
+			paired, err = child.singlePrompt(ctx, s, m, split, len(ids), rows, allowed, func(n int) {
+				a.displayGeneration(g, fmt.Sprintf("Reading question · %d of %d", n, len(ids)), "", 0)
+			})
+		}
+		if err != nil {
+			return "Prompt transfer stopped. Check the network and model access."
+		}
 	}
 	for i := paired; i < len(ids)+answerLimit-1; i++ {
-		if ctx.Err() != nil || s.ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+		if !allowed() {
 			return "Connection or model access ended."
 		}
 		var hidden []byte
@@ -357,37 +471,54 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		} else {
 			hidden, err = prefix.largeStep(binary.LittleEndian.AppendUint32(nil, tokens[len(tokens)-1]), stageRowBytes+1)
 		}
-		if ctx.Err() != nil || s.ctx.Err() != nil {
+		if ctx.Err() != nil || run.Err() != nil {
 			return "Connection or model access ended."
 		}
 		if err != nil || len(hidden) != stageRowBytes+1 {
 			return "Local model stopped. Check available memory."
 		}
-		if ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
+		if !allowed() {
 			return "Stopped"
 		}
-		reply, err := child.expertCall(s, append(m.header(2, split, uint16(i)), hidden[1:]...))
-		if err != nil {
+		var reply []byte
+		if s == nil {
+			reply, err = suffix.largeStep(hidden[1:], 5)
+		} else {
+			reply, err = child.expertCall(s, append(m.header(2, split, uint16(i)), hidden[1:]...))
+		}
+		if err != nil || len(reply) != 5 || reply[0] != 1 {
+			if s == nil {
+				return "Local model stopped. Check available memory."
+			}
 			return "The other computer stopped. Check the network and available memory."
+		}
+		if !allowed() {
+			return "Stopped"
 		}
 		next := binary.LittleEndian.Uint32(reply[1:])
 		if i+1 < len(ids) {
 			if next != ^uint32(0) {
-				return "Unexpected prompt response from the other computer."
+				return "Unexpected prompt response from the model."
 			}
 			continue
 		}
 		if next >= m.vocabulary {
-			return "The other computer returned an invalid token."
+			return "The model returned an invalid token."
 		}
 		if codec.stop(next) {
 			if len(tokens) == 0 {
 				return "The model ended the answer without text."
 			}
-			return "Complete"
+			status := complete("Complete")
+			// A stop token also required one full decode step. This gives
+			// short answers a usable estimate without counting EOS as text.
+			if len(tokens) == 1 {
+				cost.decode = time.Since(first)
+			}
+			return status
 		}
 		if next >= uint32(len(codec.pieces)) || codec.pieces[next] == "" {
-			return "The other computer returned an unsupported token."
+			return "The model returned an unsupported token."
 		}
 		last = time.Now()
 		if first.IsZero() {
@@ -396,12 +527,15 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		tokens = append(tokens, next)
 		a.displayGeneration(g, "Writing…", codec.decode(tokens), len(tokens))
 	}
-	return fmt.Sprintf("Reached the %d-token reply limit.", answerLimit)
+	return complete(fmt.Sprintf("Reached the %d-token reply limit.", answerLimit))
 }
 
 func (a *agent) generationAllowed(pin, model string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if pin == "" {
+		return a.cluster != nil && !a.cluster.invalid && a.browse && a.settingsReadyLocked() && a.catalog.allowed(model)
+	}
 	return a.browse && a.trustsLocked(pin) && a.inClusterLocked(pin) && a.catalog.allowed(model)
 }
 

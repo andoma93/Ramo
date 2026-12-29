@@ -205,3 +205,47 @@ func TestLargeOfflinePair(t *testing.T) {
 	}
 	waitFor(t, b, func(v screen) bool { return v.Incoming == nil })
 }
+
+// Use an offline store and no candidates. Exercise a restored permission
+// with files on disk, including the first verification after a restart.
+func TestLargeOfflineAutomatic(t *testing.T) {
+	id := os.Getenv("RAMO_TEST_LARGE_ID")
+	root, helper := os.Getenv("RAMO_TEST_CLUSTER_ROOT"), os.Getenv("RAMO_TEST_EXPERT")
+	if id == "" || root == "" || helper == "" || !expertSupported {
+		t.Skip("Select one installed large checkpoint and packaged Mac helper.")
+	}
+	owner := policyOwner(t)
+	a := newAgent(owner, "")
+	a.caller, a.expert, a.browse = "desktop", helper, true
+	a.cluster = loadClusters(a.me)
+	a.catalog = newClusterCache(a.me, a.changed)
+	a.catalog.store = offlineCatalogStore{modelstore.New(root)}
+	slot := a.catalog.slots[id]
+	if slot == nil {
+		t.Fatal("unknown model")
+	}
+	slot.FilesPresent = true
+	a.action(catalogToggle(owner, id, true))
+	t.Cleanup(func() { a.action(command{Op: "reset"}) })
+	a.action(command{Op: "generateCluster", Fingerprint: owner.fingerprint, CatalogID: id, Prompt: "What is 2 + 2? Reply with a single digit."})
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer stop()
+	for {
+		g := a.snapshot().Generation
+		if g == nil {
+			t.Fatal("no generation")
+		}
+		if !g.Running {
+			if g.Status != "Complete" || strings.TrimSpace(g.Text) != "4" || !strings.Contains(g.Details, "This Mac") {
+				t.Fatalf("local generation failed: %s (%s)", g.Status, g.Details)
+			}
+			t.Log(g.Details)
+			return
+		}
+		select {
+		case <-a.updates:
+		case <-ctx.Done():
+			t.Fatal("timeout")
+		}
+	}
+}

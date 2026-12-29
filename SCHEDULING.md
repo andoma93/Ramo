@@ -33,9 +33,16 @@ An approved provider may return its OS, architecture, logical CPU count and tota
 
 Before the first operation on a grant, the requester probes up to 16 selected, verified paths, with up to four simultaneous tests per grant. Each trial uses the approved identity and a new direct TLS connection. A four-second limit per route and six-second limit per probe round bound the wait. Concurrent paths can contend for the same hardware.
 
-Each modern probe uses a 1 KiB warm-up, 21 echoes of 32 bytes and three 256 KiB echoes. The agent checks the returned bytes. Each direction carries 788,128 application bytes plus a response marker from the provider. The display reports median round-trip time, nearest-rank p95 and the median two-way application rate. Jitter here means p95 minus median. An older protocol v3 provider can fall back to three timed small exchanges and a single large echo.
+The requester selects a probe before sending the operation. Cluster RAM, trusted SDK block and CPU jobs, and large-model generation on a single eligible interface use the short exchange. For other cases, the requester estimates one round trip as half the time to open TCP and negotiate TLS. If 21 such trips would consume at least a quarter of the remaining route budget, it chooses the short exchange for that path. Setup time is excluded from reported RTT and throughput.
 
-Storage prefers the highest measured rate. CPU calls prefer the lowest sum of median and p95 round-trip time. An explicit link choice limits candidates. A lost control or data connection ends the grant. A new path requires fresh approval.
+| Exchange | Warm-up | Timed RTT samples | Bulk echoes | Payload per direction |
+| --- | --- | --- | --- | --- |
+| `probe` | 1 byte | 3 × 1 byte | 1 × 256 KiB | 262,148 bytes |
+| `probe4` | 1 KiB | 21 × 32 bytes | 3 × 256 KiB | 788,128 bytes plus a provider readiness byte |
+
+Every echo must match byte for byte. The display reports the actual sample count, median round-trip time, nearest-rank p95 and median two-way application rate. Jitter is p95 minus median. Three RTT samples give only a coarse estimate. Pairing prompt routes requires 21 samples on each interface.
+
+Storage prefers the highest measured rate. CPU calls prefer the lowest sum of median and p95 round-trip time. Large-model generation compares estimated 4 KiB exchanges. An explicit link choice limits candidates. If a data TCP dial fails, only another live path already measured on this grant is eligible. All candidate dials share a four-second budget. TLS failure ends the attempt. After sending an attachment request, the requester never retries it or replays work on another path. A lost control or data connection ends the grant.
 
 ## Scheduling rules
 

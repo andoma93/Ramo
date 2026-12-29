@@ -1,6 +1,6 @@
 # Clusters, memory and access
 
-Use matching Ramo 0.38.0 builds. Each computer can coordinate its own requests and lend resources to trusted peers. Ramo connects directly over selected local networks.
+Use matching Ramo 0.39.0 builds. Each computer can coordinate its own requests and lend resources to trusted peers. Ramo connects directly over selected local networks.
 
 ## Create a cluster
 

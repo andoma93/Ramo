@@ -27,6 +27,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	placements           placementHistory
 	cluster              *clusterState
 	openCode             *openCodeBridge
 	openCodeEnabled      bool

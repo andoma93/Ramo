@@ -120,7 +120,7 @@ struct Context {
 
     // Reserve room for display and other applications even on an idle card.
     // Recheck headroom as the cache grows. Never grow the session's initial cap.
-    size_t available() const {
+    size_t available(size_t resident = 0) const {
         auto total = memory.memoryHeaps[heap].size;
         if (software) return std::min<VkDeviceSize>(768 * MiB, total / 2);
         auto limits = info<VkPhysicalDeviceMemoryBudgetPropertiesEXT>(
@@ -128,7 +128,10 @@ struct Context {
         auto props = info<VkPhysicalDeviceMemoryProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2);
         props.pNext = &limits;
         vkGetPhysicalDeviceMemoryProperties2(physical, &props);
+        // The driver includes this session's buffers. Subtract them when
+        // reporting the total cache ceiling, but not during allocation.
         auto used = limits.heapUsage[heap];
+        used -= std::min<VkDeviceSize>(resident, used);
         auto limit = std::min(limits.heapBudget[heap], total);
         auto spare = std::max<VkDeviceSize>(768 * MiB, total / 8);
         return limit > used && limit - used > spare ? size_t(limit - used - spare) : 0;
@@ -404,7 +407,10 @@ public:
         return props.deviceName;
     }
 
-    size_t budget() const override { return capacity; }
+    size_t budget() const override {
+        size_t limit = std::min(capacity, context.available(used));
+        return limit - limit % context.granule;
+    }
 
     void drop(int slot) override {
         auto it = matrices.find(slot);

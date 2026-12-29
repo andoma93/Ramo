@@ -1,10 +1,10 @@
 # Use Ramo in OpenCode
 
-This text preview runs short questions on two Apple silicon Macs, or DeepSeek on a Mac with a [Linux AMD GPU provider](../../linux-vulkan/README.md). It uses the same model permissions as the [Ramo app](../../CLUSTER_MODELS.md). A separate Python server is unnecessary. The profile targets **OpenCode 1.18.35**, whose custom provider configuration uses `provider` and `npm`. Check [OpenCode provider settings](https://opencode.ai/docs/providers/) if you use a different release.
+This text preview runs short questions on one or two Apple silicon Macs, or DeepSeek on a Mac with a [Linux AMD GPU provider](../../linux-vulkan/README.md). It uses the same model permissions as the [Ramo app](../../CLUSTER_MODELS.md). A separate Python server is unnecessary. The profile targets **OpenCode 1.18.35**, whose custom provider configuration uses `provider` and `npm`. Check [OpenCode provider settings](https://opencode.ai/docs/providers/) if you use a different release.
 
 ## Connect
 
-1. Install Ramo 0.38.0 on both computers. Trust each computer on the other one. In **Cluster models** enable and prepare the same model on each Mac. On Linux use **Settings → DeepSeek V2 Lite · AMD GPU**. Select a [cluster](../../RESOURCES.md#create-a-cluster) on the requesting Mac. Ramo automatically chooses one eligible member with at least 2 GiB of capacity per answer.
+1. Install Ramo 0.39.0. For a cluster, install it on both computers and set up mutual trust. In **Cluster models** enable and prepare the same model on each Mac. On Linux use **Settings → DeepSeek V2 Lite · AMD GPU**. Select a [cluster](../../RESOURCES.md#create-a-cluster) on the requesting Mac. Ramo can run locally or select one eligible member with at least 2 GiB of capacity. See [automatic routing](../../CLUSTER_MODELS.md#automatic-routing).
 2. Select a trusted network and enable **Settings → OpenCode → Enable OpenCode**. Keep Ramo open. The service listens only on `127.0.0.1:19427`. Programs on that Mac can submit requests while access is active. The opt-in persists. Turn off OpenCode access from the same panel to end requests.
 3. To use the dedicated [profile](opencode.json) without changing your default provider, start in an empty directory and point `OPENCODE_CONFIG` at this file. From the repository root, try the following in a terminal.
 
@@ -17,7 +17,7 @@ profile="$PWD/integrations/opencode/opencode.json"
 )
 ```
 
-For Qwen, select `ramo/qwen3-30b-a3b-instruct-2507-8bit`. Only choose a model enabled on both computers. You can also merge just `provider.ramo` and `agent.ramo` from the profile into your existing OpenCode configuration. Keep your current provider entries. Choose the **ramo** agent and a **Ramo** model. The profile disables automatic titles and summaries for the dedicated session.
+For Qwen, select `ramo/qwen3-30b-a3b-instruct-2507-8bit`. Enable the model on each computer you want to use. You can also merge just `provider.ramo` and `agent.ramo` from the profile into your existing OpenCode configuration. Keep your current provider entries. Choose the **ramo** agent and a **Ramo** model. The profile disables automatic titles and summaries for the dedicated session.
 
 ## Limits
 

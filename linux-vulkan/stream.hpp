@@ -1,5 +1,6 @@
 #pragma once
 #include "stage.hpp"
+#include <functional>
 #include <map>
 
 namespace ramo {
@@ -15,6 +16,7 @@ Planes checkpoint();
 struct StreamStats {
     uint64_t readBytes = 0, uploads = 0, hits = 0, evictions = 0;
     uint64_t scheduled = 0, peakBytes = 0;
+    uint64_t warmUploads = 0, warmHits = 0;
 };
 
 // Per-grant state. The only paths to disk are pread calls on the verified
@@ -28,6 +30,9 @@ public:
     Vec vector(const std::string& name, int length) override;
     Vec linear(const std::string& name, int rows, const Vec& x) override;
     void prepare(int layer, const std::vector<int>& ids) override;
+    // Called on the Vulkan owner thread between frames, after replying.
+    // Stop scheduling work as soon as the next input or EOF is available.
+    void warmIdle(int firstLayer, const std::function<bool()>& inputReady);
     StreamStats stats() const;
 };
 }

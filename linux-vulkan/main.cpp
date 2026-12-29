@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <poll.h>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -78,7 +79,15 @@ void run() {
     reply(channel, 0, true);
     std::array<uint16_t, 2048> row;
     int position = 0;
-    while (readExact(&n, 4)) {
+    for (;;) {
+        if (position < skip + 64) {
+            weights.warmIdle(23, []{
+                pollfd input{STDIN_FILENO, POLLIN, 0};
+                // HUP, invalid descriptors and errors also end warm-up.
+                return poll(&input, 1, 0) != 0;
+            });
+        }
+        if (!readExact(&n, 4)) break;
         require(position++ < skip + 64 && n == 4096 && readExact(row.data(), n));
         ramo::Vec x;
         x.reserve(row.size());
@@ -89,8 +98,9 @@ void run() {
         reply(channel, stage.step(x));
 #ifdef RAMO_SOFTWARE_TEST
         auto s = weights.stats();
-        std::fprintf(stderr, "%d positions, %llu bytes read, %llu reused, %llu evicted\n", position,
-            (unsigned long long)s.readBytes, (unsigned long long)s.hits, (unsigned long long)s.evictions);
+        std::fprintf(stderr, "%d positions, %llu bytes read, %llu reused, %llu evicted, %llu warmed, %llu warm hits\n", position,
+            (unsigned long long)s.readBytes, (unsigned long long)s.hits, (unsigned long long)s.evictions,
+            (unsigned long long)s.warmUploads, (unsigned long long)s.warmHits);
 #endif
     }
 }

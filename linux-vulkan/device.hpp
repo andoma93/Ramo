@@ -14,7 +14,9 @@ class Device {
 public:
     virtual ~Device() = default;
     virtual std::string name() const = 0;
-    virtual size_t budget() const = 0; // bytes available for weight buffers
+    // Current ceiling for all weight buffers, including resident slots.
+    // External memory pressure can reduce this between calls.
+    virtual size_t budget() const = 0;
     virtual void upload(int slot, const uint16_t *bf16, size_t count) = 0;
     virtual void drop(int slot) = 0;
     virtual Vec matvec(int slot, int rows, int cols, const Vec &x) = 0;
