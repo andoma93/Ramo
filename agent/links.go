@@ -23,6 +23,7 @@ type network struct {
 	iface     net.Interface
 	prefixes  []netip.Prefix
 	port      int
+	auto      bool
 }
 type route struct {
 	// Each selection has its own lifetime, even when the OS reuses an interface name.
@@ -43,6 +44,36 @@ func alias(run string) string { return "Ramo " + run[:6] }
 func local(ip netip.Addr) bool {
 	return (ip.IsLinkLocalUnicast() || ip.IsPrivate()) && !ip.Is4In6()
 }
+
+// Automatic browsing is narrower than manual selection. An interface with a
+// public IPv4 address or only a global IPv6 network plus link-local addresses
+// must not look like a direct cable simply because it also has an fe80 address.
+func automaticLAN(n net.Interface, addresses []netip.Prefix) bool {
+	const required = net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast
+	if n.Index <= 0 || len(n.HardwareAddr) != 6 || n.Flags&required != required ||
+		n.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+		return false
+	}
+	var private, direct, public6 bool
+	for _, p := range addresses {
+		ip := p.Addr()
+		if !p.IsValid() || p.Bits() == 0 || ip.Is4In6() {
+			return false
+		}
+		switch {
+		case ip.IsPrivate():
+			private = true
+		case ip.IsLinkLocalUnicast():
+			direct = true
+		case ip.IsGlobalUnicast() && ip.Is4():
+			return false
+		case ip.IsGlobalUnicast():
+			public6 = true
+		}
+	}
+	return private || direct && !public6
+}
+
 func inventory() map[string]*network {
 	all, _ := net.Interfaces()
 	links := make(map[string]*network)
@@ -55,12 +86,17 @@ func inventory() map[string]*network {
 		}
 		addrs, _ := n.Addrs()
 		l := &network{iface: n}
+		var addresses []netip.Prefix
 		for _, v := range addrs {
 			p, e := netip.ParsePrefix(v.String())
-			if e == nil && p.Bits() > 0 && local(p.Addr()) {
-				l.prefixes = append(l.prefixes, p)
+			if e == nil {
+				addresses = append(addresses, p)
+				if p.Bits() > 0 && local(p.Addr()) {
+					l.prefixes = append(l.prefixes, p)
+				}
 			}
 		}
+		l.auto = len(addresses) == len(addrs) && automaticLAN(n, addresses) && lanAdapter(n)
 		if len(l.prefixes) == 0 {
 			continue
 		}
@@ -130,8 +166,11 @@ func (a *agent) refreshLocked() {
 func (a *agent) reconcileLocked(next map[string]*network) {
 	for id := range a.enabled {
 		old, n := a.links[id], next[id]
-		if old != nil && n != nil && old.iface.Index == n.iface.Index &&
+		// A public address can appear while local prefixes stay unchanged.
+		// Revoke the active selection if the LAN loses its eligibility.
+		if old != nil && n != nil && (!old.auto || n.auto) && old.iface.Index == n.iface.Index &&
 			slices.Equal(old.iface.HardwareAddr, n.iface.HardwareAddr) && slices.Equal(old.prefixes, n.prefixes) {
+			old.auto = n.auto
 			next[id] = old
 			continue
 		}
@@ -168,6 +207,7 @@ func (a *agent) reconcileLocked(next map[string]*network) {
 
 func (a *agent) resetLocked(reason string) {
 	a.cancelGenerationLocked()
+	a.stopOpenCodeLocked()
 	a.remoteUpdate = nil
 	a.closeSDKLocked()
 	if a.connecting != nil {

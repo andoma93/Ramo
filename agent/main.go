@@ -27,6 +27,8 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	openCode             *openCodeBridge
+	openCodeEnabled      bool
 	generation           *clusterGeneration
 	stopGeneration       context.CancelFunc
 	remoteUpdateCapable  bool
@@ -72,6 +74,7 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
+	promptLinks     *promptLinks // Negotiated only for generation on a trusted catalog lease.
 	whole           bool
 	wholeSent       bool
 	wholePending    byte // Requester is waiting for this public group.
@@ -197,8 +200,13 @@ func (a *agent) snapshot() screen {
 	v.ConfigID = a.configID
 	if a.caller == "desktop" {
 		v.ClusterModels = a.catalog.view()
+		v.OpenCode = a.openCodeViewLocked()
 		if a.generation != nil {
 			g := *a.generation
+			if g.openCodeJob != nil {
+				g.Text = ""
+				g.openCodeJob = nil
+			}
 			v.Generation = &g
 		}
 	}
@@ -230,7 +238,7 @@ func (a *agent) snapshot() screen {
 		if !a.sdkLinkAllowed(id, n) {
 			continue
 		}
-		v.Links = append(v.Links, linkView{id, n.title(), a.enabled[id], n.displayAddress(), n.port})
+		v.Links = append(v.Links, linkView{id, n.title(), a.enabled[id], n.displayAddress(), n.port, n.auto})
 	}
 	if a.sdkLinks == nil {
 		for k, b := range a.known {
@@ -315,6 +323,7 @@ func (a *agent) tick() {
 	a.resumeNetworksLocked()
 	a.checkRemoteUpdateLocked()
 	a.syncSDKLocked()
+	a.syncOpenCodeLocked()
 	for _, s := range append([]*session{a.in}, a.out...) {
 		if s != nil && !a.live(s) {
 			a.endLocked(s, "Time expired. Request again.")
@@ -331,6 +340,7 @@ func (a *agent) action(c command) {
 	defer a.mu.Unlock()
 	defer a.changed()
 	defer a.syncSDKLocked()
+	defer a.syncOpenCodeLocked()
 	defer a.checkRemoteUpdateLocked()
 	if a.remoteRestartReadyLocked() {
 		switch c.Op {
@@ -340,6 +350,9 @@ func (a *agent) action(c command) {
 		}
 	}
 	switch c.Op {
+	case "setOpenCode":
+		a.setOpenCodeLocked(c)
+		return
 	case "setRemoteUpdates":
 		a.setRemoteUpdatesLocked(c)
 		return
@@ -583,6 +596,7 @@ func main() {
 	a.remoteUpdateCapable = runtime.GOOS == "darwin"
 	a.remoteUpdatesEnabled = a.remoteUpdatesAllowed()
 	a.expert = bundledExpert(path)
+	a.openCodeEnabled = a.openCodeAllowed()
 	a.runDesktop(os.Stdin, os.Stdout)
 }
 

@@ -1,0 +1,64 @@
+{
+  "model": "ramo/deepseek-v2-lite-chat-bf16",
+  "enabled_providers": [
+    "ramo"
+  ],
+  "share": "disabled",
+  "autoupdate": false,
+  "snapshot": false,
+  "agent": {
+    "title": {
+      "disable": true
+    },
+    "ramo": {
+      "mode": "primary",
+      "prompt": "Answer briefly in plain text. Never use tools.",
+      "permission": {
+        "*": "deny"
+      },
+      "tools": {
+        "*": false
+      },
+      "description": "Short text answers from two trusted Macs",
+      "model": "ramo/deepseek-v2-lite-chat-bf16"
+    },
+    "summary": {
+      "disable": true
+    }
+  },
+  "provider": {
+    "ramo": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ramo",
+      "options": {
+        "baseURL": "http://127.0.0.1:19427/v1",
+        "timeout": 600000,
+        "chunkTimeout": 300000
+      },
+      "models": {
+        "deepseek-v2-lite-chat-bf16": {
+          "name": "DeepSeek V2 Lite Chat BF16 · Ramo",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 512,
+            "output": 64
+          }
+        },
+        "qwen3-30b-a3b-instruct-2507-8bit": {
+          "name": "Qwen3 30B A3B Instruct 8-bit · Ramo",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 512,
+            "output": 64
+          }
+        }
+      }
+    }
+  },
+  "default_agent": "ramo",
+  "compaction": {
+    "auto": false
+  }
+}

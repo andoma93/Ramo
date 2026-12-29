@@ -18,7 +18,7 @@ import (
 const (
 	largeOp        byte = 14
 	largeBudgetMiB      = 2048
-	maxPrompt           = 256
+	maxPrompt           = 448
 	maxAnswer           = 64
 	largeContext        = maxPrompt + maxAnswer
 	largeHeader         = cacheHeader + 4

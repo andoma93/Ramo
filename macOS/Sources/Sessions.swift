@@ -731,6 +731,7 @@ struct DevicesSheet: View {
     private enum Review {
         case trust(DeviceInfo)
         case sdk(String)
+        case openCode(String, Bool)
         case cluster(ClusterModel, ClusterModelAction, String)
         case benchmark(String)
     }
@@ -753,6 +754,7 @@ struct DevicesSheet: View {
             switch review {
             case .trust(let device): trustReview(device)
             case .sdk(let fingerprint): sdkReview(fingerprint)
+            case .openCode(let fingerprint, let enable): openCodeReview(fingerprint, enable)
             case .cluster(let item, let action, let fingerprint): clusterReview(item, action, fingerprint)
             case .benchmark(let fingerprint):
                 WholeBenchmarkPane(model: model, fingerprint: fingerprint) { review = nil }
@@ -778,6 +780,30 @@ struct DevicesSheet: View {
                 model.trust(device)
             }
         }
+    }
+
+    private func openCodeReview(_ fingerprint: String, _ enable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Label("OpenCode", systemImage: "chevron.left.forwardslash.chevron.right")
+                .font(RamoStyle.title)
+            if let status = model.snapshot?.openCode {
+                Label(status.status, systemImage: status.active ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(status.active ? Color.accentColor : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Use the Ramo text agent for short questions. Enable the same model on both Macs and keep one trusted Mac nearby.")
+                .fixedSize(horizontal: false, vertical: true)
+            Text("http://127.0.0.1:19427/v1").font(.body.monospaced()).textSelection(.enabled)
+            Text("Any program on this Mac can use this local address to ask questions while Ramo is open and browsing. The other Mac processes intermediate values that can reveal your input.")
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Access stays enabled across launches. Turning it off stops OpenCode requests and keeps your model choices.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            reviewActions(enable ? "Enable OpenCode" : "Turn off OpenCode",
+                          available: model.canSetOpenCode(enable, fingerprint: fingerprint)) {
+                model.setOpenCode(enable, fingerprint: fingerprint)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func sdkReview(_ fingerprint: String) -> some View {
@@ -1002,7 +1028,20 @@ struct DevicesSheet: View {
             ClusterPrompt(model: model, item: item) { chatModel = nil }.id(id)
         } else {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Cluster models").font(RamoStyle.title).accessibilityAddTraits(.isHeader)
+                HStack {
+                    Text("Cluster models").font(RamoStyle.title).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if let snapshot = model.snapshot, let status = snapshot.openCode {
+                        Button {
+                            reviewFailed = false
+                            review = .openCode(snapshot.fingerprint, !status.enabled)
+                        } label: {
+                            Label("OpenCode…", systemImage: status.active ? "checkmark.circle.fill" : "chevron.left.forwardslash.chevron.right")
+                        }
+                        .help(status.status)
+                        .accessibilityValue(status.status)
+                    }
+                }
                 if model.providingBenchmark { WholeBenchmarkStatus(model: model) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1268,7 +1307,7 @@ private struct ClusterPrompt: View {
             TextField("Ask a question…", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(4...6).autocorrectionDisabled()
                 .accessibilityLabel("Prompt").focused($focused)
-            Text("Up to 256 prompt tokens including formatting, plus 64 reply tokens.")
+            Text("Up to 448 prompt tokens including formatting, plus 64 reply tokens.")
                 .font(.callout).foregroundStyle(.secondary)
             Label("Ramo checks mutual trust before sending intermediate values that could reveal your prompt.",
                   systemImage: "lock")

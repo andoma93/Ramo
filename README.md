@@ -6,9 +6,11 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.34.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.34.0).
+> **Developer preview 0.35.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.35.0).
 
-**Run a large model on two Macs.** Open **Cluster models…** on both computers. Choose **DeepSeek V2 Lite Chat BF16** or **Qwen3 30B A3B Instruct 8-bit**, enable the same model on each Mac, then select **Open** on the requester. Ramo chooses the connection, divides the layers and streams weights from disk. [Setup, space requirements and privacy](CLUSTER_MODELS.md).
+**Use the cluster in [OpenCode](integrations/opencode/README.md).** Enable **Cluster models → OpenCode** on the requesting Mac for short text questions. The local service is off by default.
+
+**Run a large model on two Macs.** Open **Cluster models…** on both computers. Choose **DeepSeek V2 Lite Chat BF16** or **Qwen3 30B A3B Instruct 8-bit**, enable the same model on each Mac, then select **Open** on the requester. Ramo compares connections, can use two for prompt processing, divides the layers and streams weights from disk. [Setup, space requirements and privacy](CLUSTER_MODELS.md).
 
 The [offline Qwen benchmark](macOS/QWEN_BENCHMARK.md) and [paired Qwen benchmark](macOS/PAIRED_BENCHMARK.md) use the smaller 4-bit checkpoint. The paired benchmark requires a matching development runner on the requester. Use a trusted LAN and public test data.
 
@@ -50,7 +52,7 @@ Start with the [memory and revocation trial](sdk/PEER_TRIAL.md), [paired Qwen3 e
 
 1. On each Apple silicon Mac running macOS 14 or later, [build the matching app from source](#build-on-a-mac) or get the matching DMG from [Releases](https://github.com/andoma93/Ramo/releases). The integrated SDK requires a requester running 0.23.0 or later.
 2. Open the image, drag **Ramo** to **Applications**, eject the image, and open the installed copy. This preview is ad hoc signed and has no Apple notarization. macOS may block it.
-3. Select a trusted network on both Macs. Enable **Browse nearby** on the requester and **Offer memory** on the lender. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
+3. On a fresh install Ramo browses eligible local connections together. Review **Networks** before turning on **Offer memory** on the lender. If you have saved a selection, use **Select all local networks** to include other available links. Allow local network access if prompted. Notifications are optional. Both roles can run on one computer.
 4. On a normal relaunch, Ramo restores your selected links, **Browse nearby**, **Offer memory** and sharing limit on matching networks. **Stop all & disconnect** saves an empty selection. [How settings and trust work](RESOURCES.md#saved-network-settings).
 5. Follow the [desktop demo](#desktop-demo). Quitting ends current grants while keeping your choices for next time. To remove recognition, open **Fingerprint & devices** and forget the device on both computers. To uninstall, quit and remove Ramo from Applications. The local device identity remains in the OS credential store until you remove the Ramo peer item. Keep the separate release signing identity intact.
 

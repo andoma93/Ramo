@@ -5,6 +5,7 @@ struct LinkInfo: Decodable, Identifiable {
     let id, title, address: String
     let enabled: Bool
     let port: Int
+    var auto: Bool?
 }
 
 struct PeerInfo: Decodable, Identifiable {
@@ -323,6 +324,11 @@ struct Session: Decodable, Identifiable {
     }
 }
 
+struct OpenCodeStatus: Decodable, Equatable {
+    let enabled, active: Bool
+    let status: String
+}
+
 struct ClusterGeneration: Decodable, Equatable {
     let model, status, text: String
     var details: String?
@@ -422,6 +428,7 @@ struct Snapshot: Decodable {
     var remoteUpdate: RemoteUpdateRequest?
     var clusterModels: [ClusterModel]?
     var generation: ClusterGeneration?
+    var openCode: OpenCodeStatus?
 
     // A network reset leaves an owner's independent local download running.
     // Keep Cancel reachable while still blocking update-driven relaunch.
@@ -467,6 +474,7 @@ struct AgentCommand: Encodable {
     var modelEnabled: Bool?
     var importFolder: String?
     var prompt: String?
+    var openCodeEnabled: Bool?
 }
 
 @MainActor

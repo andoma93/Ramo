@@ -86,7 +86,8 @@ final class DiscoveryModel: ObservableObject {
         let links = snapshot?.links ?? []
         guard let selection = desired?.links else { return links }
         return links.map {
-            LinkInfo(id: $0.id, title: $0.title, address: $0.address, enabled: selection.contains($0.id), port: 0)
+            LinkInfo(id: $0.id, title: $0.title, address: $0.address, enabled: selection.contains($0.id),
+                     port: 0, auto: $0.auto)
         }
     }
     var enabled: [LinkInfo] { networks.filter { $0.enabled && !$0.address.isEmpty } }
@@ -160,6 +161,21 @@ final class DiscoveryModel: ObservableObject {
     func trust(_ device: DeviceInfo) -> Bool {
         guard canTrust(device), canApproveFromSheet() else { return false }
         send(AgentCommand(op: "trust", fingerprint: device.fingerprint))
+        return true
+    }
+
+    func canSetOpenCode(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent, let current = snapshot.openCode,
+              current.enabled != enabled, snapshot.fingerprint == fingerprint,
+              Self.validFingerprint(fingerprint) else { return false }
+        return !enabled || (remembersSettings && !configuring && !localRunActive && !providingBenchmark)
+    }
+
+    @discardableResult
+    func setOpenCode(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard canSetOpenCode(enabled, fingerprint: fingerprint),
+              !enabled || canApproveFromSheet() else { return false }
+        send(AgentCommand(op: "setOpenCode", fingerprint: fingerprint, openCodeEnabled: enabled))
         return true
     }
 
@@ -457,6 +473,18 @@ final class DiscoveryModel: ObservableObject {
     func setLimit(_ mib: Int) {
         guard mib > 0, mib <= budget.ceiling else { return }
         configure(limit: mib)
+    }
+
+    var additionalLANs: [LinkInfo] {
+        networks.filter { !$0.enabled && !$0.address.isEmpty && $0.auto == true }
+    }
+
+    // One edit, even when adding multiple links. Keep manual selections and
+    // both switches exactly as configured. Older agents expose no auto links.
+    func selectAllLANs() {
+        let added = additionalLANs.map(\.id)
+        guard ready, !added.isEmpty else { return }
+        configure(links: (enabled.map(\.id) + added).sorted())
     }
 
     func setEnabled(_ id: String, _ on: Bool) {

@@ -41,7 +41,11 @@ Reserving a block charges all its logical bytes immediately. The private Rust wo
 
 ## Saved network settings
 
-The first launch starts with all links off. Select a link and turn on **Browse nearby** to find providers, **Offer memory** to publish and lend, or both. On Linux and Windows click **Apply**. The desktop saves each applied selection, including switches you turn off, and the sharing limit. **Stop all** clears the saved network selection. Quitting releases active grants and leaves the saved choices in place. Lock, sleep and memory safety pauses do not overwrite those choices.
+On a fresh desktop installation with a saved identity, Ramo selects available local connections and starts **Browse nearby**. **Offer memory** stays off until you enable it. Automatic selection looks for private or link-local addresses on supported Wi-Fi, Ethernet and direct cable adapters. It skips tunnels and unsupported adapters. Private addressing alone does not prove a network is trustworthy. Check the selection before offering memory, especially on guest Wi-Fi.
+
+Ramo keeps existing choices, including switches you turned off. On macOS, expand **Networks** and choose **Select all local networks** to add eligible connections in one step. If **Offer memory** is on, the button reads **Offer on all local networks** and extends sharing to the added links. To browse only, turn off **Offer memory** first. On Linux and Windows, choose individual links and click **Apply**.
+
+The desktop saves the selection, switches and sharing limit. **Stop all** clears the saved network selection. Quitting releases active grants and leaves the saved choices in place. Lock, sleep and memory safety pauses do not overwrite those choices.
 
 A regular launch with a saved desktop identity checks the interface, adapter and private subnets against local records. Allow up to five seconds for links to appear. If the combination changes, review the network and select it again. Two networks can use the same adapter and subnet. Turn **Offer memory** off before moving to an untrusted network. A match never authenticates a computer.
 

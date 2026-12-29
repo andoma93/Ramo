@@ -228,17 +228,23 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 	if len(scores) == 0 {
 		return nil, "", route{}
 	}
-	best := scores[0]
-	for _, m := range scores[1:] {
-		if m.betterThan(best, s.Workload) {
-			best = m
-		}
-	}
-	r := best.route
 	a.mu.Lock()
+	generation := s.promptLinks != nil
 	ctx, cancel := leaseContext(s.ctx, s.deadline)
 	a.mu.Unlock()
 	defer cancel()
+	best := scores[0]
+	var candidate promptLinks
+	if generation {
+		best, candidate = generationRoutes(scores)
+	} else {
+		for _, m := range scores[1:] {
+			if m.betterThan(best, s.Workload) {
+				best = m
+			}
+		}
+	}
+	r := best.route
 	c, _, err := a.connect(ctx, r, s.Fingerprint)
 	if err != nil {
 		return nil, "", route{}
@@ -246,7 +252,11 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 	closeSocket := func() { c.NetConn().Close() }
 	defer context.AfterFunc(ctx, closeSocket)()
 	defer context.AfterFunc(r.scope, closeSocket)()
-	if send(c, packet{Op: "data", Id: s.wire, Run: r.run}) != nil {
+	request := packet{Op: "data", Id: s.wire, Run: r.run}
+	if candidate.other.link != "" {
+		request.Revision = promptLinkOp
+	}
+	if send(c, request) != nil {
 		closeSocket()
 		return nil, "", route{}
 	}
@@ -272,12 +282,20 @@ func (a *agent) openData(s *session) (net.Conn, string, route) {
 		}
 	}
 	s.Metrics = metrics
+	if generation {
+		s.promptLinks = nil
+		if request.Revision == promptLinkOp && p == (packet{Op: "data", Revision: promptLinkOp}) {
+			s.promptLinks = &candidate
+		}
+	}
 	a.mu.Unlock()
 
 	reason := "Only measured link"
 	if len(metrics) > 1 {
 		reason = fmt.Sprintf("Highest throughput of %d links", len(metrics))
-		if s.Workload == "moe" || mlxWorkload(s.Workload) {
+		if generation {
+			reason = fmt.Sprintf("Lowest estimated cost for a 4 KiB row across %d links", len(metrics))
+		} else if s.Workload == "moe" || mlxWorkload(s.Workload) {
 			reason = fmt.Sprintf("Lowest median + p95 RTT of %d links", len(metrics))
 		}
 	}

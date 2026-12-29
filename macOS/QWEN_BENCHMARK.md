@@ -5,7 +5,7 @@ This benchmark, introduced in 0.28.0, measures how quickly one Mac can complete 
 ## Run on a Mac
 
 1. Use an Apple silicon Mac with Metal and macOS 15 or later. Connect power. For a comparison run, charge the battery to at least 50%, turn off Low Power Mode and finish other model jobs.
-2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.34.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.34.0). The app is ad hoc signed and has no Apple notarization.
+2. In Ramo, choose **Check for Updates… → Install Update → Install and Relaunch**. For a first install, use the [0.35.0 DMG](https://github.com/andoma93/Ramo/releases/tag/v0.35.0). The app is ad hoc signed and has no Apple notarization.
 3. Open **Cluster models → Smaller models & benchmarks** and review the permission for **Qwen3 30B A3B · 4-bit**. Model permission also covers the normal cluster features, including preparation by approved callers. You can leave sharing and SDK access off for this local benchmark.
 4. Choose **Import** for the exact local checkpoint, or **Prepare now** for a download of about 16 GiB. Keep an extra 5 GiB free. If you already have this revision, verify it again. Wait until it is ready.
 5. Choose **Benchmark…** and **Run 24 public prompts**. Keep the panel open. Cancel to stop. If the run reports insufficient memory, wait until the system has enough headroom. The memory-sharing slider does not control this local job.

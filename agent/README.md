@@ -1,10 +1,10 @@
 # Ramo protocol v3
 
-**Developer preview 0.34.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.35.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
-The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. No links are selected at startup. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request, save a limited permission or trust a computer for all current workloads.
+The SwiftUI and Tk apps each launch a desktop agent. [models.go](models.go) defines the newline-delimited JSON commands and snapshots exchanged over inherited standard streams. On a first desktop launch, restore can start browsing on eligible local interfaces. Offering requires a separate choice. The desktop agent supports one incoming request or grant and up to eight outgoing providers. The provider can approve one request, save a limited permission or trust a computer for all current workloads.
 
 The desktop tags each local `configure` or `reset` command with an increasing positive `configID`. Snapshots echo the last processed ID so the UI can ignore earlier network settings. An acknowledgement indicates that the agent processed the command. The new snapshot supplies the actual enabled links, sharing state and limit.
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.34.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.35.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -272,7 +272,20 @@ The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 f
 | Phase | Split | Field | Request payload | Success payload |
 | --- | --- | --- | --- | --- |
 | 0, prepare | 0 | 0 | Empty | One status byte, 0 failed, 1 preparing, 2 ready |
-| 1, open | First remote layer, strictly inside the model | Number of initial rows that require no prediction, 0–255 | Empty | Empty |
-| 2, advance | Same as open | Consecutive position from 0, below 320 | 2,048 finite BF16 values, little-endian | Little-endian uint32 token ID or all bits set for a skipped prediction |
+| 1, open | First remote layer, strictly inside the model | Number of initial rows that require no prediction, 0–447 | Empty | Empty |
+| 2, advance | Same as open | Consecutive position from 0, below 512 | 2,048 finite BF16 values, little-endian | Little-endian uint32 token ID or all bits set for a skipped prediction |
 
 The provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.
+
+#### Automatic link selection for operation 14
+
+The requester measures approved routes before sending model data. For a 4,096-byte activation it ranks links by the midpoint of median and p95 round-trip time plus the estimated transfer time of the request and reply (4,137 bytes including both frame headers). The primary link carries setup, the final prompt row and every generated token. Other workloads keep their existing selection rules.
+
+A second link can overlap two different prompt rows. Both links need 21 timing samples, distinct local interfaces and the same authenticated peer and run. Let A and B be the estimated exchange costs of the primary and second links, and P the number of complete pairs of skipped predictions. Ramo tries the second link only if `P × (2A − B) > max(1 ms, 4B)`. This heuristic budgets extra connection setup. Actual performance also depends on model computation, storage and shared network bottlenecks.
+
+1. The primary `data` request and reply both carry `prompt-pair-v1` in the existing `revision` field. An older peer can omit the echo and continue on the primary alone.
+2. After phase 1 and before position zero, the requester can open one additional pinned TLS connection with operation `prompt-pair-v1`, the existing wire session ID and provider run ID. The provider rechecks the grant, model, identity and selected interface. It replies with the same operation on success. A `prompt-single-v1` reply means both routes reached the same provider interface. This or an unsuccessful dial before attachment keeps the primary alone.
+3. For the first 2P positions the primary carries even rows and the second link carries odd rows. Each socket has at most one outstanding request. A row arriving one position early waits for its predecessor. One worker advances the KV cache exactly once per position. The requester validates the skipped-prediction sentinel and commits acknowledgements in order.
+4. The extra socket closes after P successful replies. Any remaining rows use the primary. An ambiguous attachment, invalid frame, lost active connection or revocation stops the job. No sent activation is retried.
+
+[Protocol tests](multipath_test.go) exercise two TLS listeners on loopback, an instrumented worker pipe, ordering, cancellation, legacy fallback and route selection. They do not measure throughput on physical interfaces.

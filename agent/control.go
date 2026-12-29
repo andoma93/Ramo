@@ -202,6 +202,22 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		if s.ctx.Err() == nil {
 			send(c, packet{Op: "profile", Hardware: &profile})
 		}
+	case promptLinkOp:
+		s := a.in
+		count := a.acceptPromptLinkLocked(s, p, pin, link)
+		a.mu.Unlock()
+		if count == 0 {
+			return
+		}
+		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
+		defer stop()
+		if count == promptSameInterface {
+			send(c, packet{Op: promptSingleOp})
+			return
+		}
+		if send(c, packet{Op: promptLinkOp}) != nil || !a.serveExpertStream(c, s, count) {
+			a.end(s, "Prompt connection lost. Memory released.")
+		}
 	case "probe", "probe4", "data":
 		s := a.in
 		if !a.live(s) || !s.allowsLink(link) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
@@ -227,11 +243,16 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		s.attached = true
 		s.Route = link
 		s.Reason = "Verified data connection on this link."
+		answer := packet{Op: "data"}
+		if p == (packet{Op: "data", Id: s.wire, Run: a.run, Revision: promptLinkOp}) && a.promptEligibleLocked(s) {
+			s.promptLinks = &promptLinks{}
+			answer.Revision = promptLinkOp
+		}
 		a.changed()
 		a.mu.Unlock()
 		stop := context.AfterFunc(s.ctx, func() { raw.Close() })
 		defer stop()
-		if send(c, packet{Op: "data"}) == nil {
+		if send(c, answer) == nil {
 			switch s.Workload {
 			case "qwen", "stage", "catalog":
 				a.serveExperts(c, s)

@@ -3,6 +3,8 @@ package main
 import "github.com/andoma93/Ramo/agent/hardware"
 
 type command struct {
+	openCodeJob          *openCodeJob
+	OpenCodeEnabled      *bool  `json:"openCodeEnabled,omitempty"`
 	Prompt               string `json:"prompt,omitempty"`
 	RemoteUpdatesEnabled *bool  `json:"remoteUpdatesEnabled,omitempty"`
 	DiagnosticsEnabled   *bool  `json:"diagnosticsEnabled,omitempty"`
@@ -39,6 +41,7 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
+	OpenCode             *openCodeView      `json:"openCode,omitempty"`
 	Generation           *clusterGeneration `json:"generation,omitempty"`
 	RemoteUpdatesEnabled *bool              `json:"remoteUpdatesEnabled,omitempty"`
 	RemoteUpdate         *remoteUpdateView  `json:"remoteUpdate,omitempty"`
@@ -77,6 +80,7 @@ type linkView struct {
 	Enabled bool   `json:"enabled"`
 	Address string `json:"address"`
 	Port    int    `json:"port"`
+	Auto    bool   `json:"auto,omitempty"`
 }
 type peerView struct {
 	AppVersion      string   `json:"appVersion,omitempty"`

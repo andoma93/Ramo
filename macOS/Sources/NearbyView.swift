@@ -127,7 +127,7 @@ struct NearbyView: View {
                 ScrollView {
                     sidebar.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if model.hasSessions || model.browsing || model.offering {
+                if model.hasSessions || model.browsing || model.offering || !model.enabled.isEmpty {
                     Divider()
                     Button(role: .destructive) { model.reset(saveSettings: true) } label: {
                         Label("Stop all & disconnect", systemImage: "stop.circle")
@@ -481,6 +481,13 @@ struct NearbyView: View {
             VStack(alignment: .leading, spacing: 15) {
                 Text("Select only networks you trust. Ramo chooses a route from your selection for nearby requests.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if !model.additionalLANs.isEmpty {
+                    Button(model.offering ? "Offer on all local networks" : "Select all local networks") {
+                        model.selectAllLANs()
+                    }
+                    .disabled(!model.ready)
+                    .help("Add available LAN connections without changing your switches")
+                }
                 ForEach(model.networks) { link in
                     Toggle(isOn: Binding(get: { link.enabled }, set: { model.setEnabled(link.id, $0) })) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -542,6 +549,10 @@ struct NearbyView: View {
                 Text("Choose a network").font(RamoStyle.title).foregroundStyle(ink)
                 Text("Select a network you trust. You can browse without offering memory.")
                 Menu("Choose network") {
+                    if !model.additionalLANs.isEmpty {
+                        Button("Select all local networks") { model.selectAllLANs() }
+                        Divider()
+                    }
                     ForEach(model.networks) { link in
                         Button { model.setEnabled(link.id, true) } label: {
                             Label(model.label(link.id), systemImage: model.isWiFi(link.id) ? "wifi" : "cable.connector")

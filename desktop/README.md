@@ -4,7 +4,7 @@
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window ends every session.
 
-**Browse nearby** and **Offer memory** start off on first launch. With a saved local identity, **Apply** saves your choices, links and sharing limit for the next launch. Ramo checks the local session and memory before restoring selected links that still match. If an adapter or network has changed, review the links again. To keep sharing off across launches, turn off **Offer memory** and click **Apply**, or choose **Stop all** to turn off both roles. Existing trust decisions survive either action.
+First launch can select eligible local network adapters and turn on **Browse nearby**. **Offer memory** stays off until you choose it. Review which networks you trust before offering. With a saved local identity, **Apply** saves your choices, links and sharing limit for the next launch. Ramo checks the local session and memory before restoring selected links that still match. If an adapter or network has changed, review the links again. To keep sharing off across launches, turn off **Offer memory** and click **Apply**, or choose **Stop all** to turn off both roles. Existing trust decisions survive either action.
 
 The same adapter can see the same private subnet on different networks. Use **Stop all** before moving to an untrusted network.
 

@@ -273,6 +273,12 @@ func (e *engine) expertReply(body []byte, expected int) ([]byte, error) {
 }
 
 func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
+	return a.planQueuedExpert(s, body, false)
+}
+
+// The requester can validate one prompt row ahead of the outstanding reply.
+// Only ordered acknowledgements publish the new position on that side.
+func (a *agent) planQueuedExpert(s *session, body []byte, ahead bool) (expertBank, int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.live(s) || s.State != "active" || !mlxWorkload(s.Workload) || !validWork(s.Workload, s.Adaptive, s.Mib) {
@@ -285,7 +291,15 @@ func (a *agent) planExpert(s *session, body []byte) (expertBank, int, error) {
 		!a.catalog.allowed(qwenModel) || (s != a.in && (a.caller != "sdk" || a.sdkLinks == nil))) {
 		return expertBank{}, 0, errWorkload
 	}
-	next, n, err := s.bank.plan(s.Workload, body)
+	current := s.bank
+	if ahead {
+		if s == a.in || s.promptLinks == nil || !isPromptStep(body) || current.largeCode == 0 ||
+			int(current.largePosition)+1 >= int(current.largeLimit)-maxAnswer {
+			return expertBank{}, 0, errProtocol
+		}
+		current.largePosition++
+	}
+	next, n, err := current.plan(s.Workload, body)
 	if err != nil {
 		return expertBank{}, 0, err
 	}
@@ -332,27 +346,37 @@ func (a *agent) commitExpert(s *session, bank expertBank) bool {
 }
 
 func (a *agent) serveExperts(c net.Conn, s *session) {
+	a.serveExpertStream(c, s, 0)
+}
+
+// secondaryRows is zero on the existing, general data channel. The extra
+// connection may carry only its exact count of odd numbered prompt rows.
+func (a *agent) serveExpertStream(c net.Conn, s *session, secondaryRows int) bool {
 	in := bufio.NewReader(c)
-	for {
+	for i := 0; secondaryRows == 0 || i < secondaryRows; i++ {
 		// The caller may be idle between generations. Once a frame arrives,
 		// limit how long the worker can be held by a partial request.
 		c.SetReadDeadline(s.deadline)
 		if _, err := in.Peek(1); err != nil {
-			return
+			return false
 		}
 		c.SetReadDeadline(minTime(s.deadline, time.Now().Add(timeout)))
 		body, err := readExpert(in, 0)
 		if err != nil {
-			return
+			return false
+		}
+		done, ok := a.promptTurn(s, body, secondaryRows > 0)
+		if !ok {
+			return false
 		}
 		bank, expected, err := a.planExpert(s, body)
 		if err != nil {
-			return
+			return false
 		}
 		var reply []byte
 		if body[0] == wholeOp {
 			a.serveWhole(c, in, s, body)
-			return
+			return false
 		}
 		if body[0] == largeOp {
 			reply, err = a.largeReply(s, body, expected)
@@ -362,19 +386,30 @@ func (a *agent) serveExperts(c net.Conn, s *session) {
 			reply, err = s.compute.expertReply(body, expected)
 		}
 		if err != nil || !a.commitExpert(s, bank) {
-			return
+			return false
 		}
 		c.SetWriteDeadline(minTime(s.deadline, time.Now().Add(timeout)))
 		if writeExpert(c, reply) != nil {
-			return
+			return false
+		}
+		if done != nil {
+			close(done)
 		}
 	}
+	return true
 }
 
 func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	bank, expected, err := a.planExpert(s, body)
 	if err != nil {
 		return nil, err
+	}
+	if body[0] == largeOp && body[22] == 0 {
+		a.mu.Lock()
+		if !s.attached && s.promptLinks == nil {
+			s.promptLinks = &promptLinks{}
+		}
+		a.mu.Unlock()
 	}
 	if err := a.ensureData(s); err != nil {
 		return nil, err

@@ -1,4 +1,4 @@
-# Cluster models · 0.34.0 desktop preview
+# Cluster models · 0.35.0 desktop preview
 
 ## Ask a question on two Macs
 
@@ -9,21 +9,27 @@ The app can run one model across two Apple silicon Macs with macOS 15 or later. 
 | [Qwen3 30B A3B Instruct 2507, 8-bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit/tree/cc56d334b04419b9178729f2ced9e4003f18073b) | 30.2 GiB | 48 | `qwen3-30b-a3b-instruct-2507-8bit` |
 | [DeepSeek V2 Lite Chat, BF16](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/tree/85864749cd611b4353ce1decdb286193298f64c7) | 29.3 GiB | 27 | `deepseek-v2-lite-chat-bf16` |
 
-1. Install Ramo 0.34.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
+1. Install Ramo 0.35.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
 2. On each Mac open **Cluster models…**, choose the same model and select **Enable & prepare…**. Keep an additional 5 GiB free on each disk. For an existing checkpoint use **Options** to enable the model, then import the folder. Ramo checks its content and keeps a private copy.
 3. On the requesting Mac select **Open**, enter a short question and choose **Generate**. When multiple computers are available, choose the intended one. **Stop** ends the run. Open **Details** after generation to see the layer split and timing.
 
 No Python environment, SDK switch or central server is needed for this path. Model permission is saved for the selected revision. An enabled model can be prepared on demand. A trusted computer cannot enable a new model for you. Downloads are direct from Hugging Face. Check the upstream model terms before enabling. Ramo includes no model weights or upstream Python code.
 
+### Connections
+
+On a new installation Ramo browses eligible local networks. Review the selection on both Macs. Your saved choices take priority when you reopen the app. A trusted computer still needs an enabled model and an active offer.
+
+Ramo measures latency and transfer rate on verified routes. When two different links are competitive and there are enough prompt rows to recover connection setup costs, both can carry distinct positions in parallel. The remote Mac processes them in sequence to preserve attention state. Later reply tokens depend on each previous result and use the preferred link. With a much slower backup, an older peer or a short prompt, a single link can be faster. **Details** shows which paths were used.
+
 ### What runs where
 
 Ramo verifies the peer over TLS, compares live routes and divides consecutive layers according to each computer's RAM tier. With a 24 GiB requester and a 16 GiB provider, the default split is 29 + 19 layers for Qwen and 16 + 11 for DeepSeek. Each process separately checks for 2 GiB of headroom above the larger of 2 GiB and one eighth of physical memory. A fixed process budget, live memory pressure and the provider's limit apply throughout the run. Clean file cache and operating system overhead are separate.
 
-The requester tokenizes one user turn and computes the earlier layers. The provider computes the remaining layers and returns a token ID. Both keep their own attention cache, prioritize dense weights and reuse selected experts when space permits. While reading the prompt, the requester can process one position ahead of the provider. The provider skips output projection for intermediate prompt positions. Generating the next reply token depends on the preceding result.
+The requester tokenizes the question and computes the earlier layers. [OpenCode](integrations/opencode/README.md) can also send a short text conversation. The provider computes the remaining layers and returns a token ID. Both keep their own attention cache, prioritize dense weights and reuse selected experts when space permits. While reading the prompt, the requester can process one position ahead of the provider. The provider skips output projection for intermediate prompt positions. Generating the next reply token depends on the preceding result.
 
 One 4 KiB intermediate row goes to the provider per position. **Treat these values as sensitive.** They can reveal prompt information. Raw question text, weights, file paths and tokenizer templates stay off the peer link. Quitting, revoking trust, stopping sharing or disabling the model interrupts the session. A new question starts with fresh context.
 
-This capacity preview supports greedy generation, up to 256 input tokens including formatting and 64 reply tokens. It does not guarantee a speedup over a smaller local model. Time to first token includes preparation and setup. The later rate counts generated tokens after the first. Disk speed, cache pressure and the link all affect the result.
+This capacity preview supports greedy generation, up to 448 input tokens including formatting and 64 reply tokens. It does not guarantee a speedup over a smaller local model. Time to first token includes preparation and setup. The later rate counts generated tokens after the first. Disk speed, cache pressure and the link all affect the result.
 
 ## Smaller models and benchmarks
 

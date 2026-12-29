@@ -121,6 +121,31 @@ struct ModelTests {
         model.stop()
         precondition(agent.commands.isEmpty)
 
+        let linksAgent = FakeAgent()
+        let linksModel = DiscoveryModel(agent: linksAgent)
+        linksModel.start(monitorSystem: false)
+        let lan = LinkInfo(id: "ethernet", title: "Cable", address: "10.0.0.2", enabled: false, port: 0, auto: true)
+        let cable = LinkInfo(id: "bridge0", title: "Bridge", address: "fe80::1", enabled: false, port: 0, auto: true)
+        let disabled = LinkInfo(id: "offline", title: "No address", address: "", enabled: false, port: 0, auto: true)
+        let virtual = LinkInfo(id: "bridge100", title: "VM", address: "10.1.1.1", enabled: false, port: 0, auto: false)
+        let legacy = LinkInfo(id: "legacy", title: "Unknown", address: "10.1.1.2", enabled: false, port: 0)
+        linksAgent.receive?(screen(offer: false, persistent: true, extra: [lan, cable, disabled, virtual, legacy]))
+        precondition(linksModel.additionalLANs.map(\.id) == ["ethernet", "bridge0"])
+        linksModel.selectAllLANs()
+        let grouped = linksAgent.take("configure")
+        precondition(grouped.links == ["bridge0", "ethernet", "wifi"] && grouped.browse == false &&
+                     grouped.offer == false && grouped.saveSettings == true)
+        linksModel.selectAllLANs()
+        precondition(linksAgent.commands.isEmpty && linksModel.additionalLANs.isEmpty)
+        linksModel.setEnabled("bridge0", false)
+        precondition(linksAgent.take("configure").links == ["ethernet", "wifi"])
+        precondition(linksModel.additionalLANs.map(\.id) == ["bridge0"])
+        linksAgent.receive?(screen(offer: true, persistent: true, browse: true, extra: [lan, cable]))
+        linksModel.selectAllLANs()
+        let offering = linksAgent.take("configure")
+        precondition(offering.offer == true && offering.browse == true)
+        linksModel.stop()
+
         for scenario in ["diagnostic", "locked", "pressure", "unmonitored"] {
             let other = FakeAgent()
             let model = DiscoveryModel(agent: other)
@@ -789,7 +814,20 @@ struct ModelTests {
                                    metalName: "Metal", macOSMajor: 15, expertHelperAvailable: { true })
         model.start(monitorSystem: false)
         defer { model.stop() }
-        let stateBefore = screen(persistent: true, browse: true)
+        var stateBefore = screen(persistent: true, browse: true)
+        stateBefore.openCode = OpenCodeStatus(enabled: false, active: false, status: "Off")
+        agent.receive!(stateBefore)
+        precondition(!model.setOpenCode(true, fingerprint: ourKey))
+        foreground = true
+        precondition(!model.setOpenCode(true, fingerprint: peerKey))
+        precondition(model.setOpenCode(true, fingerprint: ourKey))
+        let activation = agent.take("setOpenCode")
+        precondition(activation.openCodeEnabled == true && activation.fingerprint == ourKey)
+        foreground = false
+        stateBefore.openCode = OpenCodeStatus(enabled: true, active: true, status: "Active")
+        agent.receive!(stateBefore)
+        precondition(model.setOpenCode(false, fingerprint: ourKey))
+        precondition(agent.take("setOpenCode").openCodeEnabled == false)
         var peer = stateBefore.peers[0]
         peer.os = "Linux"
         precondition(!peer.canRunLargeModel)

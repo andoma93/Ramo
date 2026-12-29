@@ -114,11 +114,11 @@ func validTokens(tokens []int) bool {
 }
 func (a *agent) handle(ctx context.Context, q query, r *reply) error {
 	c := q.command
-	if c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.DiagnosticsEnabled != nil || c.RemoteUpdatesEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
+	if c.OpenCodeEnabled != nil || c.ImportFolder != "" || c.ModelEnabled != nil || c.SDKEnabled != nil || c.DiagnosticsEnabled != nil || c.RemoteUpdatesEnabled != nil || c.Remember || c.Trust || c.SaveSettings {
 		return errWorkload
 	}
 	switch c.Op {
-	case "generateCluster", "stopGeneration", "clearGeneration", "enableAndPrepare", "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
+	case "setOpenCode", "generateCluster", "stopGeneration", "clearGeneration", "enableAndPrepare", "importClusterModel", "prepareClusterModel", "cancelClusterModel", "removeClusterModel", "setClusterModel",
 		"setSDK", "setDiagnostics", "trust", "restore",
 		"setRemoteUpdates", "beginRemoteUpdate", "prepareRemoteRestart", "finishRemoteUpdate":
 		return errWorkload

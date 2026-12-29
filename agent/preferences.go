@@ -19,13 +19,14 @@ const startupGrace = 5 * time.Second
 // Only the desktop can save network choices. Never persist an active
 // listener, discovered peer, grant, or any of the addresses used to connect.
 type networkPreferences struct {
-	Version int      `json:"version"`
-	Owner   string   `json:"owner"`
-	Browse  bool     `json:"browse"`
-	Offer   bool     `json:"offer"`
-	Limit   int      `json:"limit"`
-	Links   []string `json:"links"`
-	until   time.Time
+	Version   int      `json:"version"`
+	Owner     string   `json:"owner"`
+	Browse    bool     `json:"browse"`
+	Offer     bool     `json:"offer"`
+	Limit     int      `json:"limit"`
+	Links     []string `json:"links"`
+	Automatic bool     `json:"automatic,omitempty"`
+	until     time.Time
 }
 
 // A change detector, not proof of network identity. The same adapter may
@@ -76,6 +77,11 @@ func (a *agent) saveSettingsLocked() {
 // file cannot be saved. Do not remove anything else at the expected path.
 func (a *agent) retireSettingsLocked(path string) {
 	const warning = "Network settings could not be saved. "
+	// A retired selection is not a new installation. A local marker prevents
+	// a failed Stop all from enabling first-run browsing on the next launch.
+	if f, err := os.OpenFile(path+".manual", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
+		f.Close()
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) || err == nil && info.Mode().IsRegular() && os.Remove(path) == nil {
 		a.notice = warning + "Select your links again after restart."
@@ -97,7 +103,7 @@ func readSettings(path string) ([]byte, error) {
 
 func (p networkPreferences) valid(owner string, raw []byte) bool {
 	if p.Version != 1 || p.Owner != owner || p.Limit < 1 || p.Limit > maxGrantMiB ||
-		p.Links == nil || len(p.Links) == 0 && (p.Offer || p.Browse) {
+		p.Links == nil || len(p.Links) == 0 && (p.Offer || p.Browse) || p.Automatic && (!p.Browse || p.Offer) {
 		return false
 	}
 	for i, key := range p.Links {
@@ -110,13 +116,53 @@ func (p networkPreferences) valid(owner string, raw []byte) bool {
 	return err == nil && bytes.Equal(canonical, raw)
 }
 
+// Seed only a new desktop's selection. Do not silently add an adapter to a
+// previous decision or start an existing SDK permission on a different LAN.
+// A competing desktop's explicit settings always take precedence.
+func (a *agent) initialNetworksLocked(path string) bool {
+	if a.pressureSamples > 0 || a.in != nil || len(a.out) > 0 || a.connecting != nil ||
+		len(a.enabled) != 0 || a.sdkEnabled || a.openCodeEnabled || !a.settingsReadyLocked() {
+		return false
+	}
+	if _, err := os.Lstat(path + ".manual"); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	p := networkPreferences{Version: 1, Owner: a.me.fingerprint, Limit: a.limit, Browse: true, Automatic: true}
+	for _, link := range a.links {
+		if link.auto {
+			p.Links = append(p.Links, link.networkKey(p.Owner))
+		}
+	}
+	if len(p.Links) == 0 {
+		return false
+	}
+	slices.Sort(p.Links)
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw) > maxNetworkFile {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false
+	}
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	closed := f.Close()
+	return err == nil && closed == nil
+}
+
 func (a *agent) restoreSettingsLocked() {
 	if !a.settingsReadyLocked() {
 		return
 	}
-	raw, err := readSettings(a.me.path + ".networks")
+	path := a.me.path + ".networks"
+	raw, err := readSettings(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		if !a.initialNetworksLocked(path) {
+			return
+		}
+		raw, err = readSettings(path)
 	}
 	var p networkPreferences
 	if err != nil || strictJSON(raw, &p) != nil || !p.valid(a.me.fingerprint, raw) {
@@ -131,6 +177,9 @@ func (a *agent) restoreSettingsLocked() {
 func (p networkPreferences) selection(links map[string]*network) command {
 	c := command{Limit: p.Limit}
 	for id, n := range links {
+		if p.Automatic && !n.auto {
+			continue
+		}
 		if _, ok := slices.BinarySearch(p.Links, n.networkKey(p.Owner)); ok {
 			c.Links = append(c.Links, id)
 		}

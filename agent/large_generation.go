@@ -12,12 +12,13 @@ import (
 // Desktop-only state. Keep the question out of snapshots, logs, discovery
 // and SDK replies. The answer exists only until cleared, replaced or quit.
 type clusterGeneration struct {
-	Model   string `json:"model"`
-	Status  string `json:"status"`
-	Details string `json:"details,omitempty"`
-	Text    string `json:"text"`
-	Tokens  int    `json:"tokens"`
-	Running bool   `json:"running"`
+	openCodeJob *openCodeJob
+	Model       string `json:"model"`
+	Status      string `json:"status"`
+	Details     string `json:"details,omitempty"`
+	Text        string `json:"text"`
+	Tokens      int    `json:"tokens"`
+	Running     bool   `json:"running"`
 }
 
 func (a *agent) cancelGenerationLocked() {
@@ -53,9 +54,10 @@ func (a *agent) generationLocked(c command) {
 	if m.code == 0 {
 		return
 	}
-	g := &clusterGeneration{Model: m.id}
+	g := &clusterGeneration{Model: m.id, openCodeJob: c.openCodeJob}
+	previous := a.generation
 	a.generation = g
-	if len(c.Prompt) > 4096 || strings.TrimSpace(c.Prompt) == "" || !utf8.ValidString(c.Prompt) {
+	if len(c.Prompt) > 8192 || c.openCodeJob == nil && len(c.Prompt) > 4096 || strings.TrimSpace(c.Prompt) == "" || !utf8.ValidString(c.Prompt) {
 		g.Status = "Enter a short question."
 		return
 	}
@@ -99,6 +101,10 @@ func (a *agent) generationLocked(c command) {
 		}
 		g.Status, g.Running = status, false
 		a.stopGeneration = nil
+		g.openCodeJob.publish(g)
+		if g.openCodeJob != nil {
+			a.generation = previous
+		}
 		a.changed()
 	}()
 }
@@ -107,6 +113,7 @@ func (a *agent) displayGeneration(g *clusterGeneration, status string, text stri
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	g.Status, g.Text, g.Tokens = status, text, n
+	g.openCodeJob.publish(g)
 	a.changed()
 }
 
@@ -176,6 +183,7 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 	if s == nil {
 		return problem
 	}
+	g.openCodeJob.setPeer(s.Fingerprint)
 	a.displayGeneration(g, "Preparing verified files on both Macs…", "", 0)
 	for {
 		if ctx.Err() != nil || s.ctx.Err() != nil {
@@ -214,9 +222,9 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 	if err != nil {
 		return "The tokenizer could not be verified."
 	}
-	ids, err := codec.encode(prompt)
+	ids, err := codec.encodeGeneration(prompt, g.openCodeJob)
 	if err != nil || len(ids) == 0 || len(ids) > maxPrompt {
-		return "Use a shorter question without special model markers. Maximum 256 tokens including chat formatting."
+		return "Use a shorter question without special model markers. Maximum 448 tokens including chat formatting."
 	}
 	child.mu.Lock()
 	network := s.Route
@@ -253,8 +261,23 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 			}
 		}
 	}()
-	tokens := make([]uint32, 0, maxAnswer)
-	for i := 0; i < len(ids)+maxAnswer-1; i++ {
+	answerLimit := maxAnswer
+	if job := g.openCodeJob; job != nil && job.limit > 0 {
+		answerLimit = min(maxAnswer, job.limit)
+	}
+	tokens := make([]uint32, 0, answerLimit)
+	paired, otherLink, err := child.pairedPrompt(ctx, s, m, split, len(ids), rows,
+		func() bool { return a.generationAllowed(s.Fingerprint, m.id) },
+		func(n int) {
+			a.displayGeneration(g, fmt.Sprintf("Reading question · %d of %d · two links", n, len(ids)), "", 0)
+		})
+	if err != nil {
+		return "Prompt transfer stopped. Check both network connections and model access."
+	}
+	if paired > 0 {
+		network += " + " + otherLink + " for prompt"
+	}
+	for i := paired; i < len(ids)+answerLimit-1; i++ {
 		if ctx.Err() != nil || s.ctx.Err() != nil || !a.generationAllowed(s.Fingerprint, m.id) {
 			return "Connection or model access ended."
 		}
@@ -304,7 +327,7 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		tokens = append(tokens, next)
 		a.displayGeneration(g, "Writing…", codec.decode(tokens), len(tokens))
 	}
-	return "Reached the 64-token preview limit."
+	return fmt.Sprintf("Reached the %d-token reply limit.", answerLimit)
 }
 
 func (a *agent) generationAllowed(pin, model string) bool {

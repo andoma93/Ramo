@@ -227,3 +227,143 @@ func TestNetworkSettingsStopWithStaleDecisions(t *testing.T) {
 		t.Fatal("removed an unexpected object at the preferences path")
 	}
 }
+
+func TestAutomaticLANEligibility(t *testing.T) {
+	n := net.Interface{Name: "en0", Index: 42, HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1},
+		Flags: net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast}
+	for _, tc := range []struct {
+		addresses []string
+		eligible  bool
+	}{
+		{[]string{"192.168.10.2/24"}, true},
+		{[]string{"10.0.0.3/24", "2001:db8::1/64"}, true},
+		{[]string{"169.254.1.3/16"}, true},
+		{[]string{"fe80::2/64"}, true},
+		{[]string{"fd00::2/64"}, true},
+		{[]string{"203.0.113.1/24", "fe80::1/64"}, false},
+		{[]string{"203.0.113.1/24", "10.0.0.3/24"}, false},
+		{[]string{"2001:db8::1/64", "fe80::1/64"}, false},
+		{[]string{"100.64.10.1/24"}, false},
+		{[]string{"127.0.0.1/8"}, false},
+		{[]string{"10.0.0.1/0"}, false},
+		{nil, false},
+	} {
+		if automaticLAN(n, savedLink("x", tc.addresses...).prefixes) != tc.eligible {
+			t.Errorf("unexpected automatic selection for %v", tc.addresses)
+		}
+	}
+	for _, flag := range []net.Flags{net.FlagLoopback, net.FlagPointToPoint, net.FlagUp, net.FlagRunning, net.FlagBroadcast, net.FlagMulticast} {
+		altered := n
+		altered.Flags ^= flag
+		if automaticLAN(altered, savedLink("x", "10.1.2.3/24").prefixes) {
+			t.Errorf("unexpected automatic selection for flags %v", altered.Flags)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		for _, id := range []string{"en0", "en12", "bridge0"} {
+			n.Name = id
+			if !lanAdapter(n) {
+				t.Errorf("rejected LAN adapter %s", id)
+			}
+		}
+		for _, id := range []string{"en", "enX", "en0.11", "bridge100", "vmenet0", "utun3", "awdl0"} {
+			n.Name = id
+			if lanAdapter(n) {
+				t.Errorf("unexpected automatic adapter %s", id)
+			}
+		}
+	}
+}
+
+func TestNetworkSettingsAutomaticFirstLaunch(t *testing.T) {
+	d := policyOwner(t)
+	// No addresses are needed once inventory has established eligibility.
+	// An empty prefix list makes configure skip multicast in this fixture.
+	one, two, excluded := savedLink("one"), savedLink("two"), savedLink("virtual")
+	one.auto, two.auto = true, true
+	a := settingsDesktop(d, one, two, excluded)
+	a.action(command{Op: "restore"})
+	if len(a.enabled) != 2 || !a.enabled["one"] || !a.enabled["two"] || a.offer || !a.browse {
+		t.Fatal("fresh desktop did not start in browse-only mode on the available LANs")
+	}
+	raw, err := readSettings(d.path + ".networks")
+	var p networkPreferences
+	if err != nil || strictJSON(raw, &p) != nil || !p.valid(d.fingerprint, raw) || !p.Automatic || p.Offer {
+		t.Fatal("initial preferences were not saved as browse-only")
+	}
+	one.auto = false
+	if c := p.selection(a.links); !slices.Equal(c.Links, []string{"two"}) {
+		t.Fatal("a formerly eligible LAN remained automatic")
+	}
+	one.auto = true
+	a.action(command{Op: "reset"})
+	a.action(command{Op: "restore"})
+	if len(a.enabled) != 0 || a.browse {
+		t.Fatal("a safety reset restarted automatic browsing")
+	}
+	late := savedLink("late")
+	late.auto = true
+	b := settingsDesktop(d, one, two, late)
+	b.action(command{Op: "restore"})
+	if !b.browse || b.offer || b.enabled["late"] || len(b.enabled) != 2 {
+		t.Fatal("a later interface changed the initial selection on relaunch")
+	}
+	b.action(command{Op: "configure", Limit: 128, Links: []string{"two"}, SaveSettings: true})
+	b.action(command{Op: "reset"})
+	c := settingsDesktop(d, one, two, late)
+	c.action(command{Op: "restore"})
+	if c.browse || c.offer || len(c.enabled) != 1 || !c.enabled["two"] {
+		t.Fatal("explicit deselection and disabled browsing must override automatic settings")
+	}
+	c.action(command{Op: "reset", SaveSettings: true})
+	stopped := settingsDesktop(d, one, two, late)
+	stopped.action(command{Op: "restore"})
+	if len(stopped.enabled) != 0 || stopped.offer || stopped.browse {
+		t.Fatal("automatic browsing overrode Stop all")
+	}
+}
+
+func TestNetworkSettingsAutomaticSafety(t *testing.T) {
+	d := policyOwner(t)
+	n := savedLink("one")
+	n.auto = true
+	for _, block := range []func(*agent){
+		func(a *agent) { a.pressureSamples = 1 },
+		func(a *agent) { a.caller = "temporary" },
+		func(a *agent) { a.caller = "sdk" },
+		func(a *agent) { a.sdkEnabled = true },
+		func(a *agent) { a.openCodeEnabled = true },
+		func(a *agent) { a.in = &session{} },
+		func(a *agent) { a.known = nil },
+		func(a *agent) { a.accessError = "unsaved decisions" },
+	} {
+		a := settingsDesktop(d, n)
+		block(a)
+		a.restoreSettingsLocked()
+		if a.browse || a.offer || len(a.enabled) != 0 {
+			t.Fatal("unexpected automatic discovery")
+		}
+		if _, err := os.Lstat(d.path + ".networks"); !os.IsNotExist(err) {
+			t.Fatal("wrote settings outside a normal desktop launch")
+		}
+	}
+	a := settingsDesktop(d, n)
+	a.known = nil
+	a.saveSettingsLocked()
+	b := settingsDesktop(d, n)
+	b.action(command{Op: "restore"})
+	if b.browse || len(b.enabled) != 0 {
+		t.Fatal("retired settings were treated as a fresh desktop")
+	}
+}
+
+func TestNetworkSettingsLostLANEligibility(t *testing.T) {
+	current := savedLink("cable", "fe80::1/64")
+	current.auto = true
+	a := settingsDesktop(policyOwner(t), current)
+	a.enabled["cable"], a.browse = true, true
+	a.reconcileLocked(map[string]*network{"cable": savedLink("cable", "fe80::1/64")})
+	if a.browse || a.offer || len(a.enabled) != 0 {
+		t.Fatal("automatic browsing survived a change to an unsupported network")
+	}
+}
