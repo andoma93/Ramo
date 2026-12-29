@@ -61,7 +61,7 @@ print()
 
 ## Add a provider
 
-Only the requester needs the checkpoint and Python. On the other Apple silicon Mac, enable a trusted link and offer at least 768 MiB. On the requester, [pair the provider and enable SDK & benchmarks](README.md#use-one-computer-identity). Keep the app open with **Browse nearby** enabled. Use `ramo --persistent info` to identify a selected interface. Use the same key setup as above. Run this command in the foreground so you can select the provider and compare fingerprints if prompted.
+Only the requester needs the checkpoint and Python. On the other Apple silicon Mac, select a trusted network and check for at least 768 MiB of [sharing capacity](../RESOURCES.md#choose-a-limit). On the requester, [pair the provider and enable SDK & benchmarks](README.md#use-one-computer-identity). Keep the app open with the same network selected. Use `ramo --persistent info` to identify a selected interface. Use the same key setup as above. Run this command in the foreground so you can select the provider and compare fingerprints if prompted.
 
 ```sh
 ramo-mlx/bin/python -m ramo serve --backend mlx --model "$MODEL_DIR" \

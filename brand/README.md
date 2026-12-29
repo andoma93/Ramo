@@ -4,6 +4,8 @@ The [vector mark](Ramo.svg) traces an R with a shared junction and two endpoints
 
 ![Ramo](Mark.png)
 
+The [DeepSeek diagram](DeepSeek.svg) illustrates one step of distributed generation. It uses only SVG geometry, text and the Ramo palette. The arrow labels describe payloads before protocol framing.
+
 The [light](Nearby-Light.png) and [dark](Nearby-Dark.png) macOS previews and the [trusted computer sheet](Trusted.png) use the native views with synthetic network, memory and identity data.
 
 | Color | Hex | Role |

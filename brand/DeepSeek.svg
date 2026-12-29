@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="336" viewBox="0 0 1120 336" role="img" aria-labelledby="title description">
+  <title id="title">DeepSeek V2 Lite on a Mac and a Linux PC</title>
+  <desc id="description">Metal runs the first 23 layers. The Mac sends a 4 KiB activation for each position. The Linux PC runs the final four layers and output head with AMD Vulkan and returns a token ID during generation.</desc>
+  <defs>
+    <linearGradient id="pine" x2="1" y2="0.5">
+      <stop stop-color="#0E473C"/>
+      <stop offset="0.55" stop-color="#092F29"/>
+      <stop offset="1" stop-color="#103B33"/>
+    </linearGradient>
+    <linearGradient id="glass" x2="0.85" y2="1">
+      <stop stop-color="#286B57"/>
+      <stop offset="1" stop-color="#0B302B"/>
+    </linearGradient>
+    <linearGradient id="mint" x2="1" y2="1">
+      <stop stop-color="#CEFFE9"/>
+      <stop offset="1" stop-color="#65E5AC"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.25" fill="#81F6C4" opacity="0.19"/>
+    </pattern>
+    <g id="layer" stroke-linejoin="round">
+      <path d="M-50 0 0 21 50 0V6L0 27-50 6Z" fill="#155245" stroke="#77D6B2" stroke-width="1.5"/>
+      <path d="M-50 0 0-21 50 0 0 21Z" fill="#237861" stroke="#97F7D1" stroke-width="1.5"/>
+    </g>
+    <g id="stack">
+      <use href="#layer" y="12"/>
+      <use href="#layer" y="-2"/>
+      <use href="#layer" y="-16"/>
+      <path d="M-50-16 0-37 50-16 0 5Z" fill="url(#mint)"/>
+      <path d="M-17-16 0-23 17-16 0-9Z" fill="#16735D"/>
+    </g>
+  </defs>
+
+  <rect width="1120" height="336" rx="26" fill="url(#pine)"/>
+  <rect width="1120" height="336" rx="26" fill="url(#grid)"/>
+
+  <!-- Source and destination each read the model locally. -->
+  <g stroke-width="3" stroke-linejoin="round">
+    <g stroke="#90E9C9">
+      <rect x="113" y="67" width="218" height="137" rx="13" fill="#092E28"/>
+      <rect x="122" y="76" width="200" height="119" rx="6" fill="url(#glass)" stroke="none"/>
+      <path d="M90 204H354Q351 216 334 216H110Q93 216 90 204Z" fill="#73B39C"/>
+      <path d="M192 204H252L248 208H196Z" fill="#092E28" stroke="none"/>
+    </g>
+    <use href="#stack" x="222" y="136"/>
+    <g stroke="#90E9C9">
+      <rect x="793" y="65" width="205" height="151" rx="13" fill="url(#glass)"/>
+      <path d="M945 66V215" fill="none"/>
+      <rect x="808" y="79" width="122" height="123" rx="7" stroke="none" fill="#092E28"/>
+      <circle cx="971" cy="91" r="7" fill="#81F6C4" stroke="none"/>
+      <path d="M963 165H979M963 176H979M963 187H979" stroke-linecap="round" opacity="0.66"/>
+    </g>
+    <use href="#stack" x="869" y="140"/>
+  </g>
+
+  <!-- Separate the activation and reply to show the direction of each transfer. -->
+  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M362 112H760M750 102 760 112 750 122" stroke="#81F6C4"/>
+    <path d="M760 172H362M372 162 362 172 372 182" stroke="#EBFFF7"/>
+    <circle cx="362" cy="112" r="5" stroke="#81F6C4" fill="#103B33"/>
+    <circle cx="760" cy="172" r="5" stroke="#EBFFF7" fill="#103B33"/>
+    <g fill="#81F6C4" stroke="#0A352D" stroke-width="5">
+      <rect x="626" y="104" width="29" height="16" rx="5"/>
+      <rect x="656" y="104" width="29" height="16" rx="5"/>
+      <rect x="686" y="104" width="29" height="16" rx="5"/>
+    </g>
+    <circle cx="445" cy="172" r="9" stroke="#0A352D" stroke-width="5" fill="#EBFFF7"/>
+  </g>
+
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle" fill="#F0FFF8">
+    <g font-size="26" font-weight="600">
+      <text x="560" y="87" fill="#9BFBD3">4 KiB activation</text>
+      <text x="560" y="214">Next token ID</text>
+      <text x="222" y="265">Mac · Metal</text>
+      <text x="896" y="265">Linux · AMD Vulkan</text>
+    </g>
+    <g font-size="21" fill="#ADE1D0">
+      <text x="222" y="296">First 23 layers</text>
+      <text x="896" y="296">Last 4 layers + head</text>
+      <text x="560" y="296">DeepSeek V2 Lite · BF16</text>
+    </g>
+  </g>
+</svg>

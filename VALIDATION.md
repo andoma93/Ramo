@@ -7,9 +7,18 @@ Run on a trusted network with synthetic data. Differentiate same-host socket tes
 | macOS, one Apple silicon Mac | Rust worker, two loopback TLS peers, Swift model and subprocess bridge. Two temporary identities also discovered each other on the Wi-Fi interface and verified a 1 MiB block on the same host. | Clean installation, local alert delivery, real lock, sleep and pressure |
 | macOS to macOS | Two physical Macs on Wi-Fi with separate one-time storage and Qwen3 compute grants. [USB networking](MODELS.md#qwen3-computation-over-usb-networking) passed a single expert bank trial. | Full layer parity, Ethernet and a Thunderbolt IP bridge. Compare two live links and unplug one during a transfer. |
 | Linux to Linux and Windows to Windows | [CI](https://github.com/andoma93/Ramo/actions/workflows/desktop.yml) defines per-OS loopback, build and synthetic UI tests. Check the specific run for results. | On-device discovery, local vaults, lock, pressure and firewall dialogs |
-| Mac to Linux, Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
+| Mac to Linux | Physical 0.39.0 memory and CPU checks. [DeepSeek test](RESULTS.md) with a separate experimental helper. | Full 23 + 4 GPU path, reverse direction, simultaneous leases and link loss |
+| Mac to Windows, Linux to Windows | Same protocol and desktop controls | Both directions, simultaneous leases and link loss on each pair |
 | IPv4 and IPv6 | Selected-link and scope checks in automated tests | Physical dual stack, IPv6-only, multiple subnets and manual entry with multicast filtered |
 | Unsupported | No internet relay, routed networks, raw USB transport, iOS or general-purpose remote GPU access | USB and Thunderbolt require working IP networking. Non-Mac Thunderbolt combinations are unverified. |
+
+## Version 0.39.0 checks
+
+The [0.39.0 source workflow](https://github.com/andoma93/Ramo/actions/runs/52586665226) passed on all three platforms. The [release](https://github.com/andoma93/Ramo/releases/tag/v0.39.0) is a developer preview. CI covers builds and automated tests. The hardware evidence below comes from separate runs.
+
+- The Mac and Debian PC used their existing trust to complete a synthetic memory round trip and a CPU request through Ramo. These requests exercise discovery, authorization and communication independently of GPU generation.
+- The [DeepSeek measurements](RESULTS.md) distinguish the local M5 controls, the experimental RX 580 middle layers and the pending hardware comparison for the released final four layers.
+- The [Linux software Vulkan check](linux-vulkan/README.md#test-and-reproduce) compared 82 replies against Metal. The software renderer is only used in tests.
 
 ## Version 0.26.0 release checks
 

@@ -1,6 +1,6 @@
 # Ramo on a Debian Xfce PC
 
-This is an unofficial desktop image based on [Debian Live](https://www.debian.org/CD/live/). Run a normal desktop, try Ramo from USB, or install the same desktop on an SSD. Firefox, LibreOffice, the graphical installer, Ethernet support, AMD graphics firmware and the Mesa Vulkan driver come from Debian. Ramo is an ordinary desktop application. No server starts at boot, sharing starts off and there are no model weights or preset peer identities.
+This is an unofficial desktop image based on [Debian Live](https://www.debian.org/CD/live/). Run a normal desktop, try Ramo from USB, or install the same desktop on an SSD. Firefox, LibreOffice, the graphical installer, Ethernet support, AMD graphics firmware and the Mesa Vulkan driver come from Debian. Ramo is an ordinary desktop application. The image includes no background Ramo service, model weights or preset peer identities. Review the selected networks when you open the app.
 
 ## Start the PC
 
@@ -12,9 +12,9 @@ This is an unofficial desktop image based on [Debian Live](https://www.debian.or
 
 ## Join a cluster
 
-Switch on **Offer memory** under **Nearby** and confirm the local links. On the Mac select **Request…** for this PC. Verify full fingerprints on both screens. First try the memory test, then the CPU trial. Revoke the grant or use **Stop all** when finished. [Desktop instructions](../desktop/README.md) cover network selection and permissions.
+Open **Settings** on the PC, keep only trusted local networks selected and click **Apply**. Selecting a network enables discovery and sharing. Follow the [desktop demo](../GUIDE.md#desktop-demo) to pair from the Mac, verify fingerprints and test a 1 MiB transfer. Choose **Stop** to release the grant. [Desktop instructions](../desktop/README.md) cover saved trust and revocation.
 
-The PC can serve bounded RAM blocks and the synthetic CPU workload. Ramo 0.37 and later can also run [DeepSeek layers on a supported AMD GPU](../linux-vulkan/README.md). Install the Debian package to upgrade an older desktop image. Qwen still requires two Apple silicon Macs. Never count 8 GB of VRAM as 8 GB of extra system RAM.
+The PC can serve bounded RAM blocks and the synthetic CPU workload. Ramo 0.37 and later can also run [DeepSeek layers on a supported AMD GPU](../linux-vulkan/README.md). Install the Debian package to upgrade an older desktop image. The built-in Qwen3 8-bit model runs on one or two Apple silicon Macs. Never count 8 GB of VRAM as 8 GB of extra system RAM.
 
 ## Check storage after installing
 

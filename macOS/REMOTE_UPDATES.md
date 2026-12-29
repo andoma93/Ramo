@@ -5,8 +5,8 @@ Install **Ramo 0.31.0 or later on both Macs** before the first request. Use **Ch
 ## Set up the two Macs
 
 1. [Pair the Macs](../sdk/README.md#use-one-computer-identity) and compare both full fingerprints in **Fingerprint & devices**. On the provider, verify that the requester appears as a **Trusted computer**. **Allow once** and limited access do not qualify. Review the scope before choosing **Trust…** because trust also covers other supported workloads.
-2. On the provider, turn on **Offer memory**. Open **Ramo → Settings… → Trusted computers** and enable **Allow signed updates and relaunch**. This switch is off by default. It persists across launches and applies to all trusted computers on enabled networks.
-3. On the requester, enable **Browse nearby** and **Fingerprint & devices → SDK & benchmarks**. Programs running under your account can then use the paired computer identity. The requester can leave **Offer memory** off.
+2. On the provider, select the trusted network under **Settings → Networks**. Open **Ramo → Settings… → Trusted computers** and enable **Allow signed updates and relaunch**. This switch is off by default. It persists across launches and applies to all trusted computers on enabled networks.
+3. On the requester, select the same network and enable **Settings → Fingerprint & devices → SDK & benchmarks**. Programs running under your account can then use the paired computer identity. On 0.38 and later, [discovery and sharing](../RESOURCES.md#saved-network-settings) run together on selected networks.
 
 Update requests work independently of memory grants, diagnostics and cluster models. To stop remote update requests for everyone, turn off the provider switch. To remove one computer's broader access, choose **Revoke trust** in **Fingerprint & devices**.
 

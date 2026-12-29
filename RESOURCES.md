@@ -7,7 +7,7 @@ Use matching Ramo 0.39.0 builds. Each computer can coordinate its own requests a
 1. On each computer, open **Settings** and check **Networks**. Select only links you trust. On Linux and Windows, choose **Apply**.
 2. [Pair the computers and verify trust in both directions](#grant-and-revoke-access). To rename this computer, click the pencil next to its name on macOS or **Rename this computer…** on Linux and Windows. Choose 1–32 printable characters. Trusted peers see the new name after the next status refresh. Public discovery uses a temporary alias.
 3. Choose **New cluster**, name the group and select up to eight trusted computers. Saving makes the group active. Each coordinator keeps up to 16 groups locally. Offline members stay in the group. With no group selected, automatic routing can use all trusted computers.
-4. To check the connection, expand the member list and choose **Borrow 1 MiB** on macOS. On Linux and Windows, enter a test amount and choose **Borrow from cluster**. **Stop** releases a session. You can skip this test and start a [cluster model](CLUSTER_MODELS.md) directly.
+4. To check the connection, expand the member list and choose **Borrow 1 MiB** on macOS. Click **Test memory** on the active session to write, read and verify the bytes. On Linux and Windows, enter a test amount and choose **Borrow from cluster**. **Stop** releases a session. You can skip this test and start a [cluster model](CLUSTER_MODELS.md) directly.
 
 A memory test can use several providers. A model request currently uses the requesting Mac and one compatible provider. Each side must enable the model separately. Removing a member changes routing and keeps its trust. Revoke trust on the provider to withdraw permission.
 
