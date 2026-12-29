@@ -63,6 +63,8 @@ type agent struct {
 	browse, offer   bool
 	limit           int
 	notice, worker  string
+	vulkan          string // Fixed sibling of the Linux desktop agent, empty on all other platforms.
+	vulkanStatus    string
 	expert          string // Fixed nested app in the desktop bundle. Empty for SDK processes.
 	in              *session
 	out             []*session
@@ -81,6 +83,7 @@ type session struct {
 	wholeFailure    byte // Provider sets this just before cancelling the grant.
 	wholeMismatchAt wholePosition
 	catalogApproved bool
+	vulkan          bool // Provider only. Immutable for the entire lease.
 	profileSent     bool
 	timing          cpuTiming
 	sessionView
@@ -200,6 +203,7 @@ func (a *agent) snapshot() screen {
 	v.ConfigID = a.configID
 	if a.caller == "desktop" {
 		v.ClusterModels = a.catalog.view()
+		v.Vulkan = a.vulkanStatus
 		v.OpenCode = a.openCodeViewLocked()
 		if a.generation != nil {
 			g := *a.generation
@@ -590,7 +594,8 @@ func main() {
 	if a.me.path == "" {
 		a.caller = "temporary"
 	}
-	a.catalog = newClusterCache(a.me, a.changed)
+	a.catalog = newDesktopCache(a.me, a.changed, runtime.GOOS == "linux")
+	a.initVulkan(path)
 	a.sdkEnabled = a.sdkAllowed()
 	a.diagnosticsEnabled = a.diagnosticsAllowed()
 	a.remoteUpdateCapable = runtime.GOOS == "darwin"

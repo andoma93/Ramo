@@ -107,7 +107,18 @@ func (e *engine) largeStep(input []byte, expected int) ([]byte, error) {
 }
 
 func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16) (*engine, error) {
-	if !validExpertHelper(a.expert) || !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && skip != 0 {
+	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && skip != 0 {
+		return nil, errWorkload
+	}
+	vulkan := a.vulkan != ""
+	if vulkan {
+		a.mu.Lock()
+		ready := a.vulkanReadyLocked()
+		a.mu.Unlock()
+		if !ready || m != largeModels[vulkanModelCode] || first != vulkanSplit || end != m.layers {
+			return nil, errWorkload
+		}
+	} else if !validExpertHelper(a.expert) {
 		return nil, errWorkload
 	}
 	store, ok := a.catalog.store.(largeStore)
@@ -118,8 +129,19 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		return nil, err
 	}
 	process, stop := context.WithCancel(ctx)
-	cmd := exec.CommandContext(process, a.expert, "--large-stage")
-	cmd.Dir, cmd.Env = "/", []string{}
+	var cmd *exec.Cmd
+	pressureOK := wholeNormalPressure
+	footprintOf := wholeFootprint
+	if vulkan {
+		cmd = vulkanCommand(process, a.vulkan, "--large-stage")
+		// Linux's available-memory estimate also observes cgroup limits.
+		// Resident host memory and device-local VRAM are separate budgets.
+		pressureOK = func() bool { return !hardware.Pressure() }
+		footprintOf = func(child *os.Process) uint64 { return uint64(max(0, workerRSS(child))) }
+	} else {
+		cmd = exec.CommandContext(process, a.expert, "--large-stage")
+		cmd.Dir, cmd.Env = "/", []string{}
+	}
 	for _, asset := range (modelShape{id: m.id}).asset().Files {
 		if !strings.HasSuffix(asset.Name, ".safetensors") {
 			continue
@@ -133,7 +155,7 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
 	reserve := wholeReserveMiB(a.hardware.TotalMiB)
-	if !wholeNormalPressure() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
+	if !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
 		stop()
 		return nil, errWholeCapacity
 	}
@@ -149,8 +171,8 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 			case <-process.Done():
 				return
 			case <-ticker.C:
-				footprint := wholeFootprint(e.process)
-				if footprint == 0 || footprint > largeBudgetMiB*MiB || !wholeNormalPressure() || hardware.AvailableMiB() < reserve || !a.catalog.allowed(m.id) {
+				footprint := footprintOf(e.process)
+				if footprint == 0 || footprint > largeBudgetMiB*MiB || !pressureOK() || hardware.AvailableMiB() < reserve || !a.catalog.allowed(m.id) {
 					stop()
 					return
 				}
@@ -175,12 +197,15 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 	switch body[22] {
 	case 0:
 		status, _ := a.catalog.prepare(s.ctx, m.id)
+		if status == 2 && s.vulkan {
+			status = vulkanReadyStatus
+		}
 		return []byte{1, status}, nil
 	case 1:
 		// Reap the empty bank before loading any stage. This also invalidates the
 		// old worker's exit callback. Revoking the grant still cancels both.
 		a.mu.Lock()
-		if !a.authorizedLocked(s) || s.compute == nil || !a.canReserveLocked(largeBudgetMiB, "catalog") {
+		if !a.authorizedLocked(s) || (s.compute == nil && !s.pendingVulkan()) || !a.canReserveLocked(largeBudgetMiB, "catalog") {
 			a.mu.Unlock()
 			return nil, errUnavailable
 		}
@@ -188,11 +213,13 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 		s.compute = nil
 		s.WorkerRSSBytes = 0
 		a.mu.Unlock()
-		old.cancel()
-		select {
-		case <-old.done:
-		case <-time.After(5 * time.Second):
-			return nil, errUnavailable
+		if old != nil {
+			old.cancel()
+			select {
+			case <-old.done:
+			case <-time.After(5 * time.Second):
+				return nil, errUnavailable
+			}
 		}
 		e, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]))
 		if err != nil {
@@ -207,7 +234,7 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 		s.compute = e
 		go func() {
 			<-e.done
-			a.end(s, "Model session stopped. Check available memory on both Macs.")
+			a.end(s, "Model session stopped. Check available memory on both computers.")
 		}()
 		return []byte{1}, nil
 	case 2:

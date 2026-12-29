@@ -129,14 +129,20 @@ func (b *openCodeBridge) models() ([]string, bool) {
 // Discovery can suggest a single destination, never prove trust. The
 // generation path authenticates the peer against the owner's trusted pins
 // and verifies reciprocal approval before any prompt processing.
-func (a *agent) openCodePeerLocked() string {
+func (a *agent) openCodePeerLocked(model string) string {
 	peer := ""
 	for id, c := range a.candidates {
-		if c == nil || !c.Compatible || c.OS != "macOS" || len(a.routesLocked(command{Peer: id})) == 0 {
+		if c == nil || !c.Compatible || len(a.routesLocked(command{Peer: id})) == 0 {
+			continue
+		}
+		minMinor := 34
+		if c.OS == "Linux" && model == largeModels[vulkanModelCode].id {
+			minMinor = 37
+		} else if c.OS != "macOS" {
 			continue
 		}
 		var major, minor, patch int
-		if n, _ := fmt.Sscanf(c.AppVersion, "%d.%d.%d", &major, &minor, &patch); n != 3 || major == 0 && minor < 34 {
+		if n, _ := fmt.Sscanf(c.AppVersion, "%d.%d.%d", &major, &minor, &patch); n != 3 || major == 0 && minor < minMinor {
 			continue
 		}
 		if peer != "" {
@@ -160,8 +166,11 @@ func (b *openCodeBridge) start(ctx context.Context, model, prompt string, j *ope
 	if model != largeModels[3].id && model != largeModels[4].id || !a.catalog.allowed(model) {
 		return nil, 404, "Enable this model in Ramo first."
 	}
-	peer := a.openCodePeerLocked()
+	peer := a.openCodePeerLocked(model)
 	if peer == "" {
+		if model == largeModels[vulkanModelCode].id {
+			return nil, 503, "Make exactly one Mac or Linux Vulkan provider available for DeepSeek."
+		}
 		return nil, 503, "Make exactly one Mac with Ramo 0.34 or later available on the selected networks."
 	}
 	j.allowed = func() bool {

@@ -39,22 +39,34 @@ type clusterCache struct {
 	mu                  sync.Mutex
 	slots               map[string]*modelSlot
 	store               clusterStore
+	vulkanOnly          bool
 	identityPath, owner string
 	changed             func()
 }
 
 func (c *clusterCache) permission(id string) string { return c.identityPath + ".cluster-" + id }
 func (c *clusterCache) marker(s *modelSlot) string {
-	return "cluster-model-v1 " + c.owner + " " + s.ID + " " + s.revision
+	prefix := "cluster-model-v1 "
+	if c.vulkanOnly {
+		// A prior generic model approval never enables a new GPU backend.
+		prefix = "cluster-model-vulkan-v1 "
+	}
+	return prefix + c.owner + " " + s.ID + " " + s.revision
 }
 func newClusterCache(me *identity, changed func()) *clusterCache {
+	return newDesktopCache(me, changed, false)
+}
+func newDesktopCache(me *identity, changed func(), vulkanOnly bool) *clusterCache {
 	if me.path == "" {
 		return nil
 	}
 	store := modelstore.New(filepath.Join(filepath.Dir(me.path), "ClusterModels"))
 	c := &clusterCache{owner: me.fingerprint, identityPath: me.path, slots: map[string]*modelSlot{}, changed: changed,
-		store: store}
+		store: store, vulkanOnly: vulkanOnly}
 	for _, m := range modelstore.Catalog() {
+		if vulkanOnly && m.ID != largeModels[vulkanModelCode].id {
+			continue
+		}
 		s := &modelSlot{clusterModel: clusterModel{ID: m.ID, State: "idle"}, revision: m.Revision}
 		for _, f := range m.Files {
 			s.Bytes += f.Size
@@ -216,6 +228,9 @@ func (c *clusterCache) change(cmd command) bool {
 			return false
 		}
 		enable := *cmd.ModelEnabled
+		if enable && c.vulkanOnly && !cmd.Gpu {
+			return false
+		}
 		if cmd.Op == "enableAndPrepare" && (!enable || s.Enabled || s.cancel != nil) {
 			return false
 		}
@@ -277,6 +292,10 @@ func (a *agent) changeCatalogLocked(cmd command) {
 	}
 	disabling := cmd.Op == "setClusterModel" && cmd.ModelEnabled != nil && !*cmd.ModelEnabled
 	if !disabling && cmd.Op != "cancelClusterModel" && !a.settingsReadyLocked() {
+		return
+	}
+	if a.catalog.vulkanOnly && cmd.ModelEnabled != nil && *cmd.ModelEnabled && (a.vulkanStatus != "ready" || !validVulkanHelper(a.vulkan)) {
+		a.notice = "DeepSeek requires a supported AMD GPU and a successful Vulkan check."
 		return
 	}
 	ok := a.catalog.change(cmd)

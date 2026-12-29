@@ -48,7 +48,7 @@ with tarfile.open(sys.argv[1]) as archive:
     archive.extractall("root/opt", filter="data")
 PY
 mv root/opt/Ramo root/opt/ramo
-for f in Ramo _internal/ramo-agent _internal/ramo-worker; do
+for f in Ramo _internal/ramo-agent _internal/ramo-worker _internal/ramo-vulkan; do
     test -x "root/opt/ramo/$f"
     file "root/opt/ramo/$f" | grep -q 'ELF 64-bit.*x86-64'
 done

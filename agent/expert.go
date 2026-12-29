@@ -287,6 +287,9 @@ func (a *agent) planQueuedExpert(s *session, body []byte, ahead bool) (expertBan
 	if s.Workload == "catalog" && (!s.Trusted || !s.Unlimited || s == a.in && (!s.catalogApproved || !a.authorizedLocked(s))) {
 		return expertBank{}, 0, errWorkload
 	}
+	if s.vulkan && (s != a.in || !s.validVulkanOperation(body)) {
+		return expertBank{}, 0, errWorkload
+	}
 	if len(body) > 0 && body[0] == wholeOp && (s.Mib != wholeBudgetMiB ||
 		!a.catalog.allowed(qwenModel) || (s != a.in && (a.caller != "sdk" || a.sdkLinks == nil))) {
 		return expertBank{}, 0, errWorkload

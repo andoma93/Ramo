@@ -1,0 +1,227 @@
+#include "stage.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <numeric>
+#include <stdexcept>
+#include <utility>
+
+namespace ramo {
+namespace {
+constexpr int layers = 27, width = 2048, vocab = 102400;
+constexpr int heads = 16, head = 128, rotary = 64, latent = 512;
+constexpr int experts = 64, top = 6, inner = 1408;
+static_assert(heads * head == width);
+
+void check(bool valid) {
+    if (!valid) throw std::runtime_error("Invalid DeepSeek stage data.");
+}
+
+// GPU products accumulate in float. Match the BF16 boundaries of the Mac
+// worker, including round-to-nearest-even, without requiring BF16 hardware.
+float bf16(float x) {
+    uint32_t bits = std::bit_cast<uint32_t>(x);
+    bits += 0x7fffU + ((bits >> 16) & 1U);
+    check(std::isfinite(x) && (bits & 0x7f800000U) != 0x7f800000U);
+    return std::bit_cast<float>(bits & 0xffff0000U);
+}
+
+void roundRow(Vec& x, int length) {
+    check(x.size() == size_t(length));
+    for (float& value : x) value = bf16(value);
+}
+
+template<int count>
+float dot(const float* a, const float* b) {
+    // Independent partial sums keep long attention rows vectorizable.
+    static_assert(count % 8 == 0);
+    float lanes[8]{};
+    for (int i = 0; i < count; i += 8) {
+        for (int j = 0; j < 8; ++j) lanes[j] += a[i+j] * b[i+j];
+    }
+    return std::accumulate(lanes, lanes + 8, 0.f);
+}
+
+void softmax(Vec& x) {
+    const float maximum = *std::max_element(x.begin(), x.end());
+    float total = 0;
+    for (float& v : x) {
+        v = std::exp(v - maximum);
+        total += v;
+    }
+    check(std::isfinite(total) && total > 0);
+    for (float& v : x) v /= total;
+}
+
+// The pinned YaRN schedule uses a 40x interpolation and a linear correction
+// over pairs 10..23. The 64 rotated key components are shared by all heads.
+struct Rotation {
+    float cosine[rotary / 2], sine[rotary / 2];
+
+    explicit Rotation(int position) {
+        for (int i = 0; i < rotary / 2; ++i) {
+            float ramp = std::clamp((i - 10.f) / 13.f, 0.f, 1.f);
+            float angle = position * (1.f - ramp + ramp / 40.f) / std::pow(10000.f, i / 32.f);
+            cosine[i] = std::cos(angle);
+            sine[i] = std::sin(angle);
+        }
+    }
+
+    void apply(float* row) const {
+        for (int i = 0; i < rotary / 2; ++i) {
+            float a = row[2*i], b = row[2*i+1];
+            row[2*i] = bf16(a * cosine[i] - b * sine[i]);
+            row[2*i+1] = bf16(b * cosine[i] + a * sine[i]);
+        }
+    }
+};
+
+struct KV {
+    std::array<float, rotary> rotated;
+    std::array<float, width> keys, values;
+};
+} // namespace
+
+struct Stage::Impl {
+    Weights& weights;
+    const int first, capacity, skip;
+    int position = 0;
+    bool failed = false;
+    std::array<std::vector<KV>, layers> history;
+
+    Impl(Weights& w, int firstLayer, int limit, int skipped)
+        : weights(w), first(firstLayer), capacity(limit), skip(skipped) {
+        check(first >= 1 && first < layers && capacity >= 1 && capacity <= 512 &&
+              skip >= 0 && skip < capacity);
+        for (int i = first; i < layers; ++i) history[i].reserve(capacity);
+    }
+
+    Vec linear(const std::string& name, int rows, const Vec& x) {
+        auto y = weights.linear(name + ".weight", rows, x);
+        roundRow(y, rows);
+        return y;
+    }
+
+    Vec norm(Vec x, const std::string& name) {
+        auto gain = weights.vector(name + ".weight", int(x.size()));
+        check(gain.size() == x.size());
+        check(x.size() == width || x.size() == latent);
+        float square = x.size() == width ? dot<width>(x.data(), x.data())
+                                         : dot<latent>(x.data(), x.data());
+        check(std::isfinite(square));
+        float inv = 1.f / std::sqrt(square / float(x.size()) + 1e-6f);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = bf16(bf16(x[i] * inv) * gain[i]);
+        return x;
+    }
+
+    Vec attention(const Vec& x, int layer, const std::string& base,
+                  const Rotation& rotation, bool cacheOnly) {
+        auto& cache = history[layer];
+        auto& row = cache.emplace_back();
+        auto a = linear(base + "kv_a_proj_with_mqa", latent + rotary, x);
+        std::copy_n(a.data() + latent, rotary, row.rotated.data());
+        rotation.apply(row.rotated.data());
+        a.resize(latent);
+        auto b = linear(base + "kv_b_proj", 2*width, norm(std::move(a), base + "kv_a_layernorm"));
+        for (int h = 0; h < heads; ++h) {
+            std::copy_n(b.data() + 2*h*head, head, row.keys.data() + h*head);
+            std::copy_n(b.data() + (2*h+1)*head, head, row.values.data() + h*head);
+        }
+        // Earlier prompt positions only need the last layer's keys and values.
+        if (cacheOnly) return {};
+
+        constexpr int qwidth = head + rotary;
+        auto q = linear(base + "q_proj", heads*qwidth, x);
+        const double mscale = 1.0 + 0.0707 * std::log(40.0);
+        const float scale = float(mscale * mscale / std::sqrt(double(qwidth)));
+        Vec attended(width), scores(cache.size());
+        for (int h = 0; h < heads; ++h) {
+            auto* query = q.data() + h*qwidth;
+            rotation.apply(query + head);
+            for (size_t t = 0; t < cache.size(); ++t) {
+                float plain = dot<head>(query, cache[t].keys.data() + h*head);
+                float spun = dot<rotary>(query + head, cache[t].rotated.data());
+                scores[t] = (plain + spun) * scale;
+                check(std::isfinite(scores[t]));
+            }
+            softmax(scores);
+            auto* output = attended.data() + h*head;
+            for (size_t t = 0; t < cache.size(); ++t) {
+                const auto* values = cache[t].values.data() + h*head;
+                for (int j = 0; j < head; ++j) output[j] += scores[t] * values[j];
+            }
+        }
+        roundRow(attended, width);
+        return linear(base + "o_proj", width, attended);
+    }
+
+    Vec glu(const Vec& x, const std::string& base, int size) {
+        auto gate = linear(base + "gate_proj", size, x);
+        auto up = linear(base + "up_proj", size, x);
+        for (int i = 0; i < size; ++i) {
+            float sigmoid = bf16(1.f / (1.f + std::exp(-gate[i])));
+            gate[i] = bf16(bf16(gate[i] * sigmoid) * up[i]);
+        }
+        return linear(base + "down_proj", width, gate);
+    }
+
+    Vec mixture(const Vec& x, int layer, const std::string& base) {
+        auto p = linear(base + "gate", experts, x);
+        softmax(p);
+        roundRow(p, experts);
+        std::vector<int> ids(experts);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::partial_sort(ids.begin(), ids.begin() + top, ids.end(), [&](int a, int b) {
+            return p[a] > p[b] || (p[a] == p[b] && a < b);
+        });
+        ids.resize(top);
+        // The shared branch can run while the SSD serves routed cache misses.
+        weights.prepare(layer, ids);
+        auto shared = glu(x, base + "shared_experts.", 2*inner);
+        Vec mixed(width);
+        for (const int id : ids) {
+            auto out = glu(x, base + "experts." + std::to_string(id) + ".", inner);
+            // DeepSeek V2 Lite preserves the original top-six probabilities.
+            for (int i = 0; i < width; ++i) mixed[i] = bf16(mixed[i] + bf16(out[i] * p[id]));
+        }
+        for (int i = 0; i < width; ++i) mixed[i] = bf16(mixed[i] + shared[i]);
+        return mixed;
+    }
+
+    uint32_t step(const Vec& input) {
+        check(!failed && position < capacity && input.size() == width);
+        // A failed read or kernel can leave a partially appended session.
+        // Never allow its KV rows to be reused in another forward pass.
+        failed = true;
+        Vec x = input;
+        roundRow(x, width);
+        const Rotation rotation(position);
+        const bool promptOnly = position < skip;
+        for (int layer = first; layer < layers; ++layer) {
+            auto base = "model.layers." + std::to_string(layer) + ".";
+            bool cacheOnly = promptOnly && layer == layers - 1;
+            auto attn = attention(norm(x, base + "input_layernorm"), layer,
+                                  base + "self_attn.", rotation, cacheOnly);
+            if (cacheOnly) break;
+            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
+            auto delta = mixture(norm(x, base + "post_attention_layernorm"), layer, base + "mlp.");
+            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
+        }
+        uint32_t token = UINT32_MAX;
+        if (!promptOnly) {
+            auto logits = linear("lm_head", vocab, norm(std::move(x), "model.norm"));
+            token = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        }
+        ++position;
+        failed = false;
+        return token;
+    }
+};
+
+Stage::Stage(Weights& weights, int firstLayer, int capacity, int skip)
+    : impl(std::make_unique<Impl>(weights, firstLayer, capacity, skip)) {}
+Stage::~Stage() = default;
+uint32_t Stage::step(const Vec& x) { return impl->step(x); }
+} // namespace ramo

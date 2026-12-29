@@ -1,0 +1,175 @@
+#include "stage.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+using ramo::Stage;
+using ramo::Vec;
+
+void expect(bool pass) {
+    if (!pass) throw std::logic_error("Unexpected DeepSeek stage result.");
+}
+
+template<class F> void reject(F attempt) {
+    try { attempt(); }
+    catch (const std::runtime_error&) { return; }
+    throw std::logic_error("Invalid stage state was accepted.");
+}
+
+// Use full projection shapes but produce sparse outputs. This exercises the
+// numerical code and the weight-store contract without a model or a GPU.
+struct Fixture : ramo::Weights {
+    enum class Mode { Route, Attention, Short, Nan, Overflow, FailLoad };
+    Mode mode = Mode::Route;
+    int rowsSeen = 0, queries = 0, predictions = 0, routed = 0, shared = 0;
+    std::vector<int> scheduled;
+    Vec context;
+
+    Vec vector(const std::string& name, int length) override {
+        expect(name == "model.norm.weight" || name.ends_with("_layernorm.weight"));
+        expect(length == (name.ends_with("kv_a_layernorm.weight") ? 512 : 2048));
+        return Vec(length, 1.f);
+    }
+
+    void prepare(int layer, const std::vector<int>& ids) override {
+        expect(layer >= 1 && layer <= 26);
+        if (mode == Mode::FailLoad) throw std::runtime_error("Simulated read failure.");
+        if (mode == Mode::Route) expect(ids == std::vector<int>({0, 1, 2, 3, 4, 5}));
+        else expect(ids == std::vector<int>({63, 62, 61, 60, 59, 58}));
+        scheduled.push_back(layer);
+    }
+
+    Vec linear(const std::string& name, int rows, const Vec& x) override {
+        Vec y(rows);
+        expect(name.ends_with(".weight"));
+        if (name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")) {
+            expect(rows == 576 && x.size() == 2048);
+            ++rowsSeen;
+            if (mode == Mode::Short) y.pop_back();
+            if (mode == Mode::Nan) y.back() = std::numeric_limits<float>::quiet_NaN();
+            if (mode == Mode::Overflow) y[0] = std::numeric_limits<float>::max();
+            if (mode == Mode::Attention && x[0] != 0.f) {
+                std::fill_n(y.begin(), 512, 1.f);
+                y[512 + 30] = 8.f;
+            }
+        } else if (name.ends_with(".self_attn.kv_b_proj.weight")) {
+            expect(rows == 4096 && x.size() == 512);
+            if (mode == Mode::Attention && x[0] != 0.f) {
+                y[256 + 10] = 5.f;
+                for (int h = 0; h < 16; ++h) y[h*256 + 128] = 1.f;
+                y.back() = -3.f;
+            }
+        } else if (name.ends_with(".self_attn.q_proj.weight")) {
+            expect(rows == 3072 && x.size() == 2048);
+            ++queries;
+            y[158] = y[15*192 + 159] = 8.f;
+            y[192 + 10] = 7.f;
+        } else if (name.ends_with(".self_attn.o_proj.weight")) {
+            expect(rows == 2048 && x.size() == 2048);
+            context = x;
+        } else if (name.ends_with(".mlp.gate.weight")) {
+            expect(rows == 64 && x.size() == 2048);
+            if (mode != Mode::Route)
+                for (int i = 0; i < rows; ++i) y[i] = float(i);
+        } else if (name == "lm_head.weight") {
+            expect(rows == 102400 && x.size() == 2048);
+            ++predictions;
+            if (mode == Mode::Route) {
+                // Six experts weighted by 1/64, plus the shared branch.
+                // RMSNorm of ones with x[4] = 7 and x[9] = 3.
+                expect(x[0] == 0.98828125f && x[4] == 6.90625f && x[9] == 2.953125f);
+            }
+            // Tied after BF16 rounding. Greedy takes the first maximum.
+            y[42] = 1.f;
+            y.back() = 1.00390625f;
+        } else {
+            expect(!scheduled.empty());
+            const bool isShared = name.find(".shared_experts.") != std::string::npos;
+            const size_t inner = isShared ? 2816 : 1408;
+            auto prefix = "model.layers." + std::to_string(scheduled.back()) + ".mlp.";
+            int id = mode == Mode::Route ? routed % 6 : 63 - routed % 6;
+            prefix += isShared ? "shared_experts." : "experts." + std::to_string(id) + ".";
+            if (name == prefix + "down_proj.weight") {
+                expect(rows == 2048 && x.size() == inner && x[0] == 1.4609375f);
+                if (isShared) {
+                    expect(shared == int(scheduled.size()) - 1);
+                    ++shared;
+                    y[9] = 2.f;
+                } else {
+                    expect(shared == int(scheduled.size()));
+                    ++routed;
+                    y[4] = 64.f;
+                }
+            } else {
+                expect(x.size() == 2048 && size_t(rows) == inner);
+                expect(name == prefix + "gate_proj.weight" || name == prefix + "up_proj.weight");
+                y[0] = name == prefix + "gate_proj.weight" ? 1.f : 2.f;
+            }
+        }
+        return y;
+    }
+};
+
+void routing() {
+    Fixture weights;
+    Stage stage(weights, 26, 1, 0);
+    expect(stage.step(Vec(2048, 1.f)) == 42);
+    expect(weights.shared == 1 && weights.routed == 6);
+    reject([&] { stage.step(Vec(2048)); });
+}
+
+void attention(int count, float first, float second, float last) {
+    Fixture weights;
+    weights.mode = Fixture::Mode::Attention;
+    Stage stage(weights, 26, count, count-1);
+    // Only the first position writes a nonzero key and value. The final
+    // query rotates pair 15, in the YaRN correction interval, on heads 0
+    // and 15. Head 1 uses the unrotated key, and head 2 attends uniformly.
+    expect(stage.step(Vec(2048, 1.f)) == UINT32_MAX);
+    for (int i = 1; i < count-1; ++i) expect(stage.step(Vec(2048)) == UINT32_MAX);
+    expect(weights.queries == 0 && weights.scheduled.empty() && weights.predictions == 0);
+    expect(stage.step(Vec(2048)) == 42);
+    expect(weights.rowsSeen == count && weights.queries == 1 && weights.predictions == 1);
+    expect(weights.context.at(0) == first && weights.context.at(128) == second &&
+           weights.context.at(256) == 1.f / count && weights.context.at(2047) == last);
+}
+
+void guards() {
+    Fixture weights;
+    reject([&] { Stage stage(weights, 0, 1, 0); });
+    reject([&] { Stage stage(weights, 27, 1, 0); });
+    reject([&] { Stage stage(weights, 1, 0, 0); });
+    reject([&] { Stage stage(weights, 1, 513, 0); });
+    reject([&] { Stage stage(weights, 1, 1, -1); });
+    reject([&] { Stage stage(weights, 1, 2, 2); });
+    Stage stage(weights, 26, 1, 0);
+    reject([&] { stage.step(Vec(2047)); });
+    reject([&] { stage.step(Vec(2048, std::numeric_limits<float>::infinity())); });
+    expect(weights.rowsSeen == 0);
+    for (auto mode : {Fixture::Mode::Short, Fixture::Mode::Nan, Fixture::Mode::Overflow,
+                      Fixture::Mode::FailLoad}) {
+        weights.mode = mode;
+        Stage broken(weights, 26, 2, 0);
+        reject([&] { broken.step(Vec(2048)); });
+        weights.mode = Fixture::Mode::Route;
+        reject([&] { broken.step(Vec(2048, 1.f)); });
+    }
+}
+} // namespace
+
+int main() {
+    routing();
+    // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
+    attention(4, 1.f, 0.94921875f, -0.65234375f);
+    attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);
+    Fixture weights;
+    weights.mode = Fixture::Mode::Attention;
+    Stage suffix(weights, 25, 2, 1);
+    expect(suffix.step(Vec(2048)) == UINT32_MAX && suffix.step(Vec(2048)) == 42);
+    expect(weights.scheduled == std::vector<int>({25, 25, 26}));
+    guards();
+    std::cout << "DeepSeek suffix, routing, prompt KV, YaRN and bounds passed\n";
+}

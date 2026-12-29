@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.36.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.37.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.36.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.37.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -263,19 +263,19 @@ The fixed 24-byte body contains operation 13, model 1, the 20-byte revision, one
 
 Each success begins with byte 1. Phase 0 has no payload. Each group returns four unsigned 64-bit values (first token and elapsed nanoseconds, logical KV bytes and peak bytes), followed by 128 unsigned 32-bit token IDs in lane order. Phase 4 returns seven unsigned 64-bit values (verification, setup and shutdown nanoseconds, reserve, initial and minimum headroom in MiB, peak observed bytes). All integers use big-endian encoding. Any missing reply, mismatched output, interrupted session or invalid frame invalidates the run.
 
-### Streamed two-Mac generation
+### Streamed generation across two computers
 
-Operation 14 uses a 2,048 MiB trusted catalog grant. The desktop creates an isolated outbound client with its current identity and a snapshot of explicitly trusted providers. This client has no SDK listener. Discovery provides candidate routes. TLS verifies that the peer is in the snapshot and trusts the requester. Each Mac must separately enable the pinned model. No grant, model or trust settings carry over from another staged operation.
+Operation 14 uses a 2,048 MiB trusted catalog grant. The desktop creates an isolated outbound client with its current identity and a snapshot of explicitly trusted providers. This client has no SDK listener. Discovery provides candidate routes. TLS verifies that the peer is in the snapshot and trusts the requester. Each computer must separately enable the pinned model. No grant, model or trust settings carry over from another staged operation.
 
 The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 for DeepSeek V2 Lite Chat BF16), the 20-byte revision from the embedded manifest, one phase byte, one split byte and a big-endian unsigned 16-bit field. The response starts with byte 1.
 
 | Phase | Split | Field | Request payload | Success payload |
 | --- | --- | --- | --- | --- |
-| 0, prepare | 0 | 0 | Empty | One status byte, 0 failed, 1 preparing, 2 ready |
+| 0, prepare | 0 | 0 | Empty | One status byte, 0 failed, 1 preparing, 2 Metal ready, 3 Linux Vulkan ready |
 | 1, open | First remote layer, strictly inside the model | Number of initial rows that require no prediction, 0–447 | Empty | Empty |
 | 2, advance | Same as open | Consecutive position from 0, below 512 | 2,048 finite BF16 values, little-endian | Little-endian uint32 token ID or all bits set for a skipped prediction |
 
-The provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.
+On a Mac, the provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.
 
 #### Automatic link selection for operation 14
 
@@ -289,3 +289,7 @@ A second link can overlap two different prompt rows. Both links need 21 timing s
 4. The extra socket closes after P successful replies. Any remaining rows use the primary. An ambiguous attachment, invalid frame, lost active connection or revocation stops the job. No sent activation is retried.
 
 [Protocol tests](multipath_test.go) exercise two TLS listeners on loopback, an instrumented worker pipe, ordering, cancellation, legacy fallback and route selection. They do not measure throughput on physical interfaces.
+
+### Linux Vulkan provider
+
+A Linux x86-64 desktop with [AMD GPU support](../linux-vulkan/README.md) accepts operation 14 only on an unlimited, mutually trusted 2,048 MiB catalog grant. The local user must have granted the GPU-specific opt-in for the pinned DeepSeek BF16 revision. It starts without an empty Metal worker. Phase 0 returns status 3 for verified Vulkan readiness, preserving 0 for failure, 1 for preparation and 2 for Metal. Older requesters reject the new status. Phase 1 requires model 4, split 23 and fewer than 448 prompt-only positions. Phase 2 keeps the original monotonically increasing position, row and token bounds. Other catalog operations remain unavailable on this provider. The helper receives verified descriptors and no peer-supplied paths. Disabling the model ends the grant.

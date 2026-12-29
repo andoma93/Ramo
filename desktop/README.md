@@ -1,8 +1,12 @@
 # Ramo for Linux and Windows
 
-**Developer preview 0.36.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
+**Developer preview 0.37.0.** Use matching builds on both computers. See the [wire protocol](../agent/README.md) for compatibility. Keep each release's executables together. Physical cross-platform validation remains open.
 
 The desktop preview uses a Tk window and two local executables. The window exchanges newline-delimited JSON with its own `ramo-agent` child over private pipes. The agent owns discovery, device identities, pairing, approvals and worker supervision. Storage uses `ramo-worker`. Optional CPU execution uses a dedicated child of the agent. Closing the window ends every session.
+
+## Run DeepSeek on Linux
+
+On Debian 13 amd64, close any old copy and install the [Debian package](../linux-vulkan/README.md#install-on-the-pc). Open **Settings → DeepSeek V2 Lite · AMD GPU** and choose **Set up…**. This optional provider runs the final four layers with a supported AMD Vulkan device. A separate local confirmation allows the pinned model and GPU. **Turn off** ends access and keeps the model files. **Remove files…** deletes the local copy. Enable **Offer memory** with at least 2048 MiB for a trusted Mac. Computers without a supported GPU can still share RAM.
 
 ## Share RAM from this computer
 
@@ -127,6 +131,8 @@ mkdir -p dist
 (cd agent && go build -o ../dist/ramo-agent .)
 cargo build --locked --release --bin ramo-worker
 cp target/release/ramo-worker dist/
+# Optional for local CPU development. Required for Linux releases.
+sh linux-vulkan/build.sh dist
 python3 -B desktop/ramo.py
 ```
 
@@ -142,13 +148,15 @@ python -B desktop/ramo.py
 
 ## Package and verify
 
-Build on each target OS using the two executables already staged in `dist`. Install [PyInstaller](https://pyinstaller.org/en/stable/usage.html) into a Python environment that includes Tk. The build scripts bundle the header mark and platform icon from [brand](../brand/). Windows also embeds the icon in the executable. The build replaces the generated `dist/Ramo` directory. Distribute that directory as a unit. Preserve executable permissions and symbolic links in Linux archives.
+Build on each target OS with the agent and worker staged in `dist`. Linux also requires the [Vulkan build dependencies](../linux-vulkan/README.md#test-and-reproduce). Install [PyInstaller](https://pyinstaller.org/en/stable/usage.html) into a Python environment that includes Tk. The build scripts bundle the header mark and platform icon from [brand](../brand/). Windows also embeds the icon in the executable. The build replaces the generated `dist/Ramo` directory. Distribute that directory as a unit. Preserve executable permissions and symbolic links in Linux archives.
 
 Linux
 
 ```sh
 python3 -m pip install 'pyinstaller>=6.15,<7'
 python3 -B -m unittest discover -s desktop/tests -v
+python3 agent/licenses.py
+sh linux-vulkan/build.sh dist
 sh desktop/build-linux.sh
 xvfb-run -a dist/Ramo/Ramo --ui-smoke
 ```

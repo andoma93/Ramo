@@ -138,7 +138,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		if !validID(p.Id, 32) || !validTerms(p.Mib, p.Seconds) || !p.validWorkload() ||
 			p.Trusted || (p.Unlimited && !p.TrustV1) ||
 			(p.Caller != "" && (!p.TrustV1 || !validCaller(p.Caller))) ||
-			a.in != nil || a.remoteRestartReadyLocked() || (mlxWorkload(p.Workload) && !validExpertHelper(a.expert)) {
+			a.in != nil || a.remoteRestartReadyLocked() || (mlxWorkload(p.Workload) && !a.supportsExpertsLocked(p.Workload, p.Mib)) {
 			a.mu.Unlock()
 			send(c, packet{Op: "busy"})
 			return
@@ -150,6 +150,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		s.wire = p.Id
 		s.State = "pending"
 		if s.Workload == "catalog" {
+			s.vulkan = a.vulkan != ""
 			s.catalogApproved = s.Caller == "sdk" && s.wireTrust && s.RequestedUnlimited && a.catalog.allowed("") && a.trustsLocked(pin)
 		}
 		approval, automatic := a.savedApprovalLocked(s)
@@ -220,7 +221,7 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		}
 	case "probe", "probe4", "data":
 		s := a.in
-		if !a.live(s) || !s.allowsLink(link) || s.State != "active" || (s.worker == nil && s.compute == nil) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
+		if !a.live(s) || !s.allowsLink(link) || s.State != "active" || (s.worker == nil && s.compute == nil && !s.pendingVulkan()) || p.Id != s.wire || s.Fingerprint != pin || s.attached {
 			a.mu.Unlock()
 			return
 		}
@@ -489,6 +490,13 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 			s.deadline = time.Time{}
 		} else {
 			s.deadline = time.Now().Add(time.Duration(s.Seconds) * time.Second)
+		}
+		if s.vulkan {
+			if !s.pendingVulkan() || !a.vulkanReadyLocked() {
+				return false
+			}
+			a.providerReadyLocked(s)
+			return true
 		}
 		if mlxWorkload(s.Workload) {
 			// Keep reading the control channel during MLX and Metal startup.

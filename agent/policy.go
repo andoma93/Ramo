@@ -102,8 +102,8 @@ func (a *agent) approveLocked(s *session, c command, automatic bool) {
 		a.notice = "Choose limits within the request and your local quota."
 		return
 	}
-	if mlxWorkload(s.Workload) && !validExpertHelper(a.expert) {
-		a.notice = "The bundled expert worker is unavailable. Use the complete Ramo app on Apple silicon with macOS 15 or later."
+	if mlxWorkload(s.Workload) && !a.supportsExpertsLocked(s.Workload, s.Mib) {
+		a.notice = "The model worker is unavailable. Check the installed app, model permission and GPU support."
 		return
 	}
 	rule := ruleFor(c, s.controlLink)

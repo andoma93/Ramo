@@ -1,12 +1,12 @@
 # Running the paired Qwen benchmark
 
-**Ramo 0.36.0 uses saved computer trust for every paired run.** This includes computers you already trust when you upgrade. Once the provider is set up, a trusted requester can run either public order repeatedly, including after a restart. No one needs to open the benchmark panel on the provider.
+**Ramo 0.37.0 uses saved computer trust for every paired run.** This includes computers you already trust when you upgrade. Once the provider is set up, a trusted requester can run either public order repeatedly, including after a restart. No one needs to open the benchmark panel on the provider.
 
 The provider needs Ramo on Apple silicon, the verified model and enough free memory. Start the test from the matching development runner on the requester. The public SDK release does not include that runner. For a test with the app alone, use the [offline benchmark](QWEN_BENCHMARK.md).
 
 ## Set up the two Macs
 
-1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.36.0 and select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
+1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.37.0 and select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
 2. On the provider, open **Fingerprint & devices** and check the requester's full fingerprint against the one on the requesting Mac. Verify that the provider trusts the requester. [Computer trust](../RESOURCES.md#grant-and-revoke-access) covers all supported workloads within the provider's settings. **Once** and **Limited** do not cover this benchmark.
 3. On both Macs open **Cluster models → Smaller models & benchmarks** and review access before enabling **Qwen3 30B A3B · 4-bit**. For a first install, use **Prepare now** or **Import** and wait for verification. After relaunch the provider can verify its existing copy offline when a trusted order arrives. The paired benchmark never downloads the model or transfers weights between Macs.
 4. On the provider, enable **Offer memory** on the chosen network and set **Sharing limit** to at least 4,096 MiB. This limit also applies to other approved workloads. Keep at least 4,096 MiB available beyond the host reserve. A 16 GiB Mac needs at least 6,144 MiB available. The process budget includes a 2,048 MiB expert cache.

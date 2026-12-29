@@ -208,17 +208,24 @@ func TestOpenCodeSinglePeer(t *testing.T) {
 		a.candidates[id] = &candidate{peerView: peerView{Id: id, OS: os, AppVersion: version, Compatible: true}, routes: map[route]time.Time{{link: "net"}: time.Now().Add(ttl)}}
 	}
 	add("old", "macOS", "0.33.0", time.Minute)
-	add("nonMac", "Linux", appVersion, time.Minute)
+	add("oldLinux", "Linux", "0.36.0", time.Minute)
+	add("nonMac", "Linux", "0.37.0", time.Minute)
 	add("expired", "macOS", "0.34.0", -time.Minute)
-	if a.openCodePeerLocked() != "" {
+	if a.openCodePeerLocked(largeModels[3].id) != "" {
 		t.Fatal("incorrect destination")
 	}
+	if a.openCodePeerLocked(largeModels[4].id) != "nonMac" {
+		t.Fatal("DeepSeek should accept the only compatible Linux candidate")
+	}
 	add("first", "macOS", "0.34.0", time.Minute)
-	if a.openCodePeerLocked() != "first" {
+	if a.openCodePeerLocked(largeModels[4].id) != "" {
+		t.Fatal("ambiguous DeepSeek candidate")
+	}
+	if a.openCodePeerLocked(largeModels[3].id) != "first" {
 		t.Fatal("valid destination missing")
 	}
 	add("second", "macOS", appVersion, time.Minute)
-	if a.openCodePeerLocked() != "" {
+	if a.openCodePeerLocked(largeModels[3].id) != "" {
 		t.Fatal("chose an ambiguous destination")
 	}
 }

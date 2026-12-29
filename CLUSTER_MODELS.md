@@ -1,4 +1,8 @@
-# Cluster models · 0.36.0 desktop preview
+# Cluster models · 0.37.0 desktop preview
+
+## Use a Linux PC for DeepSeek
+
+With Ramo 0.37 on both computers, the requester can be an Apple silicon Mac and the provider a [Linux PC with a supported dedicated AMD GPU](linux-vulkan/README.md). Select DeepSeek V2 Lite Chat BF16 on both. The Mac runs 23 layers. The PC runs the final four layers and the output head with a separate 2 GiB RAM limit and up to 5 GiB of GPU weight storage. The PC streams missing projections from local files and retains them within a grant. The 8-bit Qwen path below still requires two Macs.
 
 ## Ask a question on two Macs
 
@@ -9,7 +13,7 @@ The app can run one model across two Apple silicon Macs with macOS 15 or later. 
 | [Qwen3 30B A3B Instruct 2507, 8-bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit/tree/cc56d334b04419b9178729f2ced9e4003f18073b) | 30.2 GiB | 48 | `qwen3-30b-a3b-instruct-2507-8bit` |
 | [DeepSeek V2 Lite Chat, BF16](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/tree/85864749cd611b4353ce1decdb286193298f64c7) | 29.3 GiB | 27 | `deepseek-v2-lite-chat-bf16` |
 
-1. Install Ramo 0.36.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
+1. Install Ramo 0.37.0 on both Macs. [Pair and trust each other](RESOURCES.md#grant-and-revoke-access) after checking fingerprints. Turn on **Browse nearby** here and **Offer memory** on the other Mac. Choose the shared networks. The provider needs a sharing limit of at least **2 GiB**.
 2. On each Mac open **Settings → Cluster models** and choose the same model. **Set up…** downloads missing files when you confirm. **On this Mac** only means the expected files and sizes are present. Choose **Enable… → Enable & verify** to verify them before use. Keep an additional 5 GiB free. For an external checkpoint, open the model’s options, enable it, then import the folder. Ramo checks its content and keeps a private copy.
 3. Choose **Ask a question** on the home screen or **Ask** next to the model. Select the intended Mac, enter a short question and choose **Ask**. **Stop** ends the run. Open **Details** after generation to see the layer split and timing.
 

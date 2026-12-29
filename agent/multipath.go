@@ -76,7 +76,7 @@ func isPromptStep(body []byte) bool {
 
 func (a *agent) promptEligibleLocked(s *session) bool {
 	return a.live(s) && s == a.in && s.Workload == "catalog" && s.State == "active" &&
-		s.attached && s.catalogApproved && s.compute != nil && s.Trusted && s.Unlimited &&
+		s.attached && s.catalogApproved && (s.compute != nil || s.pendingVulkan()) && s.Trusted && s.Unlimited &&
 		s.Caller == "sdk" && s.Mib == largeBudgetMiB && !s.scoped && a.authorizedLocked(s)
 }
 

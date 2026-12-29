@@ -1,0 +1,25 @@
+#pragma once
+#include "device.hpp"
+namespace ramo {
+// The stage deals in named, row-major BF16 matrices. The weight store owns
+// the loader, resident device slots and per-session counters.
+class Weights {
+public:
+    virtual ~Weights() = default;
+    virtual Vec vector(const std::string& name, int length) = 0;
+    virtual Vec linear(const std::string& name, int rows, const Vec& x) = 0;
+    // Schedule reads for the six active experts as soon as the router returns.
+    virtual void prepare(int layer, const std::vector<int>& ids) = 0;
+};
+
+// One DeepSeek V2 Lite BF16 suffix, ending after layer 26 and the LM head.
+// Input is a 2048-wide BF16 row decoded to float. Stop at capacity.
+class Stage {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    Stage(Weights& weights, int firstLayer, int capacity, int skip);
+    ~Stage();
+    uint32_t step(const Vec& x);
+};
+}

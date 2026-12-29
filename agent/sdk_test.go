@@ -15,6 +15,9 @@ import (
 
 // Re-execution must exercise the actual isolated inference process.
 func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "ramo-vulkan" {
+		os.Exit(vulkanFixture())
+	}
 	if filepath.Base(os.Args[0]) == "ramo-expert" {
 		os.Exit(expertFixture())
 	}

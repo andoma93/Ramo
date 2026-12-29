@@ -6,11 +6,11 @@
 
 Ramo is a peer-to-peer memory library in development. Each computer decides how much memory to lend, who may use it, and for how long. Both peers can lend and borrow at the same time. There is no central server, relay, cloud account, or permanent leader.
 
-> **Developer preview 0.36.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.36.0).
+> **Developer preview 0.37.0 · protocol v3.** Choose **Check for Updates…** in Ramo or download the [Mac release](https://github.com/andoma93/Ramo/releases/tag/v0.37.0).
 
 **Start on a Mac.** Click **Choose a model** or open **Settings → Cluster models**. Set up [DeepSeek V2 Lite or Qwen3 30B](CLUSTER_MODELS.md) on two trusted Macs. Turn on **Offer memory** on the provider, then choose **Ask a question** on the requester. For short text answers from [OpenCode](integrations/opencode/README.md), open **Settings → OpenCode**.
 
-**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. Large-model generation currently needs two Apple silicon Macs.
+**Add a PC.** Try the [Linux or Windows desktop](desktop/README.md) or build an [installable Debian Xfce USB](linux-live/README.md). PCs can provide memory and run the CPU trial. For DeepSeek V2 Lite, a [Linux PC with an AMD Vulkan GPU](linux-vulkan/README.md) can also run the final four layers. The [Debian package](https://github.com/andoma93/Ramo/releases/download/v0.37.0/ramo_0.37.0_amd64.deb) updates an existing Ramo PC without reinstalling Debian.
 
 **How Ramo chooses a connection.** [Measurements and trade-offs](TRANSPORT.md) explain when to use a second connection and how SSD reads affect generation.
 
@@ -683,6 +683,13 @@ The [paired measurements](PAIRS.md) show that keeping two attention caches alive
 - [x] Measure a [USB network between two Macs](MODELS.md#qwen3-computation-over-usb-networking) with a one-bank control. Check which interface carried the traffic.
 - [ ] Resolve the [complete-layer discrepancy](MODELS.md#checking-complete-layers) with one and two layers on the physical M2 Pro before using timings.
 - [ ] Compare the best local policy against approved distributed runs over Wi-Fi and Thunderbolt. Include upload, prompt processing, decoding and revocation.
+
+### DeepSeek on a Linux provider
+
+- [x] Add an explicit AMD GPU opt-in, a Vulkan numerical check and a fixed 23 + 4 split over the existing authenticated channel.
+- [x] Read missing experts on demand, overlap the shared branch with up to three readers and keep a bounded VRAM cache.
+- [x] Replay three Metal reference sequences with a [Linux software Vulkan worker](linux-vulkan/README.md#test-and-reproduce). Check 82 position replies and exercise the real checkpoint over loopback.
+- [ ] Compare output tokens on a physical RX 580, record cold and warm SSD reads, time to first token, throughput and peak host and device memory.
 
 ### Next placement decisions
 

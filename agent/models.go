@@ -41,6 +41,7 @@ type command struct {
 	Fingerprint  string   `json:"fingerprint"`
 }
 type screen struct {
+	Vulkan               string             `json:"vulkan,omitempty"`
 	OpenCode             *openCodeView      `json:"openCode,omitempty"`
 	Generation           *clusterGeneration `json:"generation,omitempty"`
 	RemoteUpdatesEnabled *bool              `json:"remoteUpdatesEnabled,omitempty"`

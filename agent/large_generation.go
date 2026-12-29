@@ -70,7 +70,7 @@ func (a *agent) generationLocked(c command) {
 	}
 	routes := a.routesLocked(c)
 	if len(routes) == 0 {
-		g.Status = "Keep the other Mac nearby and select a shared network."
+		g.Status = "Keep the other computer nearby and select a shared network."
 		return
 	}
 	// A built-in caller has no local SDK socket and cannot access any other
@@ -82,7 +82,7 @@ func (a *agent) generationLocked(c command) {
 		}
 	}
 	if len(b.pins) == 0 {
-		g.Status = "Trust the other Mac in Fingerprint & devices first."
+		g.Status = "Trust the other computer in Fingerprint & devices first."
 		return
 	}
 	for _, r := range routes {
@@ -133,7 +133,7 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 		case <-ctx.Done():
 			return nil, "Stopped"
 		case <-timeout.C:
-			return nil, "No response from the other Mac."
+			return nil, "No response from the other computer."
 		case <-child.updates:
 		}
 		child.mu.Lock()
@@ -143,7 +143,7 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 		}
 		if len(child.out) != 1 {
 			child.mu.Unlock()
-			return nil, "Check mutual trust, Offer memory and 2 GiB of sharing space on the other Mac."
+			return nil, "Check mutual trust, Offer memory and 2 GiB of sharing space on the other computer."
 		}
 		s := child.out[0]
 		state, valid := s.State, child.live(s) && s.Reconnect && s.RequestID == requestID && s.Mib == largeBudgetMiB
@@ -153,7 +153,7 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 		}
 		child.mu.Unlock()
 		if !valid || state == "offer" {
-			return nil, "Both Macs must trust each other and allow this model."
+			return nil, "Both computers must trust each other and allow this model."
 		}
 		if state == "verify" {
 			child.action(request)
@@ -176,6 +176,13 @@ func largeBoundary(layers byte, local, peer int) byte {
 	return byte(max(n/4, min(n*3/4, split)))
 }
 
+// Phase 0 can negotiate the fixed Vulkan split only on a mutually
+// trusted channel. Older requesters reject the new status before sending
+// an activation. Ordinary Apple silicon readiness stays unchanged.
+func (m largeModel) validPreparation(status byte) bool {
+	return status == 1 || status == 2 || status == vulkanReadyStatus && m.code == vulkanModelCode
+}
+
 func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGeneration, m largeModel, routes []route, prompt string) string {
 	started := time.Now()
 	reset := func() { child.action(command{Op: "reset"}) }
@@ -187,7 +194,8 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		return problem
 	}
 	g.openCodeJob.setPeer(s.Fingerprint)
-	a.displayGeneration(g, "Preparing verified files on both Macs…", "", 0)
+	var vulkan bool
+	a.displayGeneration(g, "Preparing verified files on both computers…", "", 0)
 	for {
 		if ctx.Err() != nil || s.ctx.Err() != nil {
 			return "Connection ended during preparation."
@@ -196,8 +204,8 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 			return "Model access or trust changed."
 		}
 		reply, err := child.expertCall(s, m.header(0, 0, 0))
-		if err != nil || reply[1] == 0 || reply[1] > 2 {
-			return "Check the model on the other Mac. Both Macs need Ramo 0.34 or later and the same model enabled."
+		if err != nil || len(reply) != 2 || !m.validPreparation(reply[1]) {
+			return "Check both model permissions. Linux needs DeepSeek BF16 and Ramo 0.37 or later on both computers."
 		}
 		// The first successful expert call has pinned both channels. A
 		// later change to an unrelated interface need not abort this job.
@@ -211,7 +219,8 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		if status == 0 {
 			return "Check model storage on this Mac and retry preparation."
 		}
-		if status == 2 && reply[1] == 2 {
+		if status == 2 && reply[1] != 1 {
+			vulkan = reply[1] == vulkanReadyStatus
 			break
 		}
 		select {
@@ -245,9 +254,13 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 	}
 	child.mu.Unlock()
 	split := largeBoundary(m.layers, a.hardware.TotalMiB, peer)
-	a.displayGeneration(g, fmt.Sprintf("Starting %d layers here and %d on the other Mac…", split, m.layers-split), "", 0)
+	if vulkan {
+		split = vulkanSplit
+		network += " · Vulkan"
+	}
+	a.displayGeneration(g, fmt.Sprintf("Starting %d layers here and %d on the other computer…", split, m.layers-split), "", 0)
 	if _, err := child.expertCall(s, m.header(1, split, uint16(len(ids)-1))); err != nil {
-		return "The other Mac could not load its layers. Check its model and available memory."
+		return "The other computer could not load its layers. Check its model and available memory."
 	}
 	prefix, err := a.openLarge(s.ctx, m, 0, split, 0)
 	if err != nil {
@@ -310,17 +323,17 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 		}
 		reply, err := child.expertCall(s, append(m.header(2, split, uint16(i)), hidden[1:]...))
 		if err != nil {
-			return "The other Mac stopped. Check the network and available memory."
+			return "The other computer stopped. Check the network and available memory."
 		}
 		next := binary.LittleEndian.Uint32(reply[1:])
 		if i+1 < len(ids) {
 			if next != ^uint32(0) {
-				return "Unexpected prompt response from the other Mac."
+				return "Unexpected prompt response from the other computer."
 			}
 			continue
 		}
 		if next >= m.vocabulary {
-			return "The other Mac returned an invalid token."
+			return "The other computer returned an invalid token."
 		}
 		if codec.stop(next) {
 			if len(tokens) == 0 {
@@ -329,7 +342,7 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 			return "Complete"
 		}
 		if next >= uint32(len(codec.pieces)) || codec.pieces[next] == "" {
-			return "The other Mac returned an unsupported token."
+			return "The other computer returned an unsupported token."
 		}
 		last = time.Now()
 		if first.IsZero() {

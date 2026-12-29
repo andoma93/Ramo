@@ -290,7 +290,7 @@ final class DiscoveryModel: ObservableObject {
         let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ready, browsing, !configuring, !localRunActive, !providingBenchmark, let snapshot,
               snapshot.generation?.running != true, snapshot.persistent,
-              snapshot.peers.contains(where: { $0.id == peer && $0.canRunLargeModel }),
+              snapshot.peers.contains(where: { $0.id == peer && $0.supportsLargeModel(item.id) }),
               item.large, item.enabled, !item.busy, snapshot.clusterModels?.contains(item) == true,
               !input.isEmpty, input.utf8.count <= 4096, canApproveFromSheet() else { return false }
         let text = item.id.hasPrefix("qwen3-") ? input.precomposedStringWithCanonicalMapping : input

@@ -172,7 +172,7 @@ struct NearbyView: View {
                 header
                 if let task = model.snapshot?.generation, task.running {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small).accessibilityLabel("Generating on two Macs")
+                        ProgressView().controlSize(.small).accessibilityLabel("Generating on two computers")
                         Text(verbatim: task.status).font(.callout).monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
@@ -396,25 +396,27 @@ struct NearbyView: View {
             return model.pressure ? ("Sharing paused", "Memory pressure is high on this Mac.") :
                 ("Waiting for Ramo", "Checking this Mac and your saved settings.")
         case .offline:
-            return ("Connect another Mac", "Join Wi-Fi or connect a cable. You can set up a model while you wait.")
+            return ("Connect another computer", "Join Wi-Fi or connect a cable. You can set up a model while you wait.")
         case .networks:
             return ("Choose a network", "Select where to look for nearby computers. You control what this Mac shares.")
         case .browse:
             return ("Find nearby computers", "Look for Ramo on your selected networks. Your sharing settings stay the same.")
         case .choose:
-            return ("Run a model on two Macs", "Choose the same model on both Macs. Ramo handles the connection and divides the work.")
+            return ("Use two computers", "Choose the same model on both computers. DeepSeek also works with a supported AMD GPU on Linux.")
         case .manage:
-            if model.peers.contains(where: \.canRunLargeModel) {
+            if model.peers.contains(where: { peer in
+                model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled && peer.supportsLargeModel($0.id) }) == true
+            }) {
                 if model.trustedComputers.isEmpty {
-                    return ("Pair your Macs", "Choose Request… below and verify the fingerprints. Each Mac must trust the other.")
+                    return ("Pair your computers", "Choose Request… below and verify the fingerprints. Trust must be mutual.")
                 }
                 return ("Your models", "Open a model to ask a question or check its setup.")
             }
-            return ("Waiting for another Mac", "Both Macs need the same model enabled. Each can prepare its own copy.")
+            return ("Waiting for a compatible computer", "Both computers need the same model enabled. Each can prepare its own copy.")
         case .progress:
             return ("Updating model files", "Check progress and manage files on this Mac.")
         case .ask(let name):
-            return (name, "Ramo checks that both Macs trust each other before starting.")
+            return (name, "Ramo checks that both computers trust each other before starting.")
         case .answer(let name):
             return (name, "Read your last answer or ask a new question.")
         }

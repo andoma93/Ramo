@@ -10,6 +10,7 @@ from uuid import uuid4
 from cluster import Meter, memory_size, overview, providers
 from engine import MAX_MIB, Agent, Budget, decision, fingerprint, number, reconnect_confirmation
 from guard import Guard, MIB, alert
+from radeon import RadeonCard
 
 
 def line(parent, text="", style="TLabel", **options):
@@ -154,11 +155,13 @@ def peer_row(peer):
 
 def work_name(session):
     return {"": "Synthetic memory test", "blocks": "SDK application data",
-            "moe": "Ramo Mini MoE v1 · CPU only"}.get(session.get("workload", ""), "Unsupported workload")
+            "moe": "Ramo Mini MoE v1 · CPU only",
+            "catalog": "DeepSeek V2 Lite · AMD GPU"}.get(session.get("workload", ""), "Unsupported workload")
 
 
 TRUST_SCOPE = ("While Offer memory is on, this computer can use all supported Ramo workloads "
                "without another prompt, including RAM, CPU and adaptive expert placement. "
+               "GPU inference also requires enabling the model locally. "
                "This applies on every link you enable, up to your current limit and live memory budget. "
                "It can request sessions with no time limit. Trust covers the app and any SDK tools "
                "using this fingerprint.")
@@ -716,6 +719,7 @@ class Desktop:
         self.limit = self.sharing.value
         self.hardware = line(limits, style="Quiet.TLabel", wraplength=370)
         button(row(limits), "Diagnostics", self.show_diagnostics)
+        self.radeon = RadeonCard(limits, self)
         footer = ttk.Frame(settings)
         footer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         ttk.Separator(footer).pack(fill="x", pady=6)
@@ -1313,7 +1317,8 @@ class Desktop:
         if op in ("reset", "configure", "close", "block", "forget", "revokeAccess"):
             self.pending_request = None
         disable_sdk = op == "setSDK" and command.get("sdkEnabled") is False
-        if not disable_sdk and op not in ("close", "reset", "block", "forget", "revokeAccess", "retryAccess") and (
+        stop_model = op == "cancelClusterModel" or op == "setClusterModel" and command.get("modelEnabled") is False
+        if not disable_sdk and not stop_model and op not in ("close", "reset", "block", "forget", "revokeAccess", "retryAccess") and (
                 self.awaiting or not self.check(grant)):
             return False
         if op in ("configure", "reset"):
@@ -1361,6 +1366,7 @@ class Desktop:
             if state["persistent"] and not self.access_error else
             "Apply ends sessions. Saving network settings is unavailable."))
         self.hardware.configure(text=hardware_summary(state.get("hardware")))
+        self.radeon.render(state)
         mode = "Browsing" if state["browse"] else "Browsing off"
         self.summary.configure(text=mode + ("  •  Offering" if state["offer"] else ""))
         links = state["links"] or []

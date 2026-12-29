@@ -1,6 +1,6 @@
 # Choosing memory, access and compute
 
-Use matching Ramo 0.36.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
+Use matching Ramo 0.37.0 builds. A provider offers resources over a selected local interface. The requester chooses the workload. No relay or central scheduler participates.
 
 ## Read the cluster dashboard
 
@@ -83,6 +83,7 @@ Use the [backend setup](MODELS.md#set-up-one-backend) and select a trusted local
 
 - **MLX** requires Apple silicon and Metal for the supported model path. Qwen3 can delegate one expert bank or [one to four complete decoder layers](MODELS.md#move-consecutive-layers-together). Each mode needs its own model, CPU and Metal approval. Only the requester needs a separate MLX environment. The provider uses the sandboxed helper included in Ramo on Apple silicon with macOS 15 or later.
 - **GGUF** uses the CPU by default. For GPU execution install a compatible llama.cpp build. On macOS, use `-DGGML_METAL=ON` instead of `-DGGML_METAL=OFF` when building the optional dependency. In the Mac model screen enable Metal for the selected GGUF. The SDK can also request partial offload. A missing offload confirmation fails the operation.
+- **Linux with dedicated AMD graphics** can run the last four layers of [DeepSeek V2 Lite BF16](linux-vulkan/README.md). Local model consent, a successful Vulkan test and a trusted requester are required. The 2 GiB RAM budget and up to 5 GiB of dedicated weight buffers are accounted for separately.
 - **Linux and Windows** can provide storage and run the CPU demonstration. A compatible local GGUF build can be tested through the Python SDK. GPU runtime support and VRAM availability must be checked on the actual device. The Radeon RX 580 has not been tested.
 
 With a trusted GGUF path in `GGUF_FILE` and the SDK installed in the active environment, try one generation. Replace `-1` with a positive layer count if the whole model would exceed GPU memory. Remove both GPU options for CPU-only execution.

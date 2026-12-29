@@ -1,4 +1,4 @@
-"""Guided, operator-verified Ramo 0.36.0 memory trial on a trusted local link."""
+"""Guided, operator-verified Ramo 0.37.0 memory trial on a trusted local link."""
 
 import argparse
 import json
@@ -53,7 +53,7 @@ class Trial:
         self.client, self.args = client, args
         self.primary = None
         self.link = args.link
-        self.report = dict(version="0.36.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
+        self.report = dict(version="0.37.0", grantMiB=TERMS.mib, seconds=TERMS.seconds,
                            measurements=[], operatorConfirmed=[])
 
     def witness(self, key, question):
@@ -215,7 +215,7 @@ class Trial:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m ramo.peer_trial", description=__doc__)
-    parser.add_argument("--agent", help="Path to a trusted Ramo 0.36.0 agent")
+    parser.add_argument("--agent", help="Path to a trusted Ramo 0.37.0 agent")
     parser.add_argument("--link", help="One trusted requester interface ID")
     parser.add_argument("--manual", action="store_true", help="Prompt for each endpoint instead of discovery")
     parser.add_argument("--persistent", action="store_true", default=True,

@@ -831,6 +831,11 @@ struct ModelTests {
         var peer = stateBefore.peers[0]
         peer.os = "Linux"
         precondition(!peer.canRunLargeModel)
+        peer.appVersion = "0.36.9"
+        precondition(!peer.supportsLargeModel("deepseek-v2-lite-chat-bf16"))
+        peer.appVersion = "0.37.0"
+        precondition(peer.supportsLargeModel("deepseek-v2-lite-chat-bf16"))
+        precondition(!peer.supportsLargeModel("qwen3-30b-a3b-instruct-2507-8bit"))
         peer.os = "macOS"
         peer.osVersion = "14.7"
         precondition(!peer.canRunLargeModel)

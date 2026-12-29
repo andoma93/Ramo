@@ -135,7 +135,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tk xauth xvfb
+          sudo apt-get install -y --no-install-recommends tk xauth xvfb libvulkan-dev mesa-vulkan-drivers glslang-tools nlohmann-json3-dev libssl-dev
+
+      - name: Test DeepSeek layers, SSD streaming and Vulkan on Mesa software
+        if: runner.os == 'Linux'
+        run: sh linux-vulkan/build.sh dist test
 
       - name: Test the desktop and collect notices
         if: matrix.archive != ''

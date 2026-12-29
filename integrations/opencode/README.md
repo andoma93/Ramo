@@ -1,10 +1,10 @@
 # Use Ramo in OpenCode
 
-This text preview runs short questions on two Apple silicon Macs. It uses the same model permissions and Metal workers as the [Ramo app](../../CLUSTER_MODELS.md). A separate Python server is unnecessary. The profile targets **OpenCode 1.18.35**, whose custom provider configuration uses `provider` and `npm`. Check [OpenCode provider settings](https://opencode.ai/docs/providers/) if you use a different release.
+This text preview runs short questions on two Apple silicon Macs, or DeepSeek on a Mac with a [Linux AMD GPU provider](../../linux-vulkan/README.md). It uses the same model permissions as the [Ramo app](../../CLUSTER_MODELS.md). A separate Python server is unnecessary. The profile targets **OpenCode 1.18.35**, whose custom provider configuration uses `provider` and `npm`. Check [OpenCode provider settings](https://opencode.ai/docs/providers/) if you use a different release.
 
 ## Connect
 
-1. Install Ramo 0.36.0 on both Macs. Trust each computer on the other one. In **Cluster models** enable and prepare the same model on each Mac. Keep one compatible provider available with **Offer memory** and at least 2 GiB of sharing space.
+1. Install Ramo 0.37.0 on both computers. Trust each computer on the other one. In **Cluster models** enable and prepare the same model on each Mac. On Linux use **Settings → DeepSeek V2 Lite · AMD GPU**. Keep exactly one compatible provider available with **Offer memory** and at least 2 GiB of sharing space.
 2. On the requesting Mac enable **Browse nearby**, then **Settings → OpenCode → Enable OpenCode**. Keep Ramo open. The service listens only on `127.0.0.1:19427`. Programs on that Mac can submit requests while access is active. The opt-in persists. Turn off OpenCode access from the same panel to end requests.
 3. To use the dedicated [profile](opencode.json) without changing your default provider, start in an empty directory and point `OPENCODE_CONFIG` at this file. From the repository root, try the following in a terminal.
 
@@ -23,6 +23,6 @@ For Qwen, select `ramo/qwen3-30b-a3b-instruct-2507-8bit`. Only choose a model en
 
 - Text only, one generation at a time, greedy decoding. The agent has no tool permissions. It cannot inspect a repository, edit files or run commands. Paste a short snippet to discuss it.
 - Up to 448 input tokens including the system message, project instructions, formatting and conversation history. Replies can contain 64 tokens. Start a fresh session or use an empty working directory if the context is too long. Ramo rejects oversized inputs.
-- OpenCode can store sessions locally and load other settings or plugins. Review that configuration before using private code. Ramo sends intermediate values to the trusted Mac. Treat them as sensitive.
+- OpenCode can store sessions locally and load other settings or plugins. Review that configuration before using private code. Ramo sends intermediate values to the trusted computer. Treat them as sensitive.
 - OpenCode's provider list is static. To check which models Ramo has enabled locally, run `curl --noproxy '*' http://127.0.0.1:19427/v1/models`. An enabled model may still need verification or preparation. A successful response does not imply a provider is online.
 - Ramo accepts JSON requests at `POST /v1/chat/completions`, with streaming or a single response. The endpoint accepts local non-browser clients only. Keep the port private. Closing Ramo, turning off browsing or withdrawing access stops the service. No hosted fallback is configured by the Ramo profile.

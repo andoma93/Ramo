@@ -746,23 +746,24 @@ struct DevicesSheet: View {
     static func questionModel(_ model: DiscoveryModel) -> ClusterModel? {
         guard model.ready, model.remembersSettings, !model.configuring, !model.localRunActive,
               !model.hasSessions, model.snapshot?.connecting != true,
-              connectionHint(model) == nil,
               let choices = model.snapshot?.clusterModels?.filter({ $0.large && $0.enabled }),
-              choices.count == 1, let item = choices.first,
+              choices.count == 1, let item = choices.first, connectionHint(model, id: item.id) == nil,
               item.state == "idle" || item.state == "ready" else { return nil }
         return item
     }
 
-    fileprivate static func connectionHint(_ model: DiscoveryModel) -> String? {
+    fileprivate static func connectionHint(_ model: DiscoveryModel, id: String? = nil) -> String? {
         if model.enabled.isEmpty { return "Choose a network in Settings → Networks." }
         if !model.browsing { return "Turn on Browse nearby to ask from this Mac." }
-        if !model.peers.contains(where: \.canRunLargeModel) {
+        if !model.peers.contains(where: { $0.supportsLargeModel(id) }) {
             if model.peers.contains(where: \.available) {
-                return "Use another Apple silicon Mac with macOS 15 or later and Ramo 0.34 or later."
+                return id == "qwen3-30b-a3b-instruct-2507-8bit" ?
+                    "Qwen needs another Apple silicon Mac with macOS 15 or later and Ramo 0.34 or later." :
+                    "Use an Apple silicon Mac or, for DeepSeek, a Linux PC with a supported AMD GPU and Ramo 0.37 or later."
             }
-            return "On the other Mac, turn on Offer memory with at least 2 GiB."
+            return "On the other computer, turn on Offer memory with at least 2 GiB."
         }
-        if model.trustedComputers.isEmpty { return "Choose Request… on the home screen and set up trust on both Macs." }
+        if model.trustedComputers.isEmpty { return "Choose Request… on the home screen and set up trust on both computers." }
         return nil
     }
 
@@ -821,13 +822,13 @@ struct DevicesSheet: View {
                     .foregroundStyle(status.active ? Color.accentColor : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Select the ramo agent in OpenCode for short text answers. Enable the same model on both Macs and keep one trusted Mac nearby.")
+            Text("Select the ramo agent in OpenCode for short text answers. Enable the same model on both computers and keep one trusted computer nearby.")
             if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
                 Label("Choose a cluster model before asking your first question.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
             }
             Text("http://127.0.0.1:19427/v1").font(.body.monospaced()).textSelection(.enabled)
-            Text("Any program on this Mac can use this address while Ramo is open and browsing. The other Mac processes data that can reveal your question.")
+            Text("Any program on this Mac can use this address while Ramo is open and browsing. The other computer processes data that can reveal your question.")
             Text("Access stays on until you turn it off. Turning it off ends OpenCode requests and keeps your models.")
                 .foregroundStyle(.secondary)
             reviewActions(enable ? "Enable OpenCode" : "Turn off OpenCode",
@@ -873,7 +874,7 @@ struct DevicesSheet: View {
                         Label("Files found on this Mac. Ramo will verify them first.", systemImage: "internaldrive")
                             .fontWeight(.semibold)
                     }
-                    Text("Ramo downloads only missing or damaged files from Hugging Face and leaves 5 GiB free. Enable the same model on the other Mac.")
+                    Text("Ramo downloads only missing or damaged files from Hugging Face and leaves 5 GiB free. Enable the same model on the other computer.")
                 }
                 Text("The local SDK or a trusted computer can download this version from Hugging Face later. With Offer memory on, trusted computers can use your CPU, Metal GPU and memory up to your limit.")
                 Text("Shared data can reveal your question. Access stays on after restart until you disable this model.")
@@ -1079,11 +1080,11 @@ struct DevicesSheet: View {
     @ViewBuilder private var modelGuide: some View {
         if model.snapshot?.openCode?.active == true,
            model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
-            Label("To use OpenCode, choose one model and set it up on both Macs.", systemImage: "info.circle")
+            Label("To use OpenCode, choose one model and set it up on both computers.", systemImage: "info.circle")
         } else if let message = Self.connectionHint(model) {
             Label(message, systemImage: "info.circle")
         } else {
-            Label("Use the same model on both Macs. Share at least 2 GiB on the other Mac.",
+            Label("Use the same model on both computers. Share at least 2 GiB on the other computer.",
                   systemImage: "desktopcomputer")
         }
     }
@@ -1315,7 +1316,7 @@ private struct ClusterPrompt: View {
     @FocusState private var focused: Bool
 
     private var peers: [PeerInfo] {
-        model.peers.filter { $0.canRunLargeModel }
+        model.peers.filter { $0.supportsLargeModel(item.id) }
     }
 
     private var generation: ClusterGeneration? {
@@ -1326,7 +1327,7 @@ private struct ClusterPrompt: View {
     private var input: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var blocked: String? {
-        if let hint = DevicesSheet.connectionHint(model) { return hint }
+        if let hint = DevicesSheet.connectionHint(model, id: item.id) { return hint }
         if !selected.isEmpty && !peers.contains(where: { $0.id == selected }) {
             return "Your previous computer is unavailable. Choose a computer to continue."
         }
@@ -1343,9 +1344,9 @@ private struct ClusterPrompt: View {
             Label { Text(verbatim: "This Mac + " + peer.name) } icon: { Image(systemName: "desktopcomputer") }
                 .fontWeight(.medium)
         } else if !peers.isEmpty {
-            Picker("Other Mac", selection: $selected) {
+            Picker("Other computer", selection: $selected) {
                 if !peers.contains(where: { $0.id == selected }) {
-                    Text("Choose a Mac").tag(selected)
+                    Text("Choose a computer").tag(selected)
                 }
                 ForEach(peers) { peer in Text(verbatim: peer.name).tag(peer.id) }
             }
@@ -1353,7 +1354,7 @@ private struct ClusterPrompt: View {
         if let blocked {
             Label(blocked, systemImage: "info.circle").foregroundStyle(.secondary)
         } else {
-            Text("Enable \(item.displayName) and offer at least 2 GiB on the other Mac.")
+            Text("Enable \(item.displayName) and offer at least 2 GiB on the other computer.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -1369,7 +1370,7 @@ private struct ClusterPrompt: View {
             TextField("Ask a short question…", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(5...7).autocorrectionDisabled()
                 .accessibilityLabel("Your question").focused($focused)
-            Label("Ramo checks trust on both Macs before sharing data that could reveal your question.",
+            Label("Ramo checks trust on both computers before sharing data that could reveal your question.",
                   systemImage: "lock")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

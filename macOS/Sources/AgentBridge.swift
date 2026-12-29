@@ -25,6 +25,15 @@ struct PeerInfo: Decodable, Identifiable {
         return true
     }
 
+    func supportsLargeModel(_ id: String?) -> Bool {
+        if os == "Linux" {
+            guard available, compatible, let appVersion,
+                  appVersion.compare("0.37.0", options: .numeric) != .orderedAscending else { return false }
+            return id == nil || id == "deepseek-v2-lite-chat-bf16"
+        }
+        return canRunLargeModel
+    }
+
     var softwareSummary: String {
         let app = appVersion.map { "Ramo \($0)" } ?? "App version unknown"
         let system = os.map { $0 + (osVersion.map { " \($0)" } ?? "") } ?? "OS unknown"
@@ -369,7 +378,8 @@ struct ClusterModel: Decodable, Identifiable, Equatable {
 
     var purpose: String? {
         switch id {
-        case "qwen3-30b-a3b-instruct-2507-8bit", "deepseek-v2-lite-chat-bf16": "Two-Mac generation · Preview"
+        case "qwen3-30b-a3b-instruct-2507-8bit": "Two-Mac generation · Preview"
+        case "deepseek-v2-lite-chat-bf16": "Mac or Linux GPU · Preview"
         case "qwen3-30b-a3b-4bit": "Qwen3 inference"
         case "deepseek-v2-lite-chat-4bit": "Experimental expert computation only"
         default: nil

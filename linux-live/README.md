@@ -14,7 +14,7 @@ This is an unofficial desktop image based on [Debian Live](https://www.debian.or
 
 Switch on **Offer memory** under **Nearby** and confirm the local links. On the Mac select **Request…** for this PC. Verify full fingerprints on both screens. First try the memory test, then the CPU trial. Revoke the grant or use **Stop all** when finished. [Desktop instructions](../desktop/README.md) cover network selection and permissions.
 
-The PC can serve bounded RAM blocks and the synthetic CPU workload. The large Qwen and DeepSeek pipeline still requires two Apple silicon Macs. The included Radeon driver does not add a Linux model worker. Never count 8 GB of VRAM as 8 GB of extra system RAM.
+The PC can serve bounded RAM blocks and the synthetic CPU workload. Ramo 0.37 and later can also run [DeepSeek layers on a supported AMD GPU](../linux-vulkan/README.md). Install the Debian package to upgrade an older desktop image. Qwen still requires two Apple silicon Macs. Never count 8 GB of VRAM as 8 GB of extra system RAM.
 
 ## Check storage after installing
 
