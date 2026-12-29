@@ -4,6 +4,8 @@ set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 022
 cd "$(dirname "$0")/.."
+. macOS/signing.sh
+configure_signing
 
 fail() {
     printf '%s\n' "$1" >&2
@@ -11,32 +13,32 @@ fail() {
 }
 
 source_app=dist/Ramo.app
+suffix=
+if [ "$signing_mode" = unnotarized ]; then
+    source_app=dist/Ramo-unnotarized.app
+    suffix=-unnotarized
+fi
 [ -d "$source_app" ] && [ ! -L "$source_app" ] && [ ! -L dist ] ||
-    fail "Build dist/Ramo.app before packaging."
+    fail "Build $source_app before packaging."
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$source_app/Contents/Info.plist")
 case "$version" in
     ''|*[!0-9.]*|.*|*.|*..*) fail "Invalid bundle version." ;;
 esac
-output="dist/Ramo-$version-arm64.dmg"
+output="dist/Ramo-$version-arm64$suffix.dmg"
 [ ! -d "$output" ] && [ ! -L "$output" ] || fail "Unexpected destination type."
 [ "$(lipo -archs "$source_app/Contents/MacOS/Ramo")" = arm64 ] ||
     fail "The Ramo executable must be arm64 only."
-codesign --verify --deep --strict "$source_app"
+verify_app "$source_app"
+if [ "$signing_mode" = release ]; then
+    xcrun stapler validate "$source_app"
+fi
 
 stage=$(mktemp -d "$PWD/dist/ramo-dmg.XXXXXX")
 payload="$stage/payload"
 volume="$stage/volume"
 image="$stage/Ramo.dmg"
 
-cleanup() {
-    # Also handle interruption while hdiutil is still attaching the image.
-    if [ -d "$volume" ] && [ "$(stat -f %d "$volume")" != "$(stat -f %d "$stage")" ]; then
-        hdiutil detach "$volume" -quiet ||
-            fail "Could not detach the verification volume. Kept the temporary directory at $stage."
-    fi
-    rm -rf "$stage"
-}
-trap cleanup EXIT
+trap cleanup_image_stage EXIT
 trap 'exit 1' HUP INT TERM
 
 mkdir "$payload" "$volume"
@@ -56,6 +58,15 @@ ditto --noextattr --norsrc --noacl "$payload/Ramo.app" "$volume/Ramo.app"
 ln -s /Applications "$volume/Applications"
 hdiutil detach -quiet "$volume"
 hdiutil convert -quiet "$writable" -format UDZO -o "$image"
+if [ "$signing_mode" != adhoc ]; then
+    codesign --force --sign "$signing_hash" --timestamp --identifier org.ramo.local.discovery.dmg "$image"
+    codesign --verify --strict -R="$signing_requirement" "$image"
+fi
+if [ "$signing_mode" = release ]; then
+    notarize "$image" "$image"
+    codesign --verify --strict -R="$signing_requirement" "$image"
+    spctl --assess --type open --context context:primary-signature "$image"
+fi
 hdiutil verify "$image"
 hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$volume" "$image"
 
@@ -74,8 +85,12 @@ for item in Contents/MacOS/Ramo Contents/MacOS/ramo-agent Contents/MacOS/ramo-wo
     "$expert/MacOS/ramo-expert" "$expert/Frameworks/libmlx.dylib" "$expert/Frameworks/mlx.metallib"; do
     cmp "$payload/Ramo.app/$item" "$volume/Ramo.app/$item"
 done
-codesign --verify --deep --strict "$volume/Ramo.app"
+verify_app "$volume/Ramo.app"
+if [ "$signing_mode" = release ]; then
+    xcrun stapler validate "$volume/Ramo.app"
+    syspolicy_check distribution "$volume/Ramo.app"
+fi
 hdiutil detach -quiet "$volume"
 
 mv -f "$image" "$output"
-printf 'Ready in %s\n' "$output"
+printf 'Ready in %s (%s)\n' "$output" "$signing_mode"
