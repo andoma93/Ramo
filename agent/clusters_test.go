@@ -167,6 +167,11 @@ func TestClusterPrivateStatusAndParallelBorrow(t *testing.T) {
 	waitFor(t, a, func(v screen) bool {
 		return len(v.Outgoings) == 2 && strings.Contains(v.Outgoings[0].Result, "verified byte for byte") && strings.Contains(v.Outgoings[1].Result, "verified byte for byte")
 	})
+	for _, out := range a.snapshot().Outgoings {
+		if len(out.Metrics) != 1 || out.Metrics[0].Samples != 3 || !out.Metrics[0].Selected {
+			t.Fatal("expected a short, verified path", out.Metrics)
+		}
+	}
 	a.action(command{Op: "reset"})
 	for _, b := range providers {
 		waitFor(t, b, func(v screen) bool { return v.Incoming == nil })

@@ -187,6 +187,7 @@ func (a *agent) measureRoutes(s *session) []score {
 	}
 	// A lease has exactly one attempt to choose and attach its data channel.
 	s.attached = true
+	clusterJob := s.clusterBorrow && s.Workload == "" || s.Workload == "catalog" && s.promptLinks != nil
 	routes := slices.Clone(s.routes)
 	ctx, cancel := context.WithDeadline(s.ctx, minTime(s.deadline, time.Now().Add(probeBudget)))
 	a.mu.Unlock()
@@ -196,6 +197,18 @@ func (a *agent) measureRoutes(s *session) []score {
 	routes = slices.DeleteFunc(routes, func(r route) bool { return r.scope == nil || r.scope.Err() != nil })
 	routes = slices.CompactFunc(routes, func(x, y route) bool { return x.link == y.link })
 	routes = routes[:min(len(routes), maxProbeRoutes)]
+	// With no other path to rank, use the shorter v3 echo exchange for
+	// automatic cluster jobs. A busy link can easily spend four seconds
+	// on 21 round trips. TLS pinning and byte comparison are unchanged.
+	if clusterJob && len(routes) == 1 {
+		check, stop := context.WithTimeout(ctx, probeWindow)
+		defer stop()
+		m, _ := a.probe(check, s, routes[0], false)
+		if m == nil || m.route.scope.Err() != nil {
+			return nil
+		}
+		return []score{*m}
+	}
 	results := make([]*score, len(routes))
 	jobs := make(chan int, len(routes))
 	for i := range routes {
