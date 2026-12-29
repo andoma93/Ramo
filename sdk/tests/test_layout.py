@@ -183,11 +183,24 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(high.buffers, [])
             self.assertEqual(layout.stats()["evictions"], 3 * (attempt + 1))
 
+    def test_packed_group_routes_stop_under_memory_pressure(self):
+        first, second = self.bank(), self.bank(layer=1)
+        backend, packed = self.backend(first, second), self.packed(first, second)
+        layout = self.layout.ExpertLayout(backend, packed=packed, direct_groups=1, dynamic_reserve=True)
+        try:
+            with (patch.object(self.layout, "MIB", first.size // 2),
+                  patch.object(self.layout, "snapshot", return_value={"pressure_level": 2}),
+                  self.assertRaisesRegex(MemoryError, "requires normal macOS memory pressure")):
+                layout.allocate(backend, 64)
+        finally:
+            layout.release()
+
     def test_packed_group_routes_share_bytes_and_charge_their_budget(self):
         first, second = self.bank(), self.bank(layer=1)
         backend, packed = self.backend(first, second), self.packed(first, second)
         layout = self.layout.ExpertLayout(backend, packed=packed, direct_groups=1, dynamic_reserve=True)
-        with patch.object(self.layout, "MIB", first.size // 2):
+        with (patch.object(self.layout, "MIB", first.size // 2),
+              patch.object(self.layout, "snapshot", return_value={"pressure_level": 1})):
             with self.assertRaises(MemoryError):
                 layout.allocate(backend, 63)
             pool = layout.allocate(backend, 64)

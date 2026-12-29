@@ -31,6 +31,14 @@ fetch "$metal" fa23fed91f314ab5582aafc3aef731d16b4f0ac311322363fa604817cdbaa193 
 unzip -q "$cache/$metal" 'mlx/include/*' mlx/lib/libmlx.dylib mlx/lib/mlx.metallib \
     'mlx_metal-*.dist-info/licenses/LICENSE' -d "$stage"
 
+# Optional local GPU regression. Never bundle the test executable.
+if [ "${RAMO_TEST_PREFILL:-0}" = 1 ]; then
+    xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -arch arm64 \
+        -mmacosx-version-min=15.0 -isystem "$stage/mlx/include" macOS/Tests/PrefillTests.cpp \
+        -L"$stage/mlx/lib" -lmlx -Wl,-rpath,@executable_path/mlx/lib -o "$stage/test-prefill"
+    "$stage/test-prefill"
+fi
+
 helper="$app/Contents/Helpers/RamoExpert.app"
 contents="$helper/Contents"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"

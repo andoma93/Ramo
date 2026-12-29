@@ -123,8 +123,10 @@ type sessionView struct {
 	Result             string        `json:"result"`
 }
 type packet struct {
-	QwenFailure byte              `json:"qwenFailure,omitempty"` // Only on a failed public benchmark's final close.
-	Capacity    *capacitySnapshot `json:"capacity,omitempty"`
+	// Only a rejected public benchmark can add these to the final close.
+	QwenFailure    byte              `json:"qwenFailure,omitempty"`
+	QwenMismatchAt wholePosition     `json:"qwenMismatchAt,omitempty"`
+	Capacity       *capacitySnapshot `json:"capacity,omitempty"`
 
 	Caller    string        `json:"caller,omitempty"`
 	TrustV1   bool          `json:"trustV1,omitempty"`

@@ -229,6 +229,20 @@ class SDK(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             self.client.request(self.a, Terms(), verify=compare, accept=self.fail)
 
+    def test_paired_mismatch_preserves_the_agent_notice_for_only_the_failed_lease(self):
+        for where in ("", " at token 1", " at token 32"):
+            notice = (f"Qwen3 order 1, group 1, lane 1 (A5) differed from the public reference{where}. "
+                      "No group result was sent.")
+            with self.subTest(where=where):
+                grants = self.client.request_many([self.a, self.b], Terms(), verify=compare)
+                first, second = grants.leases
+                self.fake.revoke(second._key, notice)
+                with self.assertRaises(LeaseEnded) as failure:
+                    second._call("snapshot")
+                self.assertEqual(str(failure.exception), notice)
+                self.assertEqual(first.status()["used"], 0)
+                grants.close()
+
     def test_two_providers_with_revocation_during_read(self):
         self.fake.offers[PINS[1]] = (128, 300)
         grants = self.client.request_many(

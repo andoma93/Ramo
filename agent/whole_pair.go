@@ -97,7 +97,7 @@ func wholeAnswer(f wholeFixture, r wholeResult) ([]byte, error) {
 	return reply, nil
 }
 
-// A digest covers an entire public answer, not individual tokens.
+// Find the first rejected lane using the original full-answer digests.
 func wholeMismatchLane(f wholeFixture, r wholeResult) int {
 	if len(f.Hashes) == 4 && len(f.Prompts) == 4 && len(r.Tokens) == 4 {
 		for i, ids := range r.Tokens {
@@ -111,14 +111,18 @@ func wholeMismatchLane(f wholeFixture, r wholeResult) int {
 
 // Each side renders its own text. The 24 names follow the public provider
 // schedule in examples/whole_requests.py, in order, group and lane order.
-func wholeMismatchNotice(order byte, phase, lane int) string {
+func wholeMismatchNotice(order byte, phase, lane int, at wholePosition) string {
 	names := [2][3][4]string{
 		{{"A5", "A6", "A7", "A8"}, {"B1", "B2", "B3", "B4"}, {"B9", "B10", "B11", "B12"}},
 		{{"B8", "B7", "B6", "B5"}, {"A12", "A11", "A10", "A9"}, {"A4", "A3", "A2", "A1"}},
 	}
 	if int(order) < len(names) && phase >= 1 && phase <= len(names[order]) && lane >= 1 && lane <= 4 {
-		return fmt.Sprintf("Qwen3 order %d, group %d, lane %d (%s) differed from the public reference. No group result was sent.",
-			order+1, phase, lane, names[order][phase-1][lane-1])
+		where := ""
+		if at > 0 && at <= 32 {
+			where = fmt.Sprintf(" at token %d", at)
+		}
+		return fmt.Sprintf("Qwen3 order %d, group %d, lane %d (%s) differed from the public reference%s. No group result was sent.",
+			order+1, phase, lane, names[order][phase-1][lane-1], where)
 	}
 	return wholeFailureNotice(order, phase, errWholeMismatch)
 }
@@ -130,8 +134,16 @@ const (
 	wholeReasonCount   = 6
 )
 
-// The only extension to "closed" is a fixed code 1..36 bound to the TLS
-// grant. The last committed phase points to the still unacknowledged group.
+// Legacy closes omit the position. Only reasons 1..4 may add a position.
+func (p packet) validWholeFailure() bool {
+	if p.QwenFailure == 0 {
+		return p.QwenMismatchAt == 0
+	}
+	return p.Op == "closed" && p.QwenFailure <= 6*wholeReasonCount &&
+		(p.QwenMismatchAt == 0 || (p.QwenMismatchAt <= 32 && (p.QwenFailure-1)%wholeReasonCount < 4))
+}
+
+// The code binds the close to the unacknowledged group on this TLS grant.
 func (s *session) wholeFailureCode(reason int) byte {
 	b := s.bank
 	if s.State != "active" || s.Workload != "catalog" || s.Caller != "sdk" || !s.Trusted || !s.Unlimited ||
@@ -142,22 +154,25 @@ func (s *session) wholeFailureCode(reason int) byte {
 	return (b.wholeOrder*3+b.wholePhase-1)*wholeReasonCount + byte(reason)
 }
 
-func (a *agent) finishWholeFailure(s *session, notice string, reason int) {
+func (a *agent) finishWholeFailure(s *session, notice string, reason int, at wholePosition) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if reason != 0 && s.whole && a.wholeAllowedLocked(s) {
 		s.wholeFailure = s.wholeFailureCode(reason)
+		if s.wholeFailure != 0 && reason <= 4 && at <= 32 {
+			s.wholeMismatchAt = at
+		}
 	}
 	a.endLocked(s, notice)
 }
 
 func (a *agent) wholeCloseNoticeLocked(s *session, p packet) string {
 	if a.caller != "sdk" || a.sdkLinks == nil || !a.live(s) || s == a.in || s.wholePending == 0 ||
-		s.wholePending != s.bank.wholePhase || !a.catalog.allowed(qwenModel) || p.QwenFailure == 0 {
+		s.wholePending != s.bank.wholePhase || !a.catalog.allowed(qwenModel) || p.QwenFailure == 0 || !p.validWholeFailure() {
 		return ""
 	}
 	reason := int((p.QwenFailure-1)%wholeReasonCount) + 1
-	if p != (packet{Op: "closed", Id: s.wire, QwenFailure: s.wholeFailureCode(reason)}) {
+	if p != (packet{Op: "closed", Id: s.wire, QwenFailure: s.wholeFailureCode(reason), QwenMismatchAt: p.QwenMismatchAt}) {
 		return ""
 	}
 	order, phase := s.bank.wholeOrder, int(s.bank.wholePhase)
@@ -167,7 +182,7 @@ func (a *agent) wholeCloseNoticeLocked(s *session, p packet) string {
 	case wholeWorkerStopped:
 		return fmt.Sprintf("The provider's Qwen3 worker stopped during order %d, group %d.", order+1, phase)
 	default:
-		return wholeMismatchNotice(order, phase, reason)
+		return wholeMismatchNotice(order, phase, reason, p.QwenMismatchAt)
 	}
 }
 
@@ -196,7 +211,7 @@ func readWholeCommands(ctx context.Context, c net.Conn, in *bufio.Reader, out ch
 	}
 }
 
-// Only a fixed public group failure code may leave the provider. Never send
+// Only a fixed code and optional token position may leave the provider. Never send
 // process output, paths, or partial results to the requester.
 func wholeFailureNotice(order byte, phase int, cause error) string {
 	switch {
@@ -234,9 +249,10 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 	// if the control channel has already cancelled this session.
 	var notice string
 	var failure int
+	var at wholePosition
 	defer func() {
 		if notice != "" && ctx.Err() == nil {
-			a.finishWholeFailure(s, notice, failure)
+			a.finishWholeFailure(s, notice, failure, at)
 		}
 	}()
 	cancel := context.AfterFunc(ctx, func() { c.Close() })
@@ -306,7 +322,8 @@ func (a *agent) serveWhole(c net.Conn, in *bufio.Reader, s *session, body []byte
 			reply, err = wholeAnswer(f, result)
 			if err != nil {
 				failure = wholeMismatchLane(f, result)
-				notice = wholeMismatchNotice(order, phase, failure)
+				at = wholeMismatchAt(order, phase, failure, f, result)
+				notice = wholeMismatchNotice(order, phase, failure, at)
 				return
 			}
 		}

@@ -40,7 +40,7 @@ func receive(c net.Conn) (packet, error) {
 		return p, e
 	}
 	err := strictJSON(b, &p)
-	if p.QwenFailure != 0 && p.Op != "closed" {
+	if !p.validWholeFailure() {
 		return packet{}, errProtocol
 	}
 	return p, err
@@ -382,7 +382,7 @@ func (a *agent) control(c *tls.Conn, s *session, provider bool) {
 				// Cancellation publishes the provider's final, immutable code.
 				p.Op = "closed"
 				if provider && s.wholeFailure != 0 {
-					p.Id, p.QwenFailure = s.wire, s.wholeFailure
+					p.Id, p.QwenFailure, p.QwenMismatchAt = s.wire, s.wholeFailure, s.wholeMismatchAt
 				}
 				send(c, p)
 				return

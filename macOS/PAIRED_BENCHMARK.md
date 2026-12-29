@@ -1,12 +1,12 @@
 # Running the paired Qwen benchmark
 
-**Ramo 0.32.0 uses saved computer trust for every paired run.** This includes computers you already trust when you upgrade. Once the provider is set up, a trusted requester can run either public order repeatedly, including after a restart. No one needs to open the benchmark panel on the provider.
+**Ramo 0.33.0 uses saved computer trust for every paired run.** This includes computers you already trust when you upgrade. Once the provider is set up, a trusted requester can run either public order repeatedly, including after a restart. No one needs to open the benchmark panel on the provider.
 
 The provider needs Ramo on Apple silicon, the verified model and enough free memory. Start the test from the matching development runner on the requester. The public SDK release does not include that runner. For a test with the app alone, use the [offline benchmark](QWEN_BENCHMARK.md).
 
 ## Set up the two Macs
 
-1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.32.0 and select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
+1. On both Macs choose **Check for Updates… → Install Update → Install and Relaunch**. Verify that both show 0.33.0 and select the same network. For a comparison, use AC power, at least 50% battery charge and no Low Power Mode. Finish other model jobs.
 2. On the provider, open **Fingerprint & devices** and check the requester's full fingerprint against the one on the requesting Mac. Verify that the provider trusts the requester. [Computer trust](../RESOURCES.md#grant-and-revoke-access) covers all supported workloads within the provider's settings. **Once** and **Limited** do not cover this benchmark.
 3. On both Macs open **Cluster models** and review access before enabling **Qwen3 30B A3B · 4-bit**. For a first install, use **Prepare now** or **Import** and wait for verification. After relaunch the provider can verify its existing copy offline when a trusted order arrives. The paired benchmark never downloads the model or transfers weights between Macs.
 4. On the provider, enable **Offer memory** on the chosen network and set **Sharing limit** to at least 4,096 MiB. This limit also applies to other approved workloads. Keep at least 4,096 MiB available beyond the host reserve. A 16 GiB Mac needs at least 6,144 MiB available. The process budget includes a 2,048 MiB expert cache.
@@ -34,13 +34,19 @@ The method `Client.capacity_snapshot(target, link=link, fingerprint=provider_pin
 
 A low saved limit and low available memory are independent. If the limit is too low, **Use 4,096 MiB for the Qwen3 benchmark** fills the field when the current estimate allows it. Review the risk and press **Save limit** to change the quota. Memory pressure may prevent a run even when the displayed numbers look sufficient. The agent checks again at admission and startup. A successful reading guarantees neither free memory later nor permission to run.
 
+## Checking numerical consistency
+
+Ramo 0.33.0 changes how the M2 Pro processes the initial prompt in the offline and paired Qwen benchmarks. For short prompts it computes keys and values together. The router and longer projections use an explicit sum order to reproduce the M5 calculation. The change leaves single-token decoding, general stage requests and the M5 path alone. It uses the real GPU reported by Metal. No architecture override is required.
+
+To check the projections on an Apple silicon development Mac, run `RAMO_TEST_PREFILL=1 sh macOS/build.sh`. The test uses synthetic tensors for all 12 public prefix lengths. It compares all 60 output arrays with a fixed M5 digest. A successful projection test is only the first check. Run both complete orders on the physical Macs before reporting throughput.
+
 ## Reading the result
 
 Each order runs 27 requests with 32 output tokens each. The requester keeps 15 and the provider runs 12. Compare the time to the first complete answer, last answer and final release against all 27 running locally in the same order. Aggregate throughput counts all 864 tokens in the session. It does not measure how fast one conversation decodes. A local simulation cannot establish a speedup on two computers.
 
 ## If a public group stops
 
-On the provider, look for a local notice in Ramo. From 0.30.1, checkpoint verification, worker startup, memory protection and generation failures have distinct notices. A reference mismatch identifies the order and group using one-based numbers, as in the offline benchmark. The worker discards incorrect replies. The requester receives no private error details. From 0.31.0 the two Macs can also identify the first mismatched public prompt in a failed group. The label identifies a full reply. It cannot locate the first differing token. No partial group counts toward throughput. A generic disconnection alone does not establish a mismatch or a memory problem.
+On the provider, look for a local notice in Ramo. From 0.30.1, checkpoint verification, worker startup, memory protection and generation failures have distinct notices. A reference mismatch identifies the order and group using one-based numbers, as in the offline benchmark. The worker discards incorrect replies. The requester receives no private error details. From 0.31.0 the two Macs can also identify the first mismatched public prompt in a failed group. With 0.33.0 on both Macs, a rejected reply can also identify the first different token, counted from 1 to 32. The position is diagnostic only. Both agents still require the original full-answer hashes. No partial group counts toward throughput. A generic disconnection alone does not establish a mismatch or a memory problem.
 
 For an authorized public group, the requester can also distinguish a worker failure from a stop to protect memory. These fixed codes carry no worker output, prompt text or device information. An interrupted connection may still give only a generic closure.
 

@@ -356,7 +356,7 @@ func TestWholePairMismatchNotice(t *testing.T) {
 		if reply, err := wholeAnswer(f, r); err == nil || reply != nil {
 			t.Fatal("Returned part of a mismatched group.")
 		}
-		notice := wholeMismatchNotice(trial.order, trial.phase, wholeMismatchLane(f, r))
+		notice := wholeMismatchNotice(trial.order, trial.phase, wholeMismatchLane(f, r), 0)
 		want := fmt.Sprintf("Qwen3 order %d, group %d, lane %d (%s) differed from the public reference. No group result was sent.",
 			trial.order+1, trial.phase, trial.lane, trial.name)
 		if notice != want {
@@ -364,7 +364,7 @@ func TestWholePairMismatchNotice(t *testing.T) {
 		}
 	}
 	missing := wholeResult{Tokens: [][]uint32{{123456}}}
-	if wholeMismatchNotice(0, 1, wholeMismatchLane(f, missing)) != wholeFailureNotice(0, 1, errWholeMismatch) {
+	if wholeMismatchNotice(0, 1, wholeMismatchLane(f, missing), 0) != wholeFailureNotice(0, 1, errWholeMismatch) {
 		t.Fatal("An incomplete group cannot identify a public lane.")
 	}
 }
@@ -393,7 +393,7 @@ func wholeControlPair(t *testing.T) (a *agent, out *session, b *agent, in *sessi
 
 func TestWholePairFailureControl(t *testing.T) {
 	for reason, want := range map[int]string{
-		3:                  "order 2, group 2, lane 3 (A10)",
+		3:                  "order 2, group 2, lane 3 (A10) differed from the public reference at token 17",
 		wholeWorkerStopped: "worker stopped during order 2, group 2",
 		wholeMemoryStopped: "order 2, group 2 to protect memory",
 	} {
@@ -414,7 +414,7 @@ func TestWholePairFailureControl(t *testing.T) {
 			d.Close()
 			if err == nil {
 				time.Sleep(10 * time.Millisecond)
-				b.finishWholeFailure(in, "private provider message", reason)
+				b.finishWholeFailure(in, "private provider message", reason, 17)
 			}
 		}()
 		var result reply
@@ -466,7 +466,7 @@ func TestWholePairFailureScope(t *testing.T) {
 		t.Fatal("An untrusted grant received a diagnostic.")
 	}
 	b.action(command{Op: "stopWholeBenchmark", Fingerprint: b.me.fingerprint, Id: in.Id})
-	b.finishWholeFailure(in, "private", wholeMemoryStopped)
+	b.finishWholeFailure(in, "private", wholeMemoryStopped, 0)
 	if in.wholeFailure != 0 {
 		t.Fatal("An expired grant sent a diagnostic.")
 	}

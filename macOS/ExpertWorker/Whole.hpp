@@ -114,6 +114,7 @@ class WholeQwen {
     std::array<Arrays, layerCount> layers;
     std::array<std::vector<Plane>, layerCount> experts;
     Arrays embed, head;
+    const bool alignPrefix = prefill::needsAlignment();
     StreamedBank bank;
     std::uint64_t peak = 0;
 
@@ -138,7 +139,8 @@ class WholeQwen {
             Arrays residuals, inputs, routes, scores;
             for (int i = 0; i < n; ++i) {
                 auto& seq = lanes[i];
-                auto r = Provider::route(layers[layer], 0, seq.cache[layer], states[i], seq.position);
+                auto r = Provider::route(layers[layer], 0, seq.cache[layer], states[i], seq.position,
+                                         prefix && alignPrefix);
                 residuals.push_back(r.residual);
                 inputs.push_back(r.hidden);
                 routes.push_back(r.indices);

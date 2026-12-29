@@ -1,6 +1,6 @@
 # Ramo protocol v3
 
-**Developer preview 0.32.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
+**Developer preview 0.33.0.** Upgrade both peers and use a matching local agent and SDK. Protocol v2 peers from 0.3.x cannot join a v3 session. Open-ended sessions, the optional `qwen` and `stage` workloads and grants above 1 GiB require support on both v3 peers. Use trusted links, non-sensitive inputs and weights you have permission to share.
 
 ## Local callers
 
@@ -41,7 +41,7 @@ On each selected link a provider publishes `_ramo._tcp` with a temporary alias, 
 | --- | --- | --- | --- |
 | `run` | `id` | 32 uppercase hexadecimal characters | Temporary ID used to group routes |
 | `v` | `protocolVersion` | `3` | Wire revision, also checked by TLS |
-| `app` | `appVersion` | `0.32.0` | Ramo release bundled with the provider agent |
+| `app` | `appVersion` | `0.33.0` | Ramo release bundled with the provider agent |
 | `os` | `os` | `macOS` | macOS, Linux or Windows |
 | `osv` | `osVersion` | `27.0` | Coarse macOS product, Linux kernel or Windows release when available |
 
@@ -254,6 +254,8 @@ Operation 12 takes the model and revision header used by operation 9 followed by
 ### Paired public benchmark
 
 Since 0.31.0 an authorized provider can report why an active public group was rejected. The authenticated `closed` packet carries the grant ID and a fixed `qwenFailure` code. Each group has six codes, one for each of the four mismatched public lanes, one for worker failure and one for the memory guard. The requester checks the grant, order and outstanding group and renders its own message. No error strings or rejected answers cross the network. A lost control connection can still leave the reason unknown.
+
+Starting with 0.33.0, a rejected lane may include a one-based `qwenMismatchAt` in the range 1–32. The provider compares hashes of successive prefixes only after the original full-answer check has failed. Prefix hashes are local to the agent. They never enter the worker. A missing position leaves the original failure intact. Worker and memory failures cannot include a position. Use matching agents for this diagnostic.
 
 Operation 13 runs the [paired public benchmark](../macOS/PAIRED_BENCHMARK.md) for a single verified Qwen revision. From 0.32.0 the provider authorizes each order using its existing computer trust, including after relaunch. It requires a trusted, open-ended 4,096 MiB catalog grant from the integrated SDK, an active offer on the selected link and the enabled local model. The provider rechecks access and memory on each run. After an interruption or completion the requester can start either order in a fresh grant without a new approval.
 

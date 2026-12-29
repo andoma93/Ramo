@@ -24,6 +24,10 @@ func TestWholePairNativeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal("Invalid public fixtures.")
 	}
+	prefixes, err := wholePrefixes(wholePrefixData)
+	if err != nil {
+		t.Fatal("Invalid public prefix table.")
+	}
 	for order, fixtures := range orders {
 		if selected != "" && selected != strconv.Itoa(order) {
 			continue
@@ -107,6 +111,15 @@ func TestWholePairNativeRoundTrip(t *testing.T) {
 					if !wholeMatches(f, r) || r.KVBytes != kv || r.PeakBytes < kv || r.PeakBytes > wholeBudgetMiB*MiB ||
 						r.FirstTokenNs == 0 || r.FirstTokenNs > r.ElapsedNs || r.ElapsedNs > uint64(report.PhaseNs[phase]) {
 						t.Fatalf("Invalid public answers or metrics at phase %d.", phase)
+					}
+					// The native worker's verified answers independently
+					// check each diagnostic prefix against the original model.
+					for lane, ids := range r.Tokens {
+						for i, digest := range prefixes[order][phase-1][lane] {
+							if !wholeLaneMatches(ids[:i+1], i+1, digest) {
+								t.Fatalf("Invalid prefix at group %d, lane %d, position %d.", phase, lane+1, i+1)
+							}
+						}
 					}
 					report.Matched += len(r.Tokens)
 					r.Tokens = nil

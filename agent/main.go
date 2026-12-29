@@ -74,6 +74,7 @@ type session struct {
 	wholeSent       bool
 	wholePending    byte // Requester is waiting for this public group.
 	wholeFailure    byte // Provider sets this just before cancelling the grant.
+	wholeMismatchAt wholePosition
 	catalogApproved bool
 	profileSent     bool
 	timing          cpuTiming

@@ -304,7 +304,7 @@ struct WholeBenchmarkPane: View {
                     }
                     Divider()
                     Label("Trusted computers", systemImage: "checkmark.shield").fontWeight(.semibold)
-                    Text("With Offer memory on, trusted computers can run these public groups automatically within a 4,096 MiB budget. They receive verified replies, timings, memory statistics and the first mismatched prompt number if a group fails.")
+                    Text("With Offer memory on, trusted computers can run these public groups automatically within a 4,096 MiB budget. They receive verified replies, timings and memory statistics. If a reply differs, Ramo can report the prompt label and first differing token position. No replies from that group are sent.")
                         .font(.callout).foregroundStyle(.secondary)
                     if let issue = model.benchmarkIssue(fingerprint: fingerprint), issue != localIssue {
                         Text(issue).font(.callout).foregroundStyle(.secondary)

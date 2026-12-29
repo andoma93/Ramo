@@ -36,6 +36,8 @@ void require(bool valid) {
     if (!valid) throw Invalid{};
 }
 
+#include "Prefill.hpp"
+
 struct Layout {
     int experts;
     int width;
@@ -333,30 +335,35 @@ public:
     };
 
     static Route route(const std::vector<mx::array>& tensors, std::size_t base,
-                       KVCache& cache, const mx::array& x, int pos) {
+                       KVCache& cache, const mx::array& x, int pos, bool alignPrefix = false) {
         const int rows = x.shape(1);
         auto norm = [&](const mx::array& input, Field index) {
             return mx::fast::rms_norm(input, tensors[base + index], 1e-6f);
         };
+        const bool align = alignPrefix && pos == 0 && rows >= 4 && rows <= 21;
         auto linear = [&](const mx::array& input, Field index) {
             auto i = base + index;
+            if (align && (index == router || rows > 16)) {
+                return prefill::wide(input, tensors[i], tensors[i + 1], tensors[i + 2]);
+            }
             return mx::quantized_matmul(input, tensors[i], tensors[i + 1], tensors[i + 2],
                                         true, 64, 4, "affine");
         };
         auto transpose = [](const mx::array& input) {
             return mx::transpose(input, {0, 2, 1, 3});
         };
-        auto project = [&](const mx::array& input, Field index, int count) {
-            return mx::reshape(linear(input, index), {1, rows, count, headDim});
-        };
         auto rope = [&](const mx::array& input) {
             return mx::fast::rope(transpose(input), headDim, false, 1000000.0f, 1.0f, pos);
         };
 
         auto normalized = norm(x, inputNorm);
-        auto q = rope(norm(project(normalized, query, heads), queryNorm));
-        auto k = rope(norm(project(normalized, key, kvHeads), keyNorm));
-        auto v = transpose(project(normalized, value, kvHeads));
+        auto q = rope(norm(mx::reshape(linear(normalized, query), {1, rows, heads, headDim}), queryNorm));
+        auto [rawK, rawV] = align && rows <= 16
+            ? prefill::joinedKV(normalized, tensors, base + key, base + value)
+            : std::pair{linear(normalized, key), linear(normalized, value)};
+        const mx::Shape kvShape{1, rows, kvHeads, headDim};
+        auto k = rope(norm(mx::reshape(rawK, kvShape), keyNorm));
+        auto v = transpose(mx::reshape(rawV, kvShape));
         auto keys = KVCache::append(cache.keys, k, pos);
         auto values = KVCache::append(cache.values, v, pos);
         auto attended = mx::fast::scaled_dot_product_attention(
