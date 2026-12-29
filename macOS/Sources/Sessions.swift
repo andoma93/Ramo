@@ -901,7 +901,7 @@ struct DevicesSheet: View {
                     .foregroundStyle(status.active ? Color.accentColor : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Choose ramo for a short answer or ramo-team for two independent opinions and a final answer on this Mac. Prepare the model on the computers you want to use.")
+            Text("Choose ramo for a short answer or ramo-team for two opinions and a final answer on this Mac. Ramo decides where to run each task and when to run both at once.")
             if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
                 Label("Choose a cluster model before asking your first question.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)

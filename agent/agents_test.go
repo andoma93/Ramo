@@ -129,6 +129,29 @@ func TestAgentsQueueAndScope(t *testing.T) {
 		}
 	}
 	check(2)
+	remote := func(b *agentBatch, slots int) {
+		t.Helper()
+		check(2)
+		w := b.workers(task)[1]
+		if w.ID != pin || w.Group == "" || w.Group != b.id || w.Slots != slots {
+			t.Fatalf("unexpected remote group or capacity, slots=%d", w.Slots)
+		}
+	}
+	remote(batch, 1)
+	route.paired = true
+	remote(batch, 2)
+	remote(other, 2)
+	if batch.id == other.id {
+		t.Fatal("two independent requests could share a grant")
+	}
+	route.MiB--
+	remote(batch, 1)
+	route.MiB++
+	a.team.reserved[pin] = time.Time{}
+	remote(batch, 1)
+	batch.release(pin)
+	remote(batch, 2)
+	delete(a.team.reserved, pin)
 	task.localOnly = true
 	check(1)
 	task.localOnly = false

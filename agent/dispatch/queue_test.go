@@ -388,8 +388,8 @@ func TestNoSpeculativeWait(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				q := New(2)
-				a := Worker{"a", "m", ms, ms, ms}
-				b := Worker{"b", "m", time.Second, time.Second, time.Second}
+				a := Worker{ID: "a", Model: "m", Setup: ms, Prefill: ms, Decode: ms}
+				b := Worker{ID: "b", Model: "m", Setup: time.Second, Prefill: time.Second, Decode: time.Second}
 				busy := a
 				busy.Model = tc.running.Model
 				q.observe(a, tc.active)

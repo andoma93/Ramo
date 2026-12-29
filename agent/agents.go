@@ -20,6 +20,7 @@ type agentTeam struct {
 	preparing   chan struct{}
 	active      map[*agentBatch]context.CancelFunc
 	outstanding int
+	local       int
 	reserved    map[string]time.Time
 }
 type agentBatch struct {
@@ -27,6 +28,8 @@ type agentBatch struct {
 	ctx   context.Context
 	group string
 	size  int
+	id    string
+	joins map[string]chan peerPartner
 }
 
 func (t *agentTeam) busy() bool { return t != nil && len(t.active) > 0 }
@@ -54,6 +57,9 @@ type agentResult struct {
 	WaitMS           int64  `json:"wait_ms"`
 	RunMS            int64  `json:"run_ms"`
 	Attempts         int    `json:"attempts"`
+	Slots            int    `json:"slots"`
+	Parallel         bool   `json:"parallel"`
+	Calibration      bool   `json:"calibration,omitempty"`
 	pin              string
 }
 
@@ -101,7 +107,7 @@ func (b *openCodeBridge) beginAgents(ctx context.Context, n int) (*agentBatch, e
 		return nil, dispatch.ErrFull
 	}
 	run, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	job := &agentBatch{b, run, a.cluster.ActiveID, n}
+	job := &agentBatch{openCodeBridge: b, ctx: run, group: a.cluster.ActiveID, size: n, id: randomID(), joins: make(map[string]chan peerPartner)}
 	a.team.active[job] = cancel
 	a.team.outstanding += n
 	a.changed()
@@ -205,19 +211,28 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 	}
 	var choices []dispatch.Worker
 	if a.localModelLocked(t.Model) && a.pressureSamples == 0 {
-		choices = append(choices, dispatch.Worker{ID: "local", Model: t.Model})
+		slots := 1
+		if a.metalPairLocked(false) {
+			slots = 2
+		}
+		choices = append(choices, dispatch.Worker{ID: "local", Model: t.Model, Slots: slots, TrackStart: true})
 	}
 	if t.localOnly || b.group == "" {
 		return choices
 	}
 	for _, r := range a.targetsLocked(t.m.code, a.team.reserved) {
 		if r.agents && r.Ready&(1<<t.m.code) != 0 {
-			choices = append(choices, dispatch.Worker{ID: r.pin, Model: t.Model, Setup: r.latency})
+			w := dispatch.Worker{ID: r.pin, Model: t.Model, Setup: r.latency, Slots: 1, Group: b.id, TrackStart: true}
+			released, seen := a.team.reserved[r.pin]
+			if b.size > 1 && r.acceptsPair() && (!seen || !released.IsZero()) {
+				w.Slots = 2
+			}
+			choices = append(choices, w)
 		}
 	}
 	return choices
 }
-func (b *agentBatch) attach(m largeModel, pin string) (*agent, []route, string) {
+func (b *agentBatch) attach(m largeModel, pin string, paired bool) (*agent, []route, string) {
 	a := b.owner
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -225,7 +240,7 @@ func (b *agentBatch) attach(m largeModel, pin string) (*agent, []route, string) 
 		return nil, nil, ""
 	}
 	for _, r := range a.targetsLocked(m.code, a.team.reserved) {
-		if r.pin != pin || !r.agents || r.Ready&(1<<m.code) == 0 {
+		if r.pin != pin || !r.agents || r.Ready&(1<<m.code) == 0 || paired && !r.acceptsPair() {
 			continue
 		}
 		routes := a.routesLocked(command{Peer: r.peer})
@@ -234,6 +249,7 @@ func (b *agentBatch) attach(m largeModel, pin string) (*agent, []route, string) 
 			bridge.links[link.link] = a.links[link.link].networkKey(a.me.fingerprint)
 		}
 		a.team.reserved[r.pin] = time.Time{}
+		a.changed()
 		return bridge.outbound(a.me, a.worker, a.run), routes, r.Name
 	}
 	return nil, nil, ""
@@ -247,6 +263,7 @@ func (b *agentBatch) release(pin string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.team.reserved[pin] = time.Now()
+	a.changed()
 }
 
 func (t preparedTask) tokenBytes(dst []byte) []byte {
@@ -264,61 +281,39 @@ func (b *agentBatch) run(ctx context.Context, t preparedTask) (agentResult, erro
 		started := time.Now()
 		var empty dispatch.Sample
 		if w.ID == "local" {
-			if !b.allowed(t.m, "") {
-				return empty, errAgent
+			if err := b.acquireLocal(t.m, w); err != nil {
+				return empty, err
 			}
-			// A complete stage reads its weights on demand. Keep one 2 GiB
-			// worker per agent, including on the coordinating Mac.
+			defer b.releaseLocal()
 			e, err := a.openLarge(ctx, t.m, 0, t.m.layers, uint16(len(t.input.ids)-1))
 			if err != nil {
+				if w.Slots == 2 {
+					return empty, dispatch.ErrSerial
+				}
 				return empty, dispatch.Retry(dispatch.ErrUnavailable)
 			}
 			defer func() { e.cancel(); <-e.done }()
 			result.Worker = "This Mac"
+			dispatch.Begin(ctx)
 			row := generateAgent(ctx, t.m, t.tokenBytes(nil), t.MaxTokens, func() bool {
 				return b.allowed(t.m, "")
 			}, e.largeStep)
 			return unpackAgent(t, row, time.Since(started), &result)
 		}
-		child, routes, label := b.attach(t.m, w.ID)
-		if child == nil {
-			return empty, dispatch.Retry(errAgent)
+		reply := b.peerTask(ctx, w, t)
+		if reply.err != nil {
+			return empty, reply.err
 		}
-		defer b.release(w.ID)
-		reset := sync.OnceFunc(func() { child.action(command{Op: "reset"}) })
-		defer reset()
-		defer context.AfterFunc(ctx, reset)()
-		s, problem := child.largeSession(ctx, routes)
-		if problem != "" || s == nil || s.Fingerprint != w.ID {
-			return empty, dispatch.Retry(errAgent)
+		result.Worker, result.pin = reply.label, w.ID
+		elapsed := time.Since(started)
+		if reply.pairedTotal < 0 || reply.pairedTotal > elapsed {
+			return empty, errProtocol
 		}
-		if !b.allowed(t.m, w.ID) || ctx.Err() != nil {
-			return empty, errAgent
+		sample, err := unpackAgent(t, reply.data, elapsed, &result)
+		if reply.pairedTotal > 0 {
+			sample.Setup = elapsed - reply.pairedTotal
 		}
-		if _, err := child.expertCall(s, t.m.header(agentInit, 0, uint16(len(t.input.ids)-1))); err != nil {
-			return empty, dispatch.Retry(errAgent)
-		}
-		if !b.allowed(t.m, w.ID) || ctx.Err() != nil {
-			return empty, errAgent
-		}
-		body := t.m.header(agentSubmit, byte(t.MaxTokens), uint16(len(t.input.ids)))
-		body = t.tokenBytes(body)
-		// From this point even an ambiguous network error must not replay a task.
-		if _, err := child.expertCall(s, body); err != nil {
-			return empty, errAgent
-		}
-		for ctx.Err() == nil && b.allowed(t.m, w.ID) {
-			data, err := child.expertCall(s, t.m.header(agentCollect, 0, 0))
-			if err != nil {
-				return empty, errAgent
-			}
-			if data[1] == 0 {
-				continue
-			}
-			result.Worker, result.pin = label, w.ID
-			return unpackAgent(t, data, time.Since(started), &result)
-		}
-		return empty, errAgent
+		return sample, err
 	})
 	if err != nil || !b.allowed(t.m, result.pin) {
 		if err == nil {
@@ -326,6 +321,8 @@ func (b *agentBatch) run(ctx context.Context, t preparedTask) (agentResult, erro
 		}
 		return agentResult{}, err
 	}
+	result.Slots, result.Parallel = placement.Slots, placement.Parallel
+	result.Calibration = placement.Calibration
 	result.WaitMS, result.RunMS, result.Attempts = placement.Wait.Milliseconds(), placement.Run.Milliseconds(), placement.Attempts
 	return result, nil
 }

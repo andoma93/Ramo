@@ -201,7 +201,14 @@ func (a *agent) displayGeneration(g *clusterGeneration, status string, text stri
 }
 
 func (child *agent) largeSession(ctx context.Context, routes []route) (*session, string) {
-	request := command{Op: "request", Id: randomID(), Mib: largeBudgetMiB, Seconds: 600, Workload: "catalog", Cpu: true, Gpu: true, Model: true, Unlimited: true, Reconnect: true}
+	return child.modelSession(ctx, routes, largeBudgetMiB)
+}
+
+func (child *agent) modelSession(ctx context.Context, routes []route, mib int) (*session, string) {
+	if mib != largeBudgetMiB && mib != agentPairBudgetMiB {
+		return nil, "Invalid model reservation."
+	}
+	request := command{Op: "request", Id: randomID(), Mib: mib, Seconds: 600, Workload: "catalog", Cpu: true, Gpu: true, Model: true, Unlimited: true, Reconnect: true}
 	requestID := request.Id
 	child.mu.Lock()
 	if ctx.Err() != nil {
@@ -230,7 +237,7 @@ func (child *agent) largeSession(ctx context.Context, routes []route) (*session,
 			return nil, "Check mutual trust and at least 2 GiB of available cluster capacity."
 		}
 		s := child.out[0]
-		state, valid := s.State, child.live(s) && s.Reconnect && s.RequestID == requestID && s.Mib == largeBudgetMiB
+		state, valid := s.State, child.live(s) && s.Reconnect && s.RequestID == requestID && s.Mib == mib
 		request.Op, request.Id = "confirm", s.Id
 		if state == "active" {
 			valid = valid && s.Trusted && s.Unlimited

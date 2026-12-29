@@ -51,11 +51,11 @@ func (bank expertBank) planAgent(m largeModel, body []byte) (expertBank, int, er
 }
 
 func (a *agent) agentReply(s *session, m largeModel, body []byte) ([]byte, error) {
-	if body[22] == agentSubmit {
-		if s.answer != nil || s.compute == nil {
+	phase := body[22]
+	if phase == agentSubmit || phase == agentPairSubmit {
+		if s.answer != nil || s.compute == nil || (phase == agentPairSubmit) != (s.pairCompute != nil) {
 			return nil, errProtocol
 		}
-		step := s.compute.largeStep
 		out := make(chan []byte, 1)
 		s.answer = out
 		// The provider generates the entire answer without waiting for the network.
@@ -67,26 +67,35 @@ func (a *agent) agentReply(s *session, m largeModel, body []byte) ([]byte, error
 				defer a.mu.Unlock()
 				return a.authorizedLocked(s) && a.catalog.allowed(m.id)
 			}
-			if reply := generateAgent(s.ctx, m, body[largeHeader:], int(body[23]), allowed, step); reply != nil {
+			var reply []byte
+			if phase == agentPairSubmit {
+				reply = a.generateAgentPair(s, m, body, allowed)
+			} else {
+				reply = generateAgent(s.ctx, m, body[largeHeader:], int(body[23]), allowed, s.compute.largeStep)
+			}
+			if reply != nil {
 				out <- reply
 			}
 		}()
 		return []byte{1}, nil
 	}
-	if s.answer == nil {
+	if s.answer == nil || (phase == agentPairCollect) != (s.pairCompute != nil) {
 		return nil, errProtocol
 	}
 	select {
 	case <-s.ctx.Done():
 		return nil, errUnavailable
 	case result := <-s.answer:
-		if result == nil {
+		if result == nil || s.ctx.Err() != nil {
 			return nil, errUnavailable
 		}
 		return result, nil
 	case <-time.After(5 * time.Second):
 		heartbeat := make([]byte, agentReplySize)
 		heartbeat[0] = 1
+		if phase == agentPairCollect {
+			heartbeat = append(heartbeat, heartbeat...)
+		}
 		return heartbeat, nil
 	}
 }

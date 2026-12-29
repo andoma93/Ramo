@@ -5,35 +5,38 @@ import (
 	"time"
 )
 
-// Called with the agent lock held. Only a supervised child of the
+// Called with the agent lock held. Only supervised children of the
 // provider can be sampled. No process identifiers enter the protocol.
-func (a *agent) grantProcessLocked() *os.Process {
+func (a *agent) grantProcessesLocked() (children [2]*os.Process) {
 	s := a.in
 	if !a.live(s) || s.State != "active" {
-		return nil
+		return children
 	}
-	var child *os.Process
-	var exited <-chan struct{}
-	switch {
-	case s.worker != nil:
-		child, exited = s.worker.cmd.Process, s.worker.exited
-	case s.compute != nil:
-		child, exited = s.compute.process, s.compute.done
+	running := func(child *os.Process, exited <-chan struct{}) *os.Process {
+		select {
+		case <-exited:
+			return nil
+		default:
+			return child
+		}
 	}
-	select {
-	case <-exited:
-		return nil
-	default:
-		return child
+	if s.worker != nil {
+		children[0] = running(s.worker.cmd.Process, s.worker.exited)
+	} else if s.compute != nil {
+		children[0] = running(s.compute.process, s.compute.done)
+		if s.pairCompute != nil {
+			children[1] = running(s.pairCompute.process, s.pairCompute.done)
+		}
 	}
+	return children
 }
 
-// Desktop-only observation of the child process. The OS may count shared
-// pages. This value never participates in quota or admission decisions.
+// Desktop-only observation. Shared pages may appear in both resident sets.
+// This value never participates in quota or admission decisions.
 func (a *agent) sampleWorkerRSS() {
 	a.mu.Lock()
-	child := a.grantProcessLocked()
-	if child == nil || time.Since(a.lastRSSSample) < time.Second {
+	children := a.grantProcessesLocked()
+	if children[0] == nil || time.Since(a.lastRSSSample) < time.Second {
 		a.mu.Unlock()
 		return
 	}
@@ -41,10 +44,13 @@ func (a *agent) sampleWorkerRSS() {
 	a.mu.Unlock()
 
 	// Release, worker replacement and revocation can proceed during OS I/O.
-	rss := workerRSS(child)
+	rss := max(0, workerRSS(children[0]))
+	if children[1] != nil {
+		rss += max(0, workerRSS(children[1]))
+	}
 	a.mu.Lock()
-	if a.grantProcessLocked() == child {
-		a.in.WorkerRSSBytes = max(0, rss)
+	if a.grantProcessesLocked() == children {
+		a.in.WorkerRSSBytes = rss
 	}
 	a.mu.Unlock()
 }

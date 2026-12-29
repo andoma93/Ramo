@@ -73,6 +73,23 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(headers, {"Content-Type": "application/json"})
             conn.close.assert_called_once()
 
+    def test_parallel_indicator_uses_observed_overlap(self):
+        jobs, _ = self.invoke("One", "Two")
+        rows = [dict(answer(j), slots=2, parallel=i == 0) for i, j in enumerate(jobs)]
+        rows[1].update(slots=1, calibration=True)
+        with patch.object(agents.http.client, "HTTPConnection") as ctor, contextlib.redirect_stdout(io.StringIO()) as out:
+            response = ctor.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({"results": rows}).encode()
+            agents.main(["One", "Two"])
+            self.assertEqual(out.getvalue().count("Parallel on this worker"), 1)
+            self.assertEqual(out.getvalue().count("Measuring solo speed"), 1)
+            for slots, overlap in [(True, False), (0, False), (3, True), (2, "yes"), (1, True)]:
+                rows[0].update(slots=slots, parallel=overlap)
+                response.read.return_value = json.dumps({"results": rows}).encode()
+                with self.assertRaises(ValueError):
+                    agents.submit(jobs)
+
     def test_no_redirects_retries_or_untrusted_reordering(self):
         jobs, _ = self.invoke("One", "Two")
         for status, data in [(307, b""), (409, b""), (200, b""), (200, b"x" * (agents.MAX_REPLY + 1)),

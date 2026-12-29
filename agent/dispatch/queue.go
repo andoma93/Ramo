@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,6 +17,9 @@ var (
 	ErrFull        = errors.New("generation queue is full")
 	ErrUnavailable = errors.New("no available worker for this model")
 	ErrInvalid     = errors.New("invalid generation request")
+	// ErrSerial signals that paired admission failed before submission. Either
+	// participant can return it after cleanup to allow a single-slot attempt.
+	ErrSerial = errors.New("paired admission unavailable before submission")
 )
 
 // Request contains a pinned model ID and positive input and output token budgets.
@@ -31,6 +35,31 @@ type Request struct {
 type Worker struct {
 	ID, Model              string
 	Setup, Prefill, Decode time.Duration
+	// Slots is the current limit (default one, maximum two). The callback
+	// receives the effective limit after applying contention and retry policy.
+	Slots int
+	// Concurrent work requires an identical model and group. A nonempty
+	// group identifies a two-task grant that cannot accept replacements.
+	Group string
+	// Parallel is output only. It marks a callback joining an existing run.
+	Parallel bool
+	// TrackStart separates admission from execution. The callback must call
+	// Begin when work starts. By default execution starts on reservation.
+	TrackStart bool
+}
+
+type startKey struct{}
+
+// Begin marks real execution on the context passed to run. Call once at
+// submission for each participant, including both contexts of a paired grant.
+// After Begin the attempt cannot be replayed. Repeated calls and untracked
+// contexts have no effect.
+func Begin(ctx context.Context) {
+	mark, _ := ctx.Value(startKey{}).(*atomic.Pointer[time.Time])
+	if mark != nil && ctx.Err() == nil {
+		now := time.Now()
+		mark.CompareAndSwap(nil, &now)
+	}
 }
 
 // Sample records actual setup time and per-token prefill and decode costs.
@@ -45,6 +74,9 @@ type Placement struct {
 	Worker, Model       string
 	Attempts            int
 	Wait, Run, Estimate time.Duration
+	Slots               int  // Effective slot limit on the last attempt.
+	Parallel            bool // Either participant in an overlapping run.
+	Calibration         bool // A single real job reserved for a missing solo baseline.
 }
 
 type retryable struct{ error }
@@ -61,10 +93,24 @@ func Retry(err error) error {
 }
 
 type ticket struct {
-	active, model      string
-	finish, validUntil time.Time       // Only set for a fully measured run.
-	eligible           map[string]bool // nil until the first capability snapshot
-	waitingFor         string          // Defer an idle placement for at most one node.
+	active, model, group            string
+	joinable, parallel, calibration bool
+	reserved                        time.Time
+	mark                            *atomic.Pointer[time.Time]
+	overlap                         time.Duration
+	finish, validUntil              time.Time       // Only set for a fully measured run.
+	eligible                        map[string]bool // nil until the first capability snapshot
+	waitingFor                      string          // Defer an idle placement for at most one node.
+}
+
+func (t *ticket) started() time.Time {
+	if t.mark == nil {
+		return t.reserved
+	}
+	if at := t.mark.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
 }
 
 // Queue limits total outstanding work. Requests compete for each worker
@@ -75,12 +121,12 @@ type Queue struct {
 	limit   int
 	jobs    []*ticket
 	changed chan struct{}
-	history map[key]measurement
+	history map[key]history
 }
 
 // New limits the number of waiting and running requests together.
 func New(limit int) *Queue {
-	return &Queue{limit: limit, changed: make(chan struct{}), history: make(map[key]measurement)}
+	return &Queue{limit: limit, changed: make(chan struct{}), history: make(map[key]history)}
 }
 
 func (q *Queue) signal() {
@@ -88,11 +134,38 @@ func (q *Queue) signal() {
 	q.changed = make(chan struct{})
 }
 
-func (q *Queue) release(t *ticket, retry bool) {
+func (q *Queue) release(t *ticket, p *Placement, sample *Sample, retry, refused bool) {
+	now := time.Now()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	i := slices.Index(q.jobs, t)
 	q.jobs = slices.Delete(q.jobs, i, i+1)
+	if t.active != "" {
+		start := t.started()
+		if !start.IsZero() && (!refused || t.mark != nil) {
+			// Each overlap interval ends with the first callback to return.
+			// A long local task can span several shorter partners.
+			for _, other := range q.jobs {
+				if other.active == t.active {
+					otherStart := other.started()
+					if otherStart.IsZero() || otherStart.After(now) {
+						break // The other slot is still in admission.
+					}
+					shared := min(now.Sub(start), now.Sub(otherStart))
+					t.parallel, other.parallel = true, true
+					t.overlap += shared
+					other.overlap += shared
+					break
+				}
+			}
+		}
+		p.Parallel, p.Calibration = t.parallel, t.calibration
+		// Incidental overlap is evidence for neither profile. In particular,
+		// a late arrival must not inflate an existing solo measurement.
+		if sample != nil && !start.IsZero() && (!t.parallel || t.overlap >= max(time.Millisecond, now.Sub(start)/2)) {
+			q.observe(Worker{ID: t.active, Model: t.model, Parallel: t.parallel}, *sample)
+		}
+	}
 	if retry {
 		*t = ticket{}
 		q.jobs = append(q.jobs, t)
@@ -101,7 +174,7 @@ func (q *Queue) release(t *ticket, retry bool) {
 }
 
 // An earlier waiter has first claim even if this worker is still occupied.
-// The active ticket retains exclusive use until run returns, including cleanup.
+// Each active ticket retains its slot until run returns, including cleanup.
 func (q *Queue) owner(t *ticket, id string) (busy *ticket, next bool) {
 	ahead := true
 	for _, other := range q.jobs {
@@ -113,6 +186,9 @@ func (q *Queue) owner(t *ticket, id string) (busy *ticket, next bool) {
 			return nil, false
 		}
 		if other.active == id {
+			if busy != nil {
+				return nil, false // Both slots are occupied.
+			}
 			busy = other
 		}
 	}
@@ -124,18 +200,44 @@ type wakeup struct {
 	after   time.Duration
 }
 
-func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]bool) (Worker, time.Duration, wakeup, error) {
+type candidate struct {
+	Worker
+	cost, fresh time.Duration
+	partner     *ticket
+	calibration bool
+}
+
+type attemptPolicy byte
+
+const (
+	serialOnly attemptPolicy = iota + 1
+	exhausted
+)
+
+// Duplicate routes for one physical capability cannot expand its limit.
+func (q *Queue) slots(w Worker, choices []Worker, policy attemptPolicy) int {
+	if q.limit < 2 || w.Slots < 2 || policy == serialOnly {
+		return 1
+	}
+	for _, other := range choices {
+		if other.ID == w.ID && other.Model == w.Model && (other.Slots < 2 || other.Group != w.Group) {
+			return 1
+		}
+	}
+	return 2
+}
+
+func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]attemptPolicy) (Worker, time.Duration, wakeup, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	eligible := make(map[string]bool)
-	var best Worker
-	var estimate, validFor time.Duration
+	var idle, paired candidate
 	var preferred string
 	var earliest, recheck time.Duration
 	idleFresh := lifetime
 	now := time.Now()
 	for _, w := range choices {
-		if w.ID == "" || w.Model != r.Model || tried[w.ID] {
+		if w.ID == "" || w.Model != r.Model || tried[w.ID] == exhausted {
 			continue
 		}
 		eligible[w.ID] = true
@@ -143,17 +245,43 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]b
 		if !next {
 			continue
 		}
-		cost, fresh := q.history[key{w.ID, w.Model}].predict(now, w, r)
+		w.Parallel = false
+		w.Slots = q.slots(w, choices, tried[w.ID])
+		h := q.history[key{w.ID, w.Model}]
+		cost, fresh := h.predict(now, w, r)
+		sharedCost, sharedFresh := h.parallel.predict(now, w, r)
+		calibrate := false
+		if w.Slots == 2 && h.parallel.count >= 2 && sharedFresh > 0 {
+			// A stream of pairs might never yield a solo baseline. Use one
+			// real request to measure it, at most once per history lifetime.
+			calibrate = fresh <= 0 && now.Sub(h.lastProbe) >= lifetime
+			if calibrate || fresh > 0 && float64(sharedCost) >= 1.8*float64(cost) {
+				w.Slots = 1
+			}
+		}
 		if busy == nil {
 			idleFresh = min(idleFresh, fresh)
-			if best.ID == "" || cost < estimate {
-				best, estimate, validFor = w, cost, fresh
+			// Use a spare node before spending an admission on calibration.
+			if idle.ID == "" || idle.calibration && !calibrate || idle.calibration == calibrate && cost < idle.cost {
+				idle = candidate{Worker: w, cost: cost, fresh: fresh, calibration: calibrate}
 			}
 			continue
 		}
+		if busy.model != w.Model {
+			continue
+		}
+		if w.Slots == 2 && busy.joinable && w.Group == busy.group {
+			if sharedFresh <= 0 {
+				sharedCost = cost
+			}
+			if paired.ID == "" || sharedCost < paired.cost {
+				w.Parallel = true
+				paired = candidate{Worker: w, cost: sharedCost, fresh: sharedFresh, partner: busy}
+			}
+		}
 		remaining := busy.finish.Sub(now)
 		valid := min(fresh, busy.validUntil.Sub(now))
-		if busy.model != r.Model || valid <= 0 || remaining <= 0 || remaining > math.MaxInt64-cost {
+		if busy.parallel || valid <= 0 || remaining <= 0 || remaining > math.MaxInt64-cost {
 			continue
 		}
 		if preferred == "" || remaining+cost < earliest {
@@ -161,22 +289,48 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]b
 			recheck = min(valid, remaining)
 		}
 	}
+	// Spread out by default. Overlap on one machine ahead of an idle
+	// alternative only with the same measured margin required for waiting.
+	best := idle
+	if paired.ID != "" && (idle.ID == "" || idleFresh > 0 && paired.fresh > 0 && paired.cost <= idle.cost/20*17) {
+		best = paired
+		idleFresh = min(idleFresh, paired.fresh)
+	}
 	delay := time.Second // Refresh discovery even without a queue event.
 	// Require at least 15% savings including the remaining run time.
 	// Reserve just that place in line so a later job can use the idle node.
 	// If that run overruns or disappears, avoid chaining speculative waits.
-	if best.ID != "" && idleFresh > 0 && preferred != "" && earliest <= estimate/20*17 &&
+	if best.ID != "" && idleFresh > 0 && preferred != "" && earliest <= best.cost/20*17 &&
 		(t.waitingFor == "" || t.waitingFor == preferred) {
 		t.waitingFor = preferred
 		eligible = map[string]bool{preferred: true}
 		delay = min(delay, recheck, idleFresh)
 	} else if best.ID != "" {
 		t.active, t.eligible, t.waitingFor = best.ID, nil, ""
-		if validFor > 0 {
-			t.model, t.finish, t.validUntil = best.Model, now.Add(estimate), now.Add(validFor)
+		t.reserved, t.model, t.group = now, best.Model, best.Group
+		if best.TrackStart {
+			// A fresh marker prevents a late signal from a prior attempt
+			// starting a replacement that reuses the same queue ticket.
+			t.mark = new(atomic.Pointer[time.Time])
+		}
+		t.joinable = best.Slots == 2
+		if best.calibration {
+			// Start the cooldown on admission. Failure, cancellation or an
+			// answer too short to measure decode must not repeat the probe.
+			t.calibration = true
+			k := key{best.ID, best.Model}
+			h := q.history[k]
+			h.lastProbe = now
+			q.history[k] = h
+		}
+		if best.partner != nil && best.Group != "" {
+			t.joinable, best.partner.joinable = false, false
+		}
+		if best.fresh > 0 {
+			t.finish, t.validUntil = now.Add(best.cost), now.Add(best.fresh)
 		}
 		q.signal()
-		return best, estimate, wakeup{}, nil
+		return best.Worker, best.cost, wakeup{}, nil
 	}
 	if len(eligible) == 0 {
 		return Worker{}, 0, wakeup{}, ErrUnavailable
@@ -188,12 +342,16 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]b
 	return Worker{}, 0, wakeup{q.changed, delay}, nil
 }
 
-func (q *Queue) acquire(ctx context.Context, t *ticket, r Request, workers func() []Worker, tried map[string]bool) (Worker, time.Duration, error) {
+func (q *Queue) acquire(ctx context.Context, t *ticket, r Request, workers func() []Worker, tried map[string]attemptPolicy) (Worker, time.Duration, error) {
 	for {
 		if ctx.Err() != nil {
 			return Worker{}, 0, ctx.Err()
 		}
-		w, cost, wake, err := q.claim(t, r, workers(), tried)
+		choices := workers()
+		if ctx.Err() != nil {
+			return Worker{}, 0, ctx.Err()
+		}
+		w, cost, wake, err := q.claim(t, r, choices, tried)
 		if ctx.Err() != nil {
 			return Worker{}, 0, ctx.Err()
 		}
@@ -213,10 +371,10 @@ func (q *Queue) acquire(ctx context.Context, t *ticket, r Request, workers func(
 // locks. workers should quickly list eligible nodes, including ones occupied
 // by this queue. It is called again while waiting and before each retry.
 // run must recheck authorization at attachment, honor ctx and close its
-// resources before returning. Only Retry errors allow another attempt.
-// Retries join the back of the queue and never revisit a previous node.
-func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run func(context.Context, Worker) (Sample, error)) (Placement, error) {
-	var p Placement
+// resources before returning. Retries join the back of the queue. Retry
+// excludes the failed node. ErrSerial permits one return to the same node
+// at a reduced limit, only when two-slot admission failed before submission.
+func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run func(context.Context, Worker) (Sample, error)) (p Placement, err error) {
 	if r.Model == "" || r.Input <= 0 || r.Output <= 0 || workers == nil || run == nil {
 		return p, ErrInvalid
 	}
@@ -231,8 +389,9 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 	t := new(ticket)
 	q.jobs = append(q.jobs, t)
 	q.mu.Unlock()
-	defer q.release(t, false)
-	tried := make(map[string]bool)
+	var completed *Sample
+	defer func() { q.release(t, &p, completed, false, errors.Is(err, ErrSerial)) }()
+	tried := make(map[string]attemptPolicy)
 	var last error
 	for {
 		start := time.Now()
@@ -244,32 +403,57 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 			}
 			return p, err
 		}
-		p.Worker, p.Model, p.Estimate = w.ID, w.Model, estimate
+		p.Worker, p.Model, p.Estimate, p.Slots = w.ID, w.Model, estimate, w.Slots
 		p.Attempts++
 		start = time.Now()
-		sample, err := run(ctx, w)
+		runCtx := ctx
+		if t.mark != nil || ctx.Value(startKey{}) != nil {
+			runCtx = context.WithValue(ctx, startKey{}, t.mark)
+		}
+		sample, err := run(runCtx, w)
 		p.Run += time.Since(start)
 		if ctx.Err() != nil {
 			return p, ctx.Err()
 		}
 		if err == nil {
-			q.observe(w, sample)
+			completed = &sample
 			return p, nil
 		}
-		// Bound each job to the local machine plus eight distinct peers,
-		// even when discovery keeps introducing new nodes.
+		// Bound retries even when discovery keeps introducing new nodes.
 		var transient retryable
-		if !errors.As(err, &transient) || p.Attempts >= 9 {
+		refused := errors.Is(err, ErrSerial)
+		switch {
+		case p.Attempts >= 9 || t.mark != nil && t.mark.Load() != nil:
+			return p, err
+		case refused && w.Slots == 2:
+			tried[w.ID] = serialOnly
+		case !refused && errors.As(err, &transient):
+			tried[w.ID] = exhausted
+		default:
 			return p, err
 		}
-		tried[w.ID], last = true, err
-		q.release(t, true)
+		last = err
+		q.release(t, &p, nil, true, refused)
 	}
 }
 
 type key struct{ worker, model string }
+type history struct {
+	measurement // solo
+	parallel    measurement
+	lastProbe   time.Time
+}
+
+func (h history) latest() time.Time {
+	if h.parallel.at.After(h.at) {
+		return h.parallel.at
+	}
+	return h.at
+}
+
 type measurement struct {
 	Sample
+	count                        uint8
 	at                           time.Time
 	setupAt, prefillAt, decodeAt time.Time
 }
@@ -290,29 +474,39 @@ func smooth(previous, current time.Duration, at *time.Time, now time.Time) time.
 	return previous + (current-previous)/2
 }
 
+// Called under the queue lock at release so a new job cannot join a
+// completed run between recording the measurement and freeing its slot.
 func (q *Queue) observe(w Worker, s Sample) {
 	if s.Setup <= 0 && s.Prefill <= 0 && s.Decode <= 0 {
 		return
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	k := key{w.ID, w.Model}
 	now := time.Now()
-	m := q.history[k]
-	if _, ok := q.history[k]; !ok && len(q.history) >= 64 {
+	h, exists := q.history[k]
+	if !exists && len(q.history) >= 64 {
 		var oldest key
-		for id, m := range q.history {
-			if oldest.worker == "" || m.at.Before(q.history[oldest].at) {
+		for id, entry := range q.history {
+			if oldest.worker == "" || entry.latest().Before(q.history[oldest].latest()) {
 				oldest = id
 			}
 		}
 		delete(q.history, oldest)
 	}
+	m := &h.measurement
+	if w.Parallel {
+		m = &h.parallel
+	}
+	if now.Sub(m.at) >= lifetime {
+		m.count = 0
+	}
+	if m.count < math.MaxUint8 {
+		m.count++
+	}
 	m.Setup = smooth(m.Setup, s.Setup, &m.setupAt, now)
 	m.Prefill = smooth(m.Prefill, s.Prefill, &m.prefillAt, now)
 	m.Decode = smooth(m.Decode, s.Decode, &m.decodeAt, now)
 	m.at = now
-	q.history[k] = m
+	q.history[k] = h
 }
 
 // Return the predicted execution cost and how long every required phase

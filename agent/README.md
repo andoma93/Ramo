@@ -305,6 +305,16 @@ On a Mac, the provider replaces the empty catalog worker with a supervised stage
 
 Opening verifies the approved files offline. The provider owns the full attention cache and runs until a stop token, the reply budget or cancellation. A zero count is a heartbeat after five seconds. A final response contains 1–64 valid token IDs, time to the first token and total inference time. The requester validates timing and token bounds, decodes locally and closes the grant. Once submission starts, a lost response ends the task without replay.
 
+An eligible Mac can also advertise `metal-pair-v1` in the authenticated `nodeStatusReply.revision`. Only a ready, trusted Mac with both capabilities, live GPU support and at least 4,096 MiB of current capacity can receive a [pair](agent_pair.go). The requester matches two tasks from one batch on the same model revision. One 4,096 MiB grant covers two separate supervised processes. The provider rechecks access and headroom on admission. A failed admission before prompt submission can fall back to individual grants.
+
+| Phase | Split byte | Field | Request payload | Success payload |
+| --- | --- | --- | --- | --- |
+| 6, open two workers | 0 | First prompt length, 1–448 | Zero byte and second length as a big-endian uint16 | Success byte |
+| 7, submit both once | First reply budget, 1–64 | First prompt length | Second budget byte and big-endian uint16 length, then both arrays of little-endian uint32 token IDs in order | Success byte |
+| 8, collect both | 0 | 0 | Empty | Two consecutive phase 5 replies, each including its own success byte |
+
+Both counts must be zero for a heartbeat or positive for completed answers. The shorter task waits for the other. A disconnect, worker failure or revocation cancels the pair. The provider remains busy until both processes exit. The desktop's combined resident size can count shared pages twice and does not determine the grant.
+
 #### Automatic link selection for split generation
 
 The requester measures approved routes before sending model data. For a 4,096-byte activation it ranks links by the midpoint of median and p95 round-trip time plus the estimated transfer time of the request and reply (4,137 bytes including both frame headers). The primary link carries setup, the final prompt row and every generated token. Other workloads keep their existing selection rules.

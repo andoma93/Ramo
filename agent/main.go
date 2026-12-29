@@ -79,7 +79,7 @@ type agent struct {
 	lastRSSSample   time.Time
 }
 type session struct {
-	answer          <-chan []byte // one autonomous prompt per authenticated catalog lease
+	answer          <-chan []byte // one submission per authenticated catalog lease
 	clusterBorrow   bool
 	batch           string
 	promptLinks     *promptLinks // Negotiated only for generation on a trusted catalog lease.
@@ -110,6 +110,10 @@ type session struct {
 	nextBlock   uint64
 	data        net.Conn
 	compute     *engine
+	pairCompute *engine // Only the second helper of an admitted pair.
+	pairWorkers *sync.WaitGroup
+	pairRelease chan struct{}
+	pairClosing bool
 	remember    *accessRule // Commit only after the accepted worker is ready.
 	scoped      bool        // Keep all provider-side connections on the reviewed link.
 	bank        expertBank
@@ -151,6 +155,10 @@ func (a *agent) endLocked(s *session, reason string) {
 		return
 	}
 	if s == a.in {
+		if s.pairWorkers != nil {
+			a.stopAgentPairLocked(s, reason)
+			return
+		}
 		if s.whole && s.wholeSent {
 			reason = "Public benchmark order completed. Memory released."
 		}

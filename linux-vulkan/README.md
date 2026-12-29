@@ -24,6 +24,8 @@ If the setup card is missing, verify the Linux app version and saved identity. I
 
 ## Independent agent tasks
 
+The Linux Vulkan worker runs one agent at a time. Each process owns its own GPU cache, so starting a second process could exceed the device's VRAM budget. Other cluster members can work on independent tasks at the same time.
+
 The 0.39.0 package supports split generation. For independent tasks, both computers need a build with agent support, mutual trust and the verified model. The Linux operator must have enabled DeepSeek and GPU use. The requester sends **the tokenized prompt** to the selected computer over the authenticated session. Token IDs can reveal the original text. Send only tasks whose content you can share with that computer.
 
 The Linux agent starts a fresh local helper in `--agent-model` mode. It feeds the prompt and subsequent generated token IDs through pipes. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.

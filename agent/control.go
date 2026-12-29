@@ -105,6 +105,9 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 	if e != nil || (p.Run != "" && p.Run != a.run) {
 		return
 	}
+	if p.Op == "request" && p.Workload == "catalog" && p.Caller == "sdk" && p.TrustV1 && p.Unlimited {
+		a.waitForAgentPair(ctx, pin)
+	}
 	a.mu.Lock()
 	if ctx.Err() != nil || !a.offer || !a.enabled[link] || a.deniedLocked(pin) {
 		a.mu.Unlock()

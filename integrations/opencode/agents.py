@@ -117,6 +117,11 @@ def submit(jobs):
                 or not all(isinstance(row.get(k), str) for k in ("worker", "text"))
                 or not all(type(row.get(k)) is int and row[k] >= 0 for k in
                            ("attempts", "prompt_tokens", "completion_tokens", "wait_ms", "run_ms"))
+                or type(row.get("slots", 1)) is not int or row.get("slots", 1) not in (1, 2)
+                or type(row.get("parallel", False)) is not bool
+                or (row.get("parallel") and row.get("slots") != 2)
+                or type(row.get("calibration", False)) is not bool
+                or (row.get("calibration") and row.get("slots") != 1)
                 or row["completion_tokens"] > job["max_tokens"]):
             raise ValueError("Ramo returned an unexpected task result.")
     return document
@@ -146,7 +151,10 @@ def main(argv=None):
         print(json.dumps(result, indent=2))
     else:
         for row in result["results"]:
-            print(f"[{row['id']}] {readable(row['worker'])} · {row['run_ms']} ms")
+            mode = " · Parallel on this worker" if row.get("parallel") else ""
+            if row.get("calibration"):
+                mode = " · Measuring solo speed"
+            print(f"[{row['id']}] {readable(row['worker'])} · {row['run_ms']} ms{mode}")
             print(readable(row["text"]))
 
 

@@ -1,6 +1,6 @@
 # Ramo Agents · source preview
 
-Give each worker an independent text task. A worker runs the entire model with its own conversation and attention cache. Multiple computers can work at once. With one available worker, tasks run in sequence.
+Give each worker an independent text task. A worker runs the entire model with its own conversation and attention cache. Ramo can use multiple computers at once and run two independent tasks on one Apple silicon Mac. You do not need to choose a worker count.
 
 **Check what you share.** A remote worker receives token IDs over authenticated TLS and can reconstruct the prompt. Team mode includes conversation history. The file option includes the selected file's contents. Use only material every eligible cluster member may read. Neither mode grants the model shell access, repository access or permission to edit files.
 
@@ -9,6 +9,14 @@ Give each worker an independent text task. A worker runs the entire model with i
 1. Use [a Mac build](../../GUIDE.md#build-on-a-mac) from this source and follow the [OpenCode connection steps](README.md#connect). Ramo 0.39.0 lacks these agent features. While OpenCode access is enabled, other local programs can submit tasks.
 2. Enable and prepare DeepSeek V2 Lite Chat BF16 or Qwen3 30B A3B Instruct 8-bit on the requesting Mac. Each worker needs its own verified copy of the model it runs. [Linux AMD workers](../../linux-vulkan/README.md#independent-agent-tasks) support DeepSeek only.
 3. For remote work, select a [named cluster](../../RESOURCES.md#create-a-cluster) with mutually trusted members running agent-capable builds. Without an active group, work stays on the Mac.
+
+## How Ramo chooses
+
+Ramo normally uses separate idle computers first. A Mac can also run two tasks with the same model when memory pressure is normal, Metal reports enough capacity and the available memory budget covers both workers. The Mac keeps at least 2 GiB or one eighth of physical memory for the host, whichever is larger. It applies the selected risk level to the remaining headroom. Each helper has a 2 GiB limit. GPU and system memory on Apple silicon share that budget.
+
+Two tasks sent to the same Mac must come from the same batch. They share one temporary 4 GiB reservation and return together. A peer that only supports individual agents uses one 2 GiB reservation at a time. Linux Vulkan workers stay at one task because each process manages its own GPU cache. If a pair cannot start, Ramo can retry with one worker before sending the prompts.
+
+The queue keeps separate timings for solo and overlapping tasks per computer and model. It counts a parallel sample only when the overlap covers at least half the run and lasts at least a millisecond. After two parallel samples, Ramo can use one queued task to measure solo performance if needed, at most once in 15 minutes. This uses the original request once. If a task in parallel is predicted to take at least 1.8 times as long as a solo task, Ramo chooses one slot. Measurements expire after 15 minutes. These are scheduling heuristics. Measure elapsed time for the whole batch to judge any speedup.
 
 ## Ask for one combined answer
 
@@ -49,8 +57,8 @@ Send JSON to `POST http://127.0.0.1:19427/v1/agents` from a local non-browser cl
 ```
 
 - Send 1–8 tasks with unique IDs matching `[A-Za-z0-9_-]{1,32}`. Each prompt must fit both 4096 UTF-8 bytes and 448 formatted tokens. Set `max_tokens` to 1–64. The request body limit is 64 KiB.
-- The response contains `results` in input order. Each result includes `id`, `model`, `worker`, `text`, `prompt_tokens`, `completion_tokens`, `wait_ms`, `run_ms` and `attempts`. Compare wall time for the whole batch to judge any speedup.
-- The scheduler uses availability and recent worker timings, with one active task per computer and up to 16 outstanding tasks. If recent measurements for the same model predict at least a 15% saving including the wait, a task can wait for a faster worker. A setup failure can move a task to another eligible worker. Once the prompt starts, Ramo does not replay it. A failed task cancels the batch without returning partial results.
+- The response contains `results` in input order. Each result includes `id`, `model`, `worker`, `text`, `prompt_tokens`, `completion_tokens`, `wait_ms`, `run_ms` and `attempts`. The `slots` field gives the selected limit on the final attempt. The `parallel` flag records actual overlap with another task on that same computer. Two different computers working at once can both report `false`. A solo measurement includes `calibration: true`.
+- Up to 16 outstanding tasks share the queue. Ramo may join or wait for a busy computer when recent measurements predict at least a 15% saving over an idle alternative, including any wait. A setup failure can move a task to another eligible worker. Once the prompt starts, Ramo does not replay it. A failed task cancels the batch without returning partial results.
 - For HTTP 400, check input sizes and IDs. For 429, let the queue drain. For 503, check model readiness, active sharing sessions and memory. For 422, check access and cluster membership before resubmitting.
 
 ## Reproduce the Mac comparison
@@ -62,14 +70,16 @@ export RAMO_TEST_EXPERT="$PWD/dist/Ramo.app/Contents/Helpers/RamoExpert.app/Cont
 export RAMO_TEST_LARGE_ID=deepseek-v2-lite-chat-bf16
 (
   cd agent || exit 1
+  export RAMO_TEST_AGENT_ADAPTIVE=1
   for order in first 1
   do
-    RAMO_TEST_AGENT_SERIAL="$order" go test -count=1 -timeout 9m -v -run '^TestAgentsOfflinePair$' . || exit 1
+    RAMO_TEST_AGENT_SERIAL="$order" go test -count=1 -timeout 12m -v -run '^TestAgentsOfflineAdaptive$' . || exit 1
   done
+  go test -count=1 -timeout 12m -v -run '^TestAgentsOffline(Pair|DualProvider|PeerQueue|CapacityDrop)$' .
 )
 ```
 
-The two orders run the same two short questions with one worker and two workers. Timing starts at HTTP dispatch after initial checkpoint verification. The test checks answer equality, overlap and which worker answered each task. Both workers share the same GPU and disk. These numbers cannot predict performance on a separate Linux GPU.
+The two orders compare consecutive requests with one automatic batch on the same Mac. The benchmark waits up to 15 seconds for sufficient headroom before starting the automatic batch. Timing starts at HTTP dispatch after initial checkpoint verification. The test checks answer equality, overlap and which worker answered each task. The next tests cover separate identities, a single peer taking both tasks, a third queued task and a peer whose limit drops after discovery. Run with enough free memory for two workers. All workers share the same GPU and disk. These numbers cannot predict performance on a separate Linux GPU or the speed of a single response.
 
 To test a combined answer with the real OpenCode CLI, use the same environment. OpenCode sends its system message to both reviewers, and the final synthesis processes the conversation again. Measure this separately from independent tasks.
 

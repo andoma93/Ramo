@@ -30,6 +30,7 @@ const (
 type expertBank struct {
 	largeCode, largeSplit     byte
 	largePosition, largeLimit uint16
+	pairLengths               [2]uint16
 	wholeOrder, wholePhase    byte
 	coords                    string // Immutable layer/expert byte pairs in physical slot order.
 	catalog                   byte
@@ -77,7 +78,7 @@ func (bank expertBank) plan(work string, body []byte) (expertBank, int, error) {
 		default:
 			return bank, 0, errProtocol
 		}
-	} else if bank.catalog != 0 {
+	} else if bank.catalog != 0 || bank.largeCode != 0 {
 		return bank, 0, errProtocol
 	}
 	switch body[0] {
@@ -320,7 +321,14 @@ func (a *agent) planExpertLocked(s *session, body []byte, offset int) (expertBan
 	}
 	if body[0] == largeOp {
 		m := largeModels[body[1]]
-		if s.Mib != largeBudgetMiB || s.Caller != "sdk" || !a.catalog.allowed(m.id) ||
+		budget := largeBudgetMiB
+		if next.pairLengths[0] != 0 {
+			budget = agentPairBudgetMiB
+			if s == a.in && (s.vulkan || !s.Automatic || a.caller != "desktop") {
+				return expertBank{}, 0, errWorkload
+			}
+		}
+		if s.Mib != budget || s.Caller != "sdk" || !a.catalog.allowed(m.id) ||
 			s != a.in && (a.sdkLinks == nil || !s.Reconnect) {
 			return expertBank{}, 0, errWorkload
 		}
@@ -349,7 +357,8 @@ func (a *agent) planExpertLocked(s *session, body []byte, offset int) (expertBan
 func (a *agent) commitExpert(s *session, bank expertBank) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.live(s) {
+	if !a.live(s) || bank.pairLengths[0] != 0 && s == a.in &&
+		(!a.authorizedLocked(s) || !a.catalog.allowed(largeModels[bank.largeCode].id)) {
 		return false
 	}
 	s.bank = bank
@@ -433,7 +442,7 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	if body[0] == wholeOp || body[0] == largeOp {
 		limit = 90 * time.Second
 	}
-	if body[0] == largeOp && body[22] == agentInit {
+	if body[0] == largeOp && (body[22] == agentInit || body[22] == agentPairInit) {
 		// Offline verification may read an entire checkpoint from SSD.
 		limit = 5 * time.Minute
 	}
@@ -468,6 +477,10 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 			}
 		}
 		return nil, err
+	}
+	if body[0] == largeOp && body[22] == agentPairCollect &&
+		(reply[agentReplySize] != 1 || (reply[1] == 0) != (reply[agentReplySize+1] == 0)) {
+		return nil, errProtocol // A pair always completes together.
 	}
 	if timed {
 		// The requester measures the enclosing socket exchange on its own

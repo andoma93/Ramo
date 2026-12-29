@@ -14,7 +14,7 @@ import (
 )
 
 // A separate revision-pinned operation keeps higher-precision weights out of the
-// 4-bit expert loader. One session owns exactly one sequence and its KV state.
+// 4-bit expert loader. Each worker owns exactly one sequence and its KV state.
 const (
 	largeOp        byte = 14
 	largeBudgetMiB      = 2048
@@ -44,6 +44,7 @@ func (m largeModel) header(phase, split byte, position uint16) []byte {
 // Phase 0 only checks/prepares an opted-in local copy. Phase 1 consumes the
 // entire reservation. Phase 2 accepts one finite BF16 row in sequence order.
 // Phases 3–5 run one independent text task, with token IDs on the wire.
+// Phases 6–8 reserve and run an isolated pair on a capable Metal provider.
 // There are no fields for paths, executable code or weights.
 func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 	if len(body) < largeHeader || body[0] != largeOp {
@@ -67,6 +68,8 @@ func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 		}
 	case agentInit, agentSubmit, agentCollect:
 		return bank.planAgent(m, body)
+	case agentPairInit, agentPairSubmit, agentPairCollect:
+		return bank.planAgentPair(m, body)
 	case 2:
 		if split == 0 || len(body) != largeHeader+stageRowBytes || bank.largeCode != m.code || bank.largeSplit != split ||
 			pos != bank.largePosition || pos >= bank.largeLimit || pos >= largeContext || bank.size != largeBudgetMiB*MiB {
@@ -199,6 +202,11 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 	return e, nil
 }
 
+func (a *agent) watchLarge(s *session, e *engine) {
+	<-e.done
+	a.end(s, "Model session stopped. Check available memory on both computers.")
+}
+
 func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error) {
 	m := largeModels[body[1]]
 	switch body[22] {
@@ -208,13 +216,17 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 			status = vulkanReadyStatus
 		}
 		return []byte{1, status}, nil
-	case agentSubmit, agentCollect:
+	case agentSubmit, agentCollect, agentPairSubmit, agentPairCollect:
 		return a.agentReply(s, m, body)
-	case 1, agentInit:
+	case 1, agentInit, agentPairInit:
 		// Reap the empty bank before loading any stage. This also invalidates the
 		// old worker's exit callback. Revoking the grant still cancels both.
+		budget := largeBudgetMiB
+		if body[22] == agentPairInit {
+			budget = agentPairBudgetMiB
+		}
 		a.mu.Lock()
-		if !a.authorizedLocked(s) || (s.compute == nil && !s.pendingVulkan()) || !a.canReserveLocked(largeBudgetMiB, "catalog") {
+		if s.Mib != budget || !a.authorizedLocked(s) || (s.compute == nil && !s.pendingVulkan()) || !a.canReserveLocked(budget, "catalog") {
 			a.mu.Unlock()
 			return nil, errUnavailable
 		}
@@ -230,6 +242,9 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 				return nil, errUnavailable
 			}
 		}
+		if body[22] == agentPairInit {
+			return a.openAgentPair(s, m, pairLengths(body))
+		}
 		e, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]))
 		if err != nil {
 			return nil, err
@@ -241,10 +256,7 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 			return nil, errUnavailable
 		}
 		s.compute = e
-		go func() {
-			<-e.done
-			a.end(s, "Model session stopped. Check available memory on both computers.")
-		}()
+		go a.watchLarge(s, e)
 		return []byte{1}, nil
 	case 2:
 		return s.compute.largeStep(body[largeHeader:], expected)

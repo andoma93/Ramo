@@ -38,7 +38,13 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 	case !v.Enabled:
 		v.Status = "Off"
 	case v.Active && a.team.busy():
-		v.Status = fmt.Sprintf("Active agent requests · %d", len(a.team.active))
+		peers := 0
+		for _, released := range a.team.reserved {
+			if released.IsZero() {
+				peers++
+			}
+		}
+		v.Status = fmt.Sprintf("Agents on this Mac · %d   Remote computers · %d", a.team.local, peers)
 	case v.Active:
 		v.Status = "Listening on this Mac"
 	case !a.browse || len(a.enabled) == 0:

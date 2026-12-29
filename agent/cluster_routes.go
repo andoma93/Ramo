@@ -23,6 +23,7 @@ type clusterRoute struct {
 	pin, peer string
 	legacy    bool
 	agents    bool
+	paired    bool
 	observed  time.Time
 	latency   time.Duration // authenticated status exchange, without TLS setup
 }
@@ -57,6 +58,9 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	out := &packet{Op: "nodeStatusReply", Run: a.run, Node: info}
 	if info.Ready != 0 {
 		out.Id = agentCapability
+		if info.MiB >= agentPairBudgetMiB && a.dualMetalLocked() {
+			out.Revision = agentPairCapability
+		}
 	}
 	return out
 }
@@ -147,6 +151,7 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 			}
 			device.clusterAdvert = *answer.Node
 			device.agents = answer.Id == agentCapability
+			device.paired = device.agents && answer.Revision == agentPairCapability
 		}
 		found = device
 		break
