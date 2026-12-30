@@ -99,8 +99,10 @@ type ticket struct {
 	mark                            *atomic.Pointer[time.Time]
 	overlap                         time.Duration
 	finish, validUntil              time.Time       // Only set for a fully measured run.
+	pairFinish, pairValidUntil      time.Time       // Also account for contention if a second job joins.
 	eligible                        map[string]bool // nil until the first capability snapshot
 	waitingFor                      string          // Defer an idle placement for at most one node.
+	refill                          bool            // Waiting for one of two occupied, refillable slots.
 }
 
 func (t *ticket) started() time.Time {
@@ -195,6 +197,45 @@ func (q *Queue) owner(t *ticket, id string) (busy *ticket, next bool) {
 	return busy, true
 }
 
+// Forecast one refill wave only. At most two tickets can defer an idle
+// alternative behind a pair. This leaves the next arrival free to start on
+// another node immediately instead of sending it there late in a large batch.
+// Never reserve a slot behind a fixed two-task grant or another model.
+func (q *Queue) refillWait(t *ticket, w Worker, now time.Time) (time.Duration, time.Duration) {
+	active, prior, ahead := 0, 0, true
+	var remaining time.Duration
+	valid := lifetime
+	for _, other := range q.jobs {
+		if other == t {
+			ahead = false
+			continue
+		}
+		if ahead && other.active == "" && (other.eligible == nil || other.eligible[w.ID]) {
+			if prior != 0 || !other.refill || other.waitingFor != w.ID || other.model != w.Model {
+				return 0, 0
+			}
+			prior++
+		}
+		if other.active != w.ID {
+			continue
+		}
+		if other.model != w.Model || other.group != "" || !other.joinable ||
+			!other.pairFinish.After(now) || !other.pairValidUntil.After(now) {
+			return 0, 0
+		}
+		active++
+		// Conservatively expect both jobs to finish before the next wave.
+		remaining = max(remaining, other.pairFinish.Sub(now))
+		valid = min(valid, other.pairValidUntil.Sub(now), other.pairFinish.Sub(now))
+	}
+	// On release both waiters wake. Keep the second one's place while the
+	// first rechecks admission, even if the second goroutine wakes first.
+	if active < 2 && !(prior == 1 && t.refill && t.waitingFor == w.ID) {
+		return 0, 0
+	}
+	return remaining, valid
+}
+
 type wakeup struct {
 	changed <-chan struct{}
 	after   time.Duration
@@ -233,6 +274,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	eligible := make(map[string]bool)
 	var idle, paired candidate
 	var preferred string
+	var refill bool
 	var earliest, recheck time.Duration
 	idleFresh := lifetime
 	now := time.Now()
@@ -242,9 +284,6 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		}
 		eligible[w.ID] = true
 		busy, next := q.owner(t, w.ID)
-		if !next {
-			continue
-		}
 		w.Parallel = false
 		w.Slots = q.slots(w, choices, tried[w.ID])
 		h := q.history[key{w.ID, w.Model}]
@@ -258,6 +297,17 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			if calibrate || fresh > 0 && float64(sharedCost) >= 1.8*float64(cost) {
 				w.Slots = 1
 			}
+		}
+		if !next {
+			if w.Slots == 2 && w.Group == "" && fresh > 0 && sharedFresh > 0 {
+				remaining, valid := q.refillWait(t, w, now)
+				run := max(cost, sharedCost)
+				if valid > 0 && remaining <= math.MaxInt64-run && (preferred == "" || remaining+run < earliest) {
+					preferred, earliest, refill = w.ID, remaining+run, true
+					recheck = min(valid, fresh, sharedFresh)
+				}
+			}
+			continue
 		}
 		if busy == nil {
 			idleFresh = min(idleFresh, fresh)
@@ -285,7 +335,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			continue
 		}
 		if preferred == "" || remaining+cost < earliest {
-			preferred, earliest = w.ID, remaining+cost
+			preferred, earliest, refill = w.ID, remaining+cost, false
 			recheck = min(valid, remaining)
 		}
 	}
@@ -298,11 +348,11 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	}
 	delay := time.Second // Refresh discovery even without a queue event.
 	// Require at least 15% savings including the remaining run time.
-	// Reserve just that place in line so a later job can use the idle node.
+	// Reserve one place per slot so a later job can use the idle node.
 	// If that run overruns or disappears, avoid chaining speculative waits.
 	if best.ID != "" && idleFresh > 0 && preferred != "" && earliest <= best.cost/20*17 &&
 		(t.waitingFor == "" || t.waitingFor == preferred) {
-		t.waitingFor = preferred
+		t.waitingFor, t.refill, t.model = preferred, refill, r.Model
 		eligible = map[string]bool{preferred: true}
 		delay = min(delay, recheck, idleFresh)
 	} else if best.ID != "" {
@@ -328,6 +378,18 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		}
 		if best.fresh > 0 {
 			t.finish, t.validUntil = now.Add(best.cost), now.Add(best.fresh)
+			if best.Slots == 2 && best.Group == "" {
+				h := q.history[key{best.ID, best.Model}]
+				if cost, fresh := h.parallel.predict(now, best.Worker, r); fresh > 0 {
+					// Include modest runtime jitter in the 15% comparison.
+					// A slightly late release should not launch a long job
+					// elsewhere. The grace never extends measurement validity.
+					run := max(cost, best.cost)
+					grace := min(run/8, time.Second, math.MaxInt64-run)
+					t.pairFinish = now.Add(run + grace)
+					t.pairValidUntil = now.Add(min(fresh, best.fresh))
+				}
+			}
 		}
 		q.signal()
 		return best.Worker, best.cost, wakeup{}, nil

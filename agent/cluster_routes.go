@@ -20,12 +20,13 @@ type clusterAdvert struct {
 }
 type clusterRoute struct {
 	clusterAdvert
-	pin, peer string
-	legacy    bool
-	agents    bool
-	paired    bool
-	observed  time.Time
-	latency   time.Duration // authenticated status exchange, without TLS setup
+	pin, peer     string
+	legacy        bool
+	agents        bool
+	paired        bool
+	observed      time.Time
+	latency       time.Duration // authenticated status exchange, without TLS setup
+	agentFinished bool          // A successful agent reply superseded this busy observation.
 }
 
 func (p clusterAdvert) valid() bool {
@@ -207,7 +208,8 @@ func (a *agent) targetsLocked(model byte, reserved map[string]time.Time) []clust
 				continue
 			} else if r.MiB < largeBudgetMiB {
 				released, ok := reserved[pin]
-				if !ok || r.MiB != 0 || !released.IsZero() && r.observed.After(released) {
+				ownWork := ok && (released.IsZero() || !r.observed.After(released))
+				if r.MiB != 0 || !(ownWork || reserved != nil && r.agentFinished) {
 					continue
 				}
 			}

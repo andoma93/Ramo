@@ -13,14 +13,15 @@ import (
 	"github.com/andoma93/Ramo/agent/dispatch"
 )
 
-// Batches and OpenCode requests share a bounded queue. Counts, cancellation
-// handles and scheduling samples are the only state retained on the desktop.
+// Batches and OpenCode requests share a bounded queue. Track live local
+// helpers across checkouts without retaining any task or conversation.
 type agentTeam struct {
 	queue       *dispatch.Queue
 	preparing   chan struct{}
 	active      map[*agentBatch]context.CancelFunc
 	outstanding int
 	local       int
+	metal       map[*modelProcess]bool
 	reserved    map[string]time.Time
 }
 type agentBatch struct {
@@ -213,7 +214,7 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 	var choices []dispatch.Worker
 	if a.localModelLocked(t.Model) && a.pressureSamples == 0 {
 		slots := 1
-		if a.metalPairLocked(false) {
+		if a.metalPairForLocked(t.m, false) {
 			slots = 2
 		}
 		choices = append(choices, dispatch.Worker{ID: "local", Model: t.Model, Slots: slots, TrackStart: true})
@@ -275,10 +276,42 @@ func (t preparedTask) tokenBytes(dst []byte) []byte {
 }
 
 func (b *agentBatch) run(ctx context.Context, t preparedTask) (agentResult, error) {
+	return b.runOn(ctx, t, taskPreference{})
+}
+
+type taskPreference struct {
+	worker string
+	until  time.Time
+	queued chan struct{}
+}
+
+func (p *taskPreference) registered() {
+	if p.queued != nil {
+		close(p.queued)
+		p.queued = nil
+	}
+}
+
+func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPreference) (agentResult, error) {
+	defer pref.registered() // Cancellation or a full queue can skip discovery.
 	a := b.owner
 	result := agentResult{ID: t.ID, Model: t.Model, PromptTokens: len(t.input.ids)}
 	request := dispatch.Request{Model: t.Model, Input: len(t.input.ids), Output: t.MaxTokens}
-	placement, err := a.team.queue.Do(ctx, request, func() []dispatch.Worker { return b.workers(t) }, func(ctx context.Context, w dispatch.Worker) (dispatch.Sample, error) {
+	workers := func() []dispatch.Worker {
+		pref.registered()
+		live := b.workers(t)
+		if pref.worker != "" && time.Now().Before(pref.until) {
+			for _, w := range live {
+				if w.ID == pref.worker && (w.ID != "local" || a.team.queue.PairStillFits(w, request)) {
+					return []dispatch.Worker{w}
+				}
+			}
+		}
+		pref.worker = ""
+		return live
+	}
+	placement, err := a.team.queue.Do(ctx, request, workers, func(ctx context.Context, w dispatch.Worker) (dispatch.Sample, error) {
+		pref.worker = "" // Admission failures must be free to retry elsewhere.
 		started := time.Now()
 		var empty dispatch.Sample
 		if w.ID == "local" {
@@ -294,6 +327,9 @@ func (b *agentBatch) run(ctx context.Context, t preparedTask) (agentResult, erro
 				return empty, dispatch.Retry(dispatch.ErrUnavailable)
 			}
 			result.Reused = e.reused
+			if !e.reused {
+				a.trackAgent(e.modelProcess)
+			}
 			result.Worker = "This Mac"
 			dispatch.Begin(ctx)
 			row := generateAgent(ctx, t.m, t.tokenBytes(nil), t.MaxTokens, func() bool {
@@ -374,15 +410,37 @@ func (b *agentBatch) runPrepared(jobs []preparedTask) ([]agentResult, error) {
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	results := make([]agentResult, len(jobs))
-	for i, job := range jobs {
+	var plan dispatch.BatchPlan
+	if len(jobs) > 1 && b.group != "" {
+		requests := make([]dispatch.Request, len(jobs))
+		for i, job := range jobs {
+			if job.localOnly {
+				break
+			}
+			requests[i] = dispatch.Request{Model: job.Model, Input: len(job.input.ids), Output: job.MaxTokens}
+		}
+		plan = b.owner.team.queue.PlanBatch(requests, b.workers(jobs[0]))
+	}
+	for pos := range jobs {
+		i := pos
+		var pref taskPreference
+		if len(plan.Order) > 0 {
+			i = plan.Order[pos]
+			pref = taskPreference{plan.Workers[i], plan.Until, make(chan struct{})}
+		}
 		wg.Go(func() {
-			result, err := b.run(ctx, job)
+			result, err := b.runOn(ctx, jobs[i], pref)
 			if err != nil {
 				cancel(err)
 				return
 			}
 			results[i] = result
 		})
+		// Match the forecast's longest-first FIFO order. Only wait for
+		// registration, never for model loading or inference.
+		if pref.queued != nil {
+			<-pref.queued
+		}
 	}
 	wg.Wait()
 	if ctx.Err() != nil {

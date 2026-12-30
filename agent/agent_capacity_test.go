@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andoma93/Ramo/agent/dispatch"
@@ -40,6 +42,109 @@ func TestAgentPairHeadroom(t *testing.T) {
 			t.Error(test.name)
 		}
 	}
+}
+
+func TestAgentResidentHeadroom(t *testing.T) {
+	const total = 24 * 1024
+	m := largeModels[4]
+	key := modelKey{model: m, end: m.layers, helper: "metal"}
+	for _, tc := range []struct {
+		name       string
+		available  int
+		footprints []int
+		risk       string
+		credit     int
+		pair       bool
+	}{
+		{"cold", 6803, nil, "medium-high", 0, false},
+		{"warm pair", 6803, []int{1300, 1200}, "medium-high", 2500, true},
+		{"just enough", 6803, []int{1088}, "medium-high", 1088, true},
+		{"just short", 6803, []int{1087}, "medium-high", 1087, false},
+		{"risk still applies", 6803, []int{1300, 1200}, "low", 2500, false},
+		{"reserve plus one helper", 5120, []int{1500, 1300}, "medium-high", 2800, true},
+		{"below reserve floor", 5119, []int{1500, 1300}, "medium-high", 0, false},
+		{"missing reading", 6803, []int{1200, 0}, "medium-high", 0, false},
+		{"oversize", 6803, []int{1200, 2049}, "medium-high", 0, false},
+		{"too many helpers", 6803, []int{1100, 1100, 1100}, "medium-high", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &agent{expert: key.helper, team: &agentTeam{metal: make(map[*modelProcess]bool)}}
+			a.hardware.TotalMiB = total
+			sizes := make(map[*os.Process]uint64)
+			for _, mib := range tc.footprints {
+				p := idleFixture(key)
+				p.process = &os.Process{}
+				a.team.metal[p] = true
+				sizes[p.process] = uint64(mib) * MiB
+			}
+			credit := a.residentAgentMiBLocked(m, tc.available, func(p *os.Process) uint64 { return sizes[p] })
+			if credit != tc.credit {
+				t.Fatalf("credited %d MiB, want %d", credit, tc.credit)
+			}
+			if fitsMetalPair(total, tc.available+credit, agentPairBudgetMiB, riskPercent(tc.risk), maxGrantMiB, false) != tc.pair {
+				t.Fatalf("expected pair eligibility %t", tc.pair)
+			}
+		})
+	}
+}
+
+func TestAgentResidentIdentity(t *testing.T) {
+	m := largeModels[4]
+	for _, tc := range []struct {
+		name   string
+		change func(*modelProcess)
+	}{
+		{"different model", func(p *modelProcess) { p.key.model = largeModels[3] }},
+		{"other helper", func(p *modelProcess) { p.key.helper = "other" }},
+		{"remote owner", func(p *modelProcess) { p.key.pin = "peer" }},
+		{"prefix", func(p *modelProcess) { p.key.end-- }},
+		{"suffix", func(p *modelProcess) { p.key.first++ }},
+		{"missing process", func(p *modelProcess) { p.process = nil }},
+		{"terminated", func(p *modelProcess) { p.cancel() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := idleFixture(modelKey{model: m, end: m.layers, helper: "metal"})
+			p.process = &os.Process{}
+			tc.change(p)
+			a := &agent{expert: "metal", team: &agentTeam{metal: map[*modelProcess]bool{p: true}}}
+			a.hardware.TotalMiB = 24 * 1024
+			credit := a.residentAgentMiBLocked(m, 6803, func(*os.Process) uint64 {
+				t.Fatal("queried an ineligible process")
+				return 0
+			})
+			if credit != 0 {
+				t.Fatalf("credited %d MiB", credit)
+			}
+		})
+	}
+}
+
+func TestAgentResidentLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &agent{expert: "metal", team: &agentTeam{}}
+		a.hardware.TotalMiB = 24 * 1024
+		m := largeModels[4]
+		p := idleFixture(modelKey{model: m, end: m.layers, helper: a.expert})
+		p.process = &os.Process{}
+		defer p.cancel()
+		a.trackAgent(p)
+		a.mu.Lock()
+		idle := a.registerIdleLocked(p)
+		credit := a.residentAgentMiBLocked(m, 6803, func(*os.Process) uint64 { return 1300*MiB + MiB - 1 })
+		a.evictLocked(idle)
+		tracked := a.team.metal[p]
+		a.mu.Unlock()
+		if credit != 1300 || tracked {
+			t.Fatalf("credit %d MiB, tracked after eviction %t", credit, tracked)
+		}
+		active := idleFixture(p.key)
+		a.trackAgent(active)
+		active.cancel()
+		synctest.Wait()
+		if len(a.team.metal) != 0 {
+			t.Fatal("exited worker still tracked")
+		}
+	})
 }
 
 func TestAgentPairStatus(t *testing.T) {

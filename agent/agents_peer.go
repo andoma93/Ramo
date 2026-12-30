@@ -125,6 +125,7 @@ func (b *agentBatch) peerExchange(ctx context.Context, pin string, t preparedTas
 	if _, err := child.expertCall(s, body); err != nil {
 		return failure
 	}
+	submitted := time.Now()
 	dispatch.Begin(ctx)
 	if second != nil {
 		dispatch.Begin(second.ctx)
@@ -135,8 +136,27 @@ func (b *agentBatch) peerExchange(ctx context.Context, pin string, t preparedTas
 			return failure
 		}
 		if data[1] != 0 {
+			b.markCompleted(pin, submitted)
 			return peerAnswer{data: data, label: label}
 		}
 	}
 	return failure
+}
+
+// A probe while our own task was running saw zero free capacity. Let the
+// next agent batch consider this worker immediately instead of adding it
+// halfway through the batch. The next authenticated probe replaces the
+// entire route. A new task still needs a fresh grant and capacity check.
+func (b *agentBatch) markCompleted(pin string, submitted time.Time) {
+	a := b.owner
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cluster == nil || b.group != a.cluster.ActiveID {
+		return
+	}
+	r, ok := a.cluster.online[pin]
+	if ok && r.agents && r.MiB == 0 && r.observed.After(submitted) {
+		r.agentFinished = true
+		a.cluster.online[pin] = r
+	}
 }

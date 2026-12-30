@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+
 	"github.com/andoma93/Ramo/agent/dispatch"
 	"github.com/andoma93/Ramo/agent/hardware"
 )
@@ -19,10 +21,59 @@ func fitsMetalPair(total, available, metal, percent, limit int, pressure bool) b
 	return room*percent/100 >= agentPairBudgetMiB
 }
 
+// Keep the same memory accounting during checkout, execution and reset.
+// A process may handle many requests but contributes its footprint once.
+func (a *agent) trackAgent(p *modelProcess) {
+	a.mu.Lock()
+	team := a.team
+	if team.metal == nil {
+		team.metal = make(map[*modelProcess]bool)
+	}
+	team.metal[p] = true
+	a.mu.Unlock()
+	go func() {
+		<-p.done
+		a.mu.Lock()
+		delete(team.metal, p)
+		a.mu.Unlock()
+	}()
+}
+
+// Only an existing local full-model worker can offset its own allocation.
+// Keep room for one complete helper above the host reserve at all times.
+func (a *agent) residentAgentMiBLocked(m largeModel, available int, read func(*os.Process) uint64) int {
+	if m.code == 0 || a.team == nil || available < wholeReserveMiB(a.hardware.TotalMiB)+largeBudgetMiB {
+		return 0
+	}
+	want := modelKey{model: m, end: m.layers, helper: a.expert}
+	credit, workers := 0, 0
+	for p := range a.team.metal {
+		if p.key != want || p.process == nil {
+			continue
+		}
+		select {
+		case <-p.done:
+			continue
+		default:
+		}
+		used := read(p.process)
+		if used == 0 || used > largeBudgetMiB*MiB || workers >= 2 {
+			return 0
+		}
+		credit += int(used / MiB)
+		workers++
+	}
+	return credit
+}
+
+func (a *agent) metalPairLocked(incoming bool) bool {
+	return a.metalPairForLocked(largeModel{}, incoming)
+}
+
 // Recheck on admission, independently from the earlier route advertisement.
 // Fixed sharing limits govern incoming work only. Local inference still
 // respects host headroom and the selected risk level.
-func (a *agent) metalPairLocked(incoming bool) bool {
+func (a *agent) metalPairForLocked(m largeModel, incoming bool) bool {
 	if a.cluster == nil || a.cluster.invalid || a.vulkan != "" || !validExpertHelper(a.expert) || a.pressureSamples > 0 {
 		return false
 	}
@@ -32,7 +83,11 @@ func (a *agent) metalPairLocked(incoming bool) bool {
 	} else if incoming {
 		percent, limit = 100, a.limit
 	}
-	return fitsMetalPair(a.hardware.TotalMiB, hardware.AvailableMiB(), metalWorkingSetMiB(),
+	available := hardware.AvailableMiB()
+	if !incoming {
+		available += a.residentAgentMiBLocked(m, available, wholeFootprint)
+	}
+	return fitsMetalPair(a.hardware.TotalMiB, available, metalWorkingSetMiB(),
 		percent, limit, !wholeNormalPressure())
 }
 
@@ -54,7 +109,7 @@ func (b *agentBatch) acquireLocal(m largeModel, worker dispatch.Worker) error {
 	if a.team.local >= 2 {
 		return dispatch.ErrUnavailable
 	}
-	if a.team.local > 0 && (worker.Slots < 2 || !a.metalPairLocked(false)) {
+	if a.team.local > 0 && (worker.Slots < 2 || !a.metalPairForLocked(m, false)) {
 		return dispatch.ErrSerial
 	}
 	a.team.local++

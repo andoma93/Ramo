@@ -18,11 +18,17 @@ Two tasks sent to the same Mac must come from the same batch. They share one tem
 
 The queue keeps separate timings for solo and overlapping tasks per computer and model. It counts a parallel sample only when the overlap covers at least half the run and lasts at least a millisecond. After two parallel samples, Ramo can use one queued task to measure solo performance if needed, at most once in 15 minutes. This uses the original request once. If a task in parallel is predicted to take at least 1.8 times as long as a solo task, Ramo chooses one slot. Measurements expire after 15 minutes. These are scheduling heuristics. Measure elapsed time for the whole batch to judge any speedup.
 
+For a batch on a two-slot Mac and a much slower single-slot peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. The first batch can take longer while Ramo learns an unfamiliar worker's speed.
+
+The regular queue can also wait for either of two occupied local slots if it predicts at least a 15% saving over using an idle worker. It allows up to two such waiters and includes a timing margin capped at one second. Missing measurements, expired samples and changes in eligibility return the decision to live scheduling.
+
 ## Keeping models ready
 
 After a successful task, Ramo can keep weights in memory for up to 60 seconds. This works for individual workers, paired Mac workers and local generation stages. The remote part of a split generation still starts fresh. Ramo releases idle workers sooner when memory runs low, permissions change or another workload needs the space. The full model need not fit in RAM.
 
-When both local generation stages are ready, Ramo measures how much of their memory budget is already in use. It reserves room for the rest and keeps at least 2 GiB free above the host reserve. This adjustment applies only to those same two stages. It never increases the memory offered to another computer.
+Ramo measures how much memory the matching local workers or generation stages already occupy. It reserves room for the rest and requires at least 2 GiB free above the host reserve. This adjustment never increases the memory offered to another computer.
+
+See the [physical two-computer benchmark](LAN_BENCHMARK.md) to compare a Mac alone with a Mac and a Vulkan PC. The Mac tests below use one physical computer.
 
 Each task starts with an empty attention cache. Every remote request gets a new reservation and access check. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
 

@@ -163,6 +163,15 @@ func TestAgentsQueueAndScope(t *testing.T) {
 	route.Ready = 16
 	route.MiB = 0
 	check(1)
+	batch.markCompleted(pin, route.observed.Add(time.Millisecond))
+	if len(batch.workers(task)) != 1 {
+		t.Fatal("an unrelated busy observation was overridden")
+	}
+	batch.markCompleted(pin, route.observed.Add(-time.Millisecond))
+	if len(batch.workers(task)) != 2 || len(a.clusterTargetsLocked(m.code)) != 0 {
+		t.Fatal("only the agent queue can reconsider a completed worker")
+	}
+	check(1) // A fresh busy status replaces the completed observation.
 	a.team.reserved[pin] = time.Time{}
 	check(2)
 	if len(a.clusterTargetsLocked(m.code)) != 0 {

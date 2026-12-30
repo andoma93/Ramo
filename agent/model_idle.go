@@ -73,6 +73,9 @@ func (a *agent) evictLocked(idle *idleModel) {
 	if i := slices.Index(a.idle, idle); i >= 0 {
 		a.idle = slices.Delete(a.idle, i, i+1)
 		idle.timer.Stop()
+		if a.team != nil {
+			delete(a.team.metal, idle.modelProcess)
+		}
 		idle.cancel()
 	}
 }
@@ -137,8 +140,14 @@ func (a *agent) fitsWarmStagesLocked(m largeModel, available int, footprint func
 }
 
 func (a *agent) checkIdleLocked(available int) {
-	warmPair := len(a.idle) == 2 && available < wholeReserveMiB(a.hardware.TotalMiB)+2*largeBudgetMiB &&
-		a.fitsWarmStagesLocked(a.idle[0].key.model, available, wholeFootprint)
+	warmPair := false
+	minimum := wholeReserveMiB(a.hardware.TotalMiB) + 2*largeBudgetMiB
+	if len(a.idle) == 2 && available < minimum {
+		m := a.idle[0].key.model
+		warmPair = a.fitsWarmStagesLocked(m, available, wholeFootprint) ||
+			a.team != nil && a.team.metal[a.idle[0].modelProcess] && a.team.metal[a.idle[1].modelProcess] &&
+				available+a.residentAgentMiBLocked(m, available, wholeFootprint) >= minimum
+	}
 	for _, idle := range slices.Clone(a.idle) {
 		key := idle.key
 		select {
