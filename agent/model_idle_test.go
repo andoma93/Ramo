@@ -105,6 +105,44 @@ func TestModelIdleTimeoutCannotKillNewUse(t *testing.T) {
 	})
 }
 
+func TestModelIdleStageHeadroom(t *testing.T) {
+	m := largeModels[4]
+	a := &agent{expert: "metal"}
+	a.hardware.TotalMiB = 24576
+	defer a.purgeIdleLocked()
+	first := a.registerIdleLocked(idleFixture(modelKey{model: m, end: m.localBoundary(), helper: a.expert}))
+	last := a.registerIdleLocked(idleFixture(modelKey{model: m, first: m.localBoundary(), end: m.layers, helper: a.expert}))
+	first.process, last.process = &os.Process{}, &os.Process{}
+	close(first.ready)
+	fits := func(available, resident int) bool {
+		return a.fitsWarmStagesLocked(m, available, func(*os.Process) uint64 { return uint64(resident) * MiB })
+	}
+	if fits(6904, 1300) {
+		t.Fatal("pending reset reduced the memory requirement")
+	}
+	close(last.ready)
+	if !fits(6904, 1300) || !fits(5120, 1300) || fits(5119, 1300) {
+		t.Fatal("keep a full helper budget free above the 3072 MiB host reserve")
+	}
+	if !fits(6904, 132) || fits(6903, 132) || fits(6904, 0) || fits(6904, 2049) {
+		t.Fatal("count only the measured part of the two 2048 MiB allocations")
+	}
+	last.key.pin = "remote"
+	if fits(6904, 1300) {
+		t.Fatal("a provider cannot subsidize local placement")
+	}
+	last.key.pin = ""
+	last.key.first--
+	if fits(6904, 1300) {
+		t.Fatal("a different layer boundary cannot reduce the requirement")
+	}
+	last.key.first++
+	first.cancel()
+	if fits(6904, 1300) {
+		t.Fatal("exited process counted")
+	}
+}
+
 func TestModelIdleVisibility(t *testing.T) {
 	m := largeModels[4]
 	slot := &modelSlot{clusterModel: clusterModel{Enabled: true, State: "ready"}}

@@ -132,18 +132,37 @@ func checkWarmAgents(t *testing.T, remote bool, width int) {
 	}
 }
 
-// Exercise the regular desktop generation path and both of its local stages.
-func TestLargeOfflineWarm(t *testing.T) {
+func TestLargeOfflineWarm(t *testing.T)      { checkWarmStages(t, false) }
+func TestLargeOfflineWarmSplit(t *testing.T) { checkWarmStages(t, true) }
+
+// Hold placement fixed. With no selected cluster, automatic generation
+// can still use any trusted online peer after timing the first answer.
+func checkWarmStages(t *testing.T, split bool) {
+	t.Helper()
 	if os.Getenv("RAMO_TEST_AGENT_WARM") != "1" {
-		t.Skip("opt in to testing local stage reuse")
+		t.Skip("opt in to testing stage reuse")
 	}
-	bridge, _, m := offlineTeam(t)
+	bridge, peer, m := offlineTeam(t)
 	a := bridge.owner
-	a.cluster.ActiveID = ""
+	cmd := command{Op: "generateCluster", Fingerprint: a.me.fingerprint, CatalogID: m.id, ClusterID: a.cluster.ActiveID}
+	expected := 2
+	if split {
+		cmd.Peer = peer.run
+		expected = 1 // Only the local prefix has an explicit completion signal.
+	} else {
+		a.mu.Lock()
+		clear(a.cluster.online)
+		a.mu.Unlock()
+	}
 	var previous map[*engine]bool
 	for i, job := range publicQuestions(m) {
+		if split && i > 0 {
+			waitFor(t, peer, func(v screen) bool { return v.Incoming == nil })
+			probeTestPeer(t, a, peer)
+		}
+		cmd.Prompt = job.Prompt
 		start := time.Now()
-		a.action(command{Op: "generateCluster", Fingerprint: a.me.fingerprint, CatalogID: m.id, Prompt: job.Prompt})
+		a.action(cmd)
 		timeout := time.NewTimer(3 * time.Minute)
 		for {
 			g := a.snapshot().Generation
@@ -154,7 +173,10 @@ func TestLargeOfflineWarm(t *testing.T) {
 				if g.Status != "Complete" || i == 0 && !correctSum(g.Text, "2", "4") || i == 1 && !correctSum(g.Text, "3", "6") {
 					t.Fatalf("unexpected local answer, status %s", g.Status)
 				}
-				t.Logf("local stages warm=%t completion_tokens=%d elapsed=%.6fs", i == 1, g.Tokens, time.Since(start).Seconds())
+				if g.local == split {
+					t.Fatal("generation changed placement")
+				}
+				t.Logf("split=%t warm=%t completion_tokens=%d elapsed=%.6fs", split, i == 1, g.Tokens, time.Since(start).Seconds())
 				break
 			}
 			select {
@@ -167,8 +189,8 @@ func TestLargeOfflineWarm(t *testing.T) {
 		a.mu.Lock()
 		stages := append([]*idleModel(nil), a.idle...)
 		a.mu.Unlock()
-		if len(stages) != 2 {
-			t.Fatalf("expected two idle stages, got %d", len(stages))
+		if len(stages) != expected {
+			t.Fatalf("expected %d idle stages, got %d", expected, len(stages))
 		}
 		current := map[*engine]bool{}
 		for _, stage := range stages {

@@ -111,11 +111,14 @@ func (a *agent) localModelLocked(id string) bool {
 	}
 	return false
 }
-func (a *agent) localHeadroom() bool {
+func (a *agent) localHeadroom(m largeModel) bool {
+	available := hardware.AvailableMiB()
 	a.mu.Lock()
-	total, busy := a.hardware.TotalMiB, a.in != nil || a.pressureSamples > 0
-	a.mu.Unlock()
-	return !busy && enoughForLocal(total, hardware.AvailableMiB(), !wholeNormalPressure())
+	defer a.mu.Unlock()
+	if a.in != nil || a.pressureSamples > 0 || !wholeNormalPressure() {
+		return false
+	}
+	return enoughForLocal(a.hardware.TotalMiB, available, false) || a.fitsWarmStagesLocked(m, available, wholeFootprint)
 }
 
 // Rank each eligible peer against a measured local baseline. A cold,

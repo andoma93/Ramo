@@ -133,7 +133,7 @@ func (a *agent) generationLocked(c command) {
 				if problem := a.loadInput(ctx, g, m, input); problem != "" {
 					status, targets = problem, nil
 				} else {
-					if a.localHeadroom() {
+					if a.localHeadroom(m) {
 						targets = append(targets, generationAttempt{local: true})
 					}
 				}
@@ -314,7 +314,7 @@ func (a *agent) loadInput(ctx context.Context, g *clusterGeneration, m largeMode
 }
 
 func (a *agent) runLocal(ctx context.Context, g *clusterGeneration, m largeModel, input *generationInput, started time.Time, cost *generationCost) string {
-	if !a.generationAllowed("", m.id) || !a.localHeadroom() {
+	if !a.generationAllowed("", m.id) || !a.localHeadroom(m) {
 		return "Check model access and free memory on this Mac."
 	}
 	split := m.localBoundary()

@@ -96,7 +96,49 @@ func (a *agent) registerIdleLocked(p *modelProcess) *idleModel {
 	return idle
 }
 
+// Available memory excludes the local Metal workers' physical footprint.
+// Only account for the part of each stage's budget already in use by that
+// exact stage. Always leave a full helper budget free above the host reserve.
+// Never apply this adjustment to advertised capacity or incoming grants.
+func (a *agent) fitsWarmStagesLocked(m largeModel, available int, footprint func(*os.Process) uint64) bool {
+	total := a.hardware.TotalMiB
+	reserve := wholeReserveMiB(total)
+	if len(a.idle) != 2 || total < reserve+2*largeBudgetMiB || available < reserve+largeBudgetMiB {
+		return false
+	}
+	split := m.localBoundary()
+	needed := reserve + 2*largeBudgetMiB
+	// runLocal always parks prefix then suffix in a single handoff.
+	for i, idle := range a.idle {
+		key := idle.key
+		if key.pin != "" || key.model != m || key.helper != a.expert || idle.process == nil ||
+			!time.Now().Before(idle.expires) ||
+			i == 0 && (key.first != 0 || key.end != split) ||
+			i == 1 && (key.first != split || key.end != m.layers) {
+			return false
+		}
+		select {
+		case <-idle.ready:
+		default:
+			return false
+		}
+		select {
+		case <-idle.done:
+			return false
+		default:
+		}
+		bytes := footprint(idle.process)
+		if bytes == 0 || bytes > largeBudgetMiB*MiB {
+			return false
+		}
+		needed -= int(bytes / MiB)
+	}
+	return available >= needed
+}
+
 func (a *agent) checkIdleLocked(available int) {
+	warmPair := len(a.idle) == 2 && available < wholeReserveMiB(a.hardware.TotalMiB)+2*largeBudgetMiB &&
+		a.fitsWarmStagesLocked(a.idle[0].key.model, available, wholeFootprint)
 	for _, idle := range slices.Clone(a.idle) {
 		key := idle.key
 		select {
@@ -106,7 +148,7 @@ func (a *agent) checkIdleLocked(available int) {
 		default:
 		}
 		if !time.Now().Before(idle.expires) || !a.catalog.readyForReuse(key.model.id) ||
-			available < wholeReserveMiB(a.hardware.TotalMiB)+len(a.idle)*largeBudgetMiB ||
+			!warmPair && available < wholeReserveMiB(a.hardware.TotalMiB)+len(a.idle)*largeBudgetMiB ||
 			key.pin != "" && (!a.offer || !a.trustsLocked(key.pin)) ||
 			key.pin == "" && (!a.browse || !a.settingsReadyLocked()) {
 			a.evictLocked(idle)

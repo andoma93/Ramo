@@ -22,6 +22,8 @@ The queue keeps separate timings for solo and overlapping tasks per computer and
 
 After a successful task, Ramo can keep weights in memory for up to 60 seconds. This works for individual workers, paired Mac workers and local generation stages. The remote part of a split generation still starts fresh. Ramo releases idle workers sooner when memory runs low, permissions change or another workload needs the space. The full model need not fit in RAM.
 
+When both local generation stages are ready, Ramo measures how much of their memory budget is already in use. It reserves room for the rest and keeps at least 2 GiB free above the host reserve. This adjustment applies only to those same two stages. It never increases the memory offered to another computer.
+
 Each task starts with an empty attention cache. Every remote request gets a new reservation and access check. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
 
 ## Ask for one combined answer
@@ -76,7 +78,7 @@ export RAMO_TEST_EXPERT="$PWD/dist/Ramo.app/Contents/Helpers/RamoExpert.app/Cont
 export RAMO_TEST_LARGE_ID=deepseek-v2-lite-chat-bf16
 (
   cd agent || exit 1
-  RAMO_TEST_AGENT_WARM=1 go test -count=1 -timeout 15m -v -run '^Test(AgentsOfflineWarm(Provider|Pair)?|LargeOfflineWarm)$' . || exit 1
+  RAMO_TEST_AGENT_WARM=1 go test -count=1 -timeout 15m -v -run '^Test(AgentsOfflineWarm(Provider|Pair)?|LargeOfflineWarm(Split)?)$' . || exit 1
   export RAMO_TEST_AGENT_ADAPTIVE=1
   for order in first 1
   do
