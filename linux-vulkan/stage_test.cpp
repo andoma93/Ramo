@@ -185,6 +185,45 @@ void resetModel() {
     reject([&] { model.reset(0); }); // A partially failed sequence cannot be reused.
 }
 
+void promptBlocks() {
+    Fixture weights, serial;
+    weights.mode = serial.mode = Fixture::Mode::Attention;
+    Stage model(weights, 0, 512, 11);
+    // Predict on every row on the reference path, ignoring earlier logits.
+    // Both paths must agree on attention across a full block and a partial one.
+    Stage reference(serial, 0, 512, 0);
+    Vec zero(2048), value(2048);
+    value[0] = 1.f;
+    for (int i = 0; i < 13; ++i) {
+        const auto& row = i == 0 || i == 8 ? value : zero;
+        auto expected = reference.step(row);
+        expect(model.step(row) == (i < 11 ? UINT32_MAX : expected));
+        if (i < 7) expect(weights.rowsSeen == 0);
+        if (i == 7 || i >= 10) {
+            expect(weights.firstContext == serial.firstContext);
+            expect(weights.rowsSeen == serial.rowsSeen);
+        }
+        if (i >= 11) expect(weights.context == serial.context);
+    }
+    expect(weights.predictions == 2 && weights.rowsSeen == 13*27);
+    expect(weights.scheduled.size() == 11*25 + 2*26);
+    for (int layer = 1; layer <= 25; ++layer) {
+        for (int j = 0; j < 8; ++j) expect(weights.scheduled.at((layer-1)*8+j) == layer);
+        for (int j = 0; j < 3; ++j) expect(weights.scheduled.at(25*8+(layer-1)*3+j) == layer);
+    }
+    // Cancel with an incomplete block. No queued embedding may transfer.
+    model.reset(7);
+    expect(model.step(value) == UINT32_MAX);
+    model.reset(0);
+    expect(model.step(zero) == 42 && weights.firstContext == zero && weights.rowsSeen == 14*27);
+    model.reset(2);
+    expect(model.step(zero) == UINT32_MAX);
+    weights.mode = Fixture::Mode::FailLoad;
+    reject([&] { model.step(value); });
+    reject([&] { model.reset(0); });
+    reject([&] { model.step(zero); });
+}
+
 void attention(int count, float first, float second, float last) {
     Fixture weights;
     weights.mode = Fixture::Mode::Attention;
@@ -228,6 +267,7 @@ int main() {
     routing();
     fullModel();
     resetModel();
+    promptBlocks();
     // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
     attention(4, 1.f, 0.94921875f, -0.65234375f);
     attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);

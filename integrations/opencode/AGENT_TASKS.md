@@ -12,13 +12,13 @@ Give each worker an independent text task. A worker runs the entire model with i
 
 ## How Ramo chooses
 
-Ramo normally uses separate idle computers first. A Mac can also run two tasks with the same model when memory pressure is normal, Metal reports enough capacity and the available memory budget covers both workers. The Mac keeps at least 2 GiB or one eighth of physical memory for the host, whichever is larger. It applies the selected risk level to the remaining headroom. Each helper has a 2 GiB limit. GPU and system memory on Apple silicon share that budget.
+When Ramo can immediately run two tasks locally, it fills those slots before trying an unfamiliar single-task peer. With three or more tasks, the scheduler starts the longer tasks first and offers the shortest overflow task to the unmeasured peer. This avoids using a short two-task request just to time a slower computer. The first overflow can still take longer than expected. A Mac can also run two tasks with the same model when memory pressure is normal, Metal reports enough capacity and the available memory budget covers both workers. The Mac keeps at least 2 GiB or one eighth of physical memory for the host, whichever is larger. It applies the selected risk level to the remaining headroom. Each helper has a 2 GiB limit. GPU and system memory on Apple silicon share that budget.
 
 Two tasks sent to the same Mac must come from the same batch. They share one temporary 4 GiB reservation and return together. A peer that only supports individual agents uses one 2 GiB reservation at a time. Linux Vulkan workers stay at one task because each process manages its own GPU cache. If a pair cannot start, Ramo can retry with one worker before sending the prompts.
 
 The queue keeps separate timings for solo and overlapping tasks per computer and model. It counts a parallel sample only when the overlap covers at least half the run and lasts at least a millisecond. After two parallel samples, Ramo can use one queued task to measure solo performance if needed, at most once in 15 minutes. This uses the original request once. If a task in parallel is predicted to take at least 1.8 times as long as a solo task, Ramo chooses one slot. Measurements expire after 15 minutes. These are scheduling heuristics. Measure elapsed time for the whole batch to judge any speedup.
 
-For a batch on a two-slot Mac and a much slower single-slot peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. The first batch can take longer while Ramo learns an unfamiliar worker's speed.
+For a batch on a two-slot Mac and a much slower single-slot peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. If the peer has no recent measurements, the order is a preference and does not reserve a device.
 
 The regular queue can also wait for either of two occupied local slots if it predicts at least a 15% saving over using an idle worker. It allows up to two such waiters and includes a timing margin capped at one second. Missing measurements, expired samples and changes in eligibility return the decision to live scheduling.
 
@@ -31,6 +31,27 @@ Ramo measures how much memory the matching local workers or generation stages al
 See the [physical two-computer benchmark](LAN_BENCHMARK.md) to compare a Mac alone with a Mac and a Vulkan PC. The Mac tests below use one physical computer.
 
 Each task starts with an empty attention cache. Every remote request gets a new reservation and access check. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
+
+## Run independent OpenCode subagents
+
+For a single command, install OpenCode 1.18.35 and Python 3.9 or later, then follow the setup above. From the repository root, try the [parallel client](parallel.py).
+
+```sh
+python3 integrations/opencode/parallel.py --isolated \
+  "Python: replace list(set(xs)) to preserve order. One expression only." \
+  "Write one pytest assertion checking that abs(-3) is 3. Only code." \
+  "Python: name the exception raised by int('abc')."
+```
+
+This starts a private OpenCode server on loopback with temporary settings and session storage. It only configures the Ramo provider. The client creates one parent session and sends each question to a separate `ramo-worker` child session concurrently. The parent groups the results without making an extra model call. The launcher stops the temporary server and removes its session storage on normal exit. Command arguments may appear in shell history. Keep private data out of the examples.
+
+To keep the sessions, start your own local OpenCode server with the [dedicated profile](opencode.json) and use `--port` with that server's port instead of `--isolated`. The client checks the local profile, parent and child IDs, agent, model, permissions and token counts. It returns answers in argument order. The total time includes profile checks, creating the parent and children, generation and collecting the replies. It excludes starting the server. Check `finish` for `length` before using an answer. The worker profile allows up to 64 output tokens per child. Use `--isolated --max-tokens 24` for a shorter budget.
+
+The client uses DeepSeek. The two `worker-` model aliases in the profile also accept text-only chat requests with a fixed first system message, `Answer briefly.`. These aliases omit OpenCode 1.18.35's automatically appended model, directory, platform and date block before tokenization. A different system format or extra system instructions fail closed. Ramo preserves all user and assistant messages, including any paths or code you type. The ordinary and team profiles keep their original system prompts.
+
+Ramo groups at most eight requests for the same model and cluster arriving within 100 milliseconds for scheduling. Each keeps its own permission checks, conversation, cancellation and result. A reply is released as soon as its own worker finishes. Other children may still be running. This mode handles questions and code snippets without shell access, file edits or automatic tool calls.
+
+See [the LAN test](LAN_BENCHMARK.md#compare-real-opencode-sessions) for a reproducible comparison.
 
 ## Ask for one combined answer
 

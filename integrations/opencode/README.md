@@ -2,7 +2,7 @@
 
 The default **ramo** profile answers short questions on one or two Apple silicon Macs, or runs DeepSeek on a Mac with a [Linux AMD GPU provider](../../linux-vulkan/README.md). It uses the [Ramo app's model permissions](../../CLUSTER_MODELS.md). A separate Python server is unnecessary. The profile targets **OpenCode 1.18.35**. Check [OpenCode provider settings](https://opencode.ai/docs/providers/) if you use a different release.
 
-The [Ramo Agents source preview](AGENT_TASKS.md) adds **ramo-team** for two independent perspectives on one question and a batch client for separate tasks. **A selected worker can read the entire prompt**, including conversation history or explicitly shared file contents. Use these modes only with a cluster you trust with that text. The default profile remains **ramo**.
+The [Ramo Agents source preview](AGENT_TASKS.md) adds [parallel OpenCode child sessions](AGENT_TASKS.md#run-independent-opencode-subagents), **ramo-team** for two perspectives on one question and a batch client for separate tasks. **A selected worker can read the entire prompt**, including conversation history or explicitly shared file contents. Use these modes only with a cluster you trust with that text. The default profile remains **ramo**.
 
 ## Connect
 

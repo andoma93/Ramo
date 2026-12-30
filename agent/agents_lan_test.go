@@ -87,6 +87,10 @@ func TestWarmLANClient(t *testing.T) {
 		return n.agents && n.OS == "Linux" && n.Ready&(1<<m.code) != 0 && n.MiB >= largeBudgetMiB
 	})
 	fmt.Println("Connected to verified Vulkan provider")
+	if os.Getenv("RAMO_TEST_LAN_OPENCODE") == "1" {
+		runOpenCodeLAN(t, ctx, bridge, group)
+		return
+	}
 	answers := map[string]string{}
 	remoteTotal := 0
 	trials := os.Getenv("RAMO_TEST_BATCHES")

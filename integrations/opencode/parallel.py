@@ -1,0 +1,259 @@
+"""Run independent text prompts as child sessions on a local OpenCode server.
+
+Use --isolated for a fresh temporary server, or start OpenCode with the
+dedicated Ramo profile in an empty directory. Existing servers save sessions
+locally. Prompts can reach trusted cluster members.
+Each argument is one task. Only pass text you intend to share.
+
+Examples
+  python3 integrations/opencode/parallel.py --isolated "Explain BFS" "Explain DFS"
+  python3 integrations/opencode/parallel.py --port 4096 "Explain BFS" "Explain DFS"
+"""
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+import http.client
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+
+AGENT = "ramo-worker"
+MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-bf16"}
+DENY = [{"permission": "*", "pattern": "*", "action": "deny"}]
+MAX_REPLY = 1 << 20
+
+
+def request(port, path, body=None, *, password=None):
+    """Talk directly to loopback without proxy discovery, redirects or retries."""
+    headers = {"Content-Type": "application/json"}
+    user = "opencode"
+    if password is None:
+        password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+        user = os.environ.get("OPENCODE_SERVER_USERNAME") or user
+    if password:
+        auth = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        headers["Authorization"] = "Basic " + auth
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1810)
+    try:
+        if body is None:
+            conn.request("GET", path, headers=headers)
+        else:
+            conn.request("POST", path, json.dumps(body).encode(), headers)
+        res = conn.getresponse()
+        if res.status != 200:
+            raise ValueError(f"OpenCode returned HTTP {res.status}. Check the server and profile.")
+        raw = res.read(MAX_REPLY + 1)
+    finally:
+        conn.close()
+    if len(raw) > MAX_REPLY:
+        raise ValueError("Oversized OpenCode response.")
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid OpenCode JSON.") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid OpenCode response.")
+    return doc
+
+
+def check_profile(config):
+    """Check routing and permissions before submitting any task text."""
+    try:
+        worker = config["agent"][AGENT]
+        provider = config["provider"]["ramo"]
+        url = provider["options"]["baseURL"]
+        model = provider["models"][MODEL["modelID"]]
+        limit = model["limit"]["output"]
+        host = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/v1", url)
+        if (config["enabled_providers"] == ["ramo"] and config["share"] == "disabled"
+                and provider["npm"] == "@ai-sdk/openai-compatible"
+                and host and 1 <= int(host[1]) <= 65535 and worker["prompt"] == "Answer briefly."
+                and model["tool_call"] is False and type(limit) is int and 1 <= limit <= 64
+                and worker["model"] == "ramo/" + MODEL["modelID"] and worker["mode"] == "subagent"
+                and not worker.get("disable") and worker["permission"] == {"*": "deny"}
+                and worker["tools"].get("*") is False and len(worker["tools"]) == 1
+                and all(config["agent"][key]["disable"] is True for key in ("title", "summary"))):
+            return limit
+    except (TypeError, KeyError, AttributeError):
+        pass
+    raise ValueError("Use the dedicated Ramo profile with a loopback provider and text-only subagents.")
+
+
+def session(send, title, parent=None):
+    body = {"title": title, "permission": DENY}
+    if parent:
+        body["parentID"] = parent
+    doc = send("/session", body)
+    sid = doc.get("id")
+    if (not isinstance(sid, str) or not re.fullmatch(r"ses_[a-zA-Z0-9]{1,80}", sid)
+            or doc.get("parentID") != parent or doc.get("permission") != DENY):
+        raise ValueError("Unexpected session identity or permissions.")
+    return sid
+
+
+def answer(doc, sid, limit):
+    try:
+        info, parts = doc["info"], doc["parts"]
+        tokens = info["tokens"]
+        if (info["sessionID"] != sid or info["role"] != "assistant" or info.get("error") is not None
+                or info["agent"] != AGENT or any(info[k] != v for k, v in MODEL.items())
+                or not re.fullmatch(r"msg_[a-zA-Z0-9]{1,80}", info["id"])
+                or info["finish"] not in ("stop", "length")
+                or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= 448
+                or type(tokens["output"]) is not int or not 1 <= tokens["output"] <= limit
+                or not isinstance(parts, list)):
+            raise ValueError("OpenCode did not complete the requested Ramo subagent task.")
+        text = []
+        for part in parts:
+            if (part["type"] not in ("step-start", "step-finish", "text")
+                    or part["sessionID"] != sid or part["messageID"] != info["id"]):
+                raise ValueError("Unexpected tool or message part.")
+            if part["type"] == "text":
+                text.append(part["text"])
+        result = "".join(text)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Incomplete OpenCode answer.") from exc
+    if not result.strip():
+        raise ValueError("Empty OpenCode answer.")
+    return dict(session_id=sid, text=result, prompt_tokens=tokens["input"],
+                completion_tokens=tokens["output"], finish=info["finish"])
+
+
+def validate(prompts):
+    if not 1 <= len(prompts) <= 8 or any(not p.strip() or len(p.encode()) > 4096 for p in prompts):
+        raise ValueError("Provide 1 to 8 nonempty prompts of up to 4096 UTF-8 bytes each.")
+
+
+def run(port, prompts, *, password=None):
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid OpenCode server port.")
+    validate(prompts)
+    send = partial(request, port, password=password) if password is not None else partial(request, port)
+    start = time.monotonic()
+    limit = check_profile(send("/config"))
+    parent = session(send, "Ramo parallel tasks")
+    children = [session(send, f"Ramo task {i + 1}", parent) for i in range(len(prompts))]
+    if len(set([parent] + children)) != 1 + len(prompts):
+        raise ValueError("OpenCode returned duplicate sessions.")
+
+    def task(sid, prompt):
+        sent = time.monotonic()
+        doc = send(f"/session/{sid}/message", {
+            "agent": AGENT, "model": MODEL, "tools": {"*": False},
+            "parts": [{"type": "text", "text": prompt}],
+        })
+        result = answer(doc, sid, limit)
+        result["elapsed_ms"] = round((time.monotonic() - sent) * 1000)
+        return result
+
+    pool = ThreadPoolExecutor(max_workers=len(prompts))
+    try:
+        results = list(pool.map(task, children, prompts))
+    finally:
+        # On interruption let the caller stop the temporary server immediately.
+        pool.shutdown(wait=False, cancel_futures=True)
+    return dict(parent_id=parent, elapsed_ms=round((time.monotonic() - start) * 1000), results=results)
+
+
+def server_port(server):
+    """Wait for OpenCode's own loopback announcement without printing server logs."""
+    ready = queue.Queue()
+
+    def consume():
+        with server.stdout:
+            for line in server.stdout:
+                match = re.fullmatch(rb"opencode server listening on http://127\.0\.0\.1:([0-9]{1,5})", line.strip())
+                if match:
+                    ready.put(int(match[1]))
+            ready.put(None)
+
+    threading.Thread(target=consume, daemon=True).start()
+    try:
+        port = ready.get(timeout=20)
+    except queue.Empty as exc:
+        raise ValueError("Timed out starting the temporary OpenCode server.") from exc
+    if not port or port > 65535 or server.poll() is not None:
+        raise ValueError("OpenCode did not start a loopback server.")
+    return port
+
+
+@contextmanager
+def isolated(ramo_port=19427, *, max_tokens=None):
+    """Start a temporary, authenticated OpenCode server with a private session store."""
+    if not 1 <= ramo_port <= 65535:
+        raise ValueError("Invalid Ramo server port.")
+    if max_tokens is not None and (type(max_tokens) is not int or not 1 <= max_tokens <= 64):
+        raise ValueError("Choose a reply limit between 1 and 64 tokens.")
+    executable = shutil.which("opencode")
+    if not executable:
+        raise ValueError("Install the OpenCode CLI to use --isolated.")
+    config = json.loads(Path(__file__).with_name("opencode.json").read_text(encoding="utf-8"))
+    check_profile(config)
+    config["provider"]["ramo"]["options"]["baseURL"] = f"http://127.0.0.1:{ramo_port}/v1"
+    if max_tokens is not None:
+        config["provider"]["ramo"]["models"][MODEL["modelID"]]["limit"]["output"] = max_tokens
+    password = secrets.token_urlsafe(32)
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", NO_COLOR="1",
+                   HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1",
+                   OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_SERVER_PASSWORD=password)
+        for key in ("config", "cache", "data", "state"):
+            env[f"XDG_{key.upper()}_HOME"] = os.path.join(home, key)
+        for key in ("AUTOUPDATE", "MODELS_FETCH", "SHARE", "PROJECT_CONFIG", "LSP_DOWNLOAD",
+                    "DEFAULT_PLUGINS", "CLAUDE_CODE", "EXTERNAL_SKILLS"):
+            env["OPENCODE_DISABLE_" + key] = "1"
+        cmd = [os.path.abspath(executable), "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"]
+        server = subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            yield server_port(server), password
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--port", type=int, default=4096, help="Local OpenCode server port (default 4096).")
+    mode.add_argument("--isolated", action="store_true", help="Run OpenCode with temporary settings and sessions.")
+    parser.add_argument("--ramo-port", type=int, help="Local Ramo port with --isolated (default 19427).")
+    parser.add_argument("--max-tokens", type=int, help="Reply limit per child with --isolated (1 to 64).")
+    parser.add_argument("prompts", nargs="+", help="One quoted prompt per subagent.")
+    args = parser.parse_args(argv)
+    try:
+        if args.isolated:
+            validate(args.prompts)
+            with isolated(19427 if args.ramo_port is None else args.ramo_port, max_tokens=args.max_tokens) as (port, password):
+                result = run(port, args.prompts, password=password)
+        else:
+            if args.ramo_port is not None or args.max_tokens is not None:
+                parser.error("--ramo-port and --max-tokens require --isolated.")
+            result = run(args.port, args.prompts)
+        print(json.dumps(result, indent=2))
+    except ValueError as exc:
+        parser.error(str(exc))
+    except (OSError, http.client.HTTPException):
+        parser.error("Cannot reach OpenCode. Check the local server and port.")
+
+
+if __name__ == "__main__":
+    main()

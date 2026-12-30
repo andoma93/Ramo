@@ -150,6 +150,12 @@ type preparedTask struct {
 // Validate every prompt locally before sending any of them to a peer. A batch
 // shares only the immutable tokenizer, never a conversation or KV state.
 func (b *agentBatch) prepare(tasks []agentTask) ([]preparedTask, error) {
+	return b.prepareWithCodecs(tasks, make(map[byte]*largeTokenizer))
+}
+
+// The owner of codecs must prepare each member serially. Only immutable
+// tokenizers for these model revisions survive until the wave is launched.
+func (b *agentBatch) prepareWithCodecs(tasks []agentTask, codecs map[byte]*largeTokenizer) ([]preparedTask, error) {
 	a := b.owner
 	select {
 	case a.team.preparing <- struct{}{}:
@@ -158,7 +164,6 @@ func (b *agentBatch) prepare(tasks []agentTask) ([]preparedTask, error) {
 		return nil, b.ctx.Err()
 	}
 	out := make([]preparedTask, len(tasks))
-	codecs := map[byte]*largeTokenizer{}
 	for i, t := range tasks {
 		m := agentModel(t.Model)
 		if m.code == 0 || !b.allowed(m, "") {
@@ -405,16 +410,14 @@ func (b *agentBatch) execute(tasks []agentTask) ([]agentResult, error) {
 	return b.runPrepared(jobs)
 }
 
-func (b *agentBatch) runPrepared(jobs []preparedTask) ([]agentResult, error) {
-	ctx, cancel := context.WithCancelCause(b.ctx)
-	defer cancel(nil)
-	var wg sync.WaitGroup
-	results := make([]agentResult, len(jobs))
+// Use the same ordering for HTTP batches and independent OpenCode
+// requests. The launcher owns each job's cancellation and result lifetime.
+func (b *agentBatch) launchPrepared(jobs []preparedTask, launch func(int, taskPreference)) {
 	var plan dispatch.BatchPlan
-	if len(jobs) > 1 && b.group != "" {
+	if len(jobs) > 1 {
 		requests := make([]dispatch.Request, len(jobs))
 		for i, job := range jobs {
-			if job.localOnly {
+			if job.localOnly != jobs[0].localOnly {
 				break
 			}
 			requests[i] = dispatch.Request{Model: job.Model, Input: len(job.input.ids), Output: job.MaxTokens}
@@ -428,6 +431,21 @@ func (b *agentBatch) runPrepared(jobs []preparedTask) ([]agentResult, error) {
 			i = plan.Order[pos]
 			pref = taskPreference{plan.Workers[i], plan.Until, make(chan struct{})}
 		}
+		launch(i, pref)
+		// Match the planned FIFO order. Only wait for
+		// registration, never for model loading or inference.
+		if pref.queued != nil {
+			<-pref.queued
+		}
+	}
+}
+
+func (b *agentBatch) runPrepared(jobs []preparedTask) ([]agentResult, error) {
+	ctx, cancel := context.WithCancelCause(b.ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	results := make([]agentResult, len(jobs))
+	b.launchPrepared(jobs, func(i int, pref taskPreference) {
 		wg.Go(func() {
 			result, err := b.runOn(ctx, jobs[i], pref)
 			if err != nil {
@@ -436,12 +454,7 @@ func (b *agentBatch) runPrepared(jobs []preparedTask) ([]agentResult, error) {
 			}
 			results[i] = result
 		})
-		// Match the forecast's longest-first FIFO order. Only wait for
-		// registration, never for model loading or inference.
-		if pref.queued != nil {
-			<-pref.queued
-		}
-	}
+	})
 	wg.Wait()
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)

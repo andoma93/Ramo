@@ -270,7 +270,7 @@ func TestOpenCodeModelAccess(t *testing.T) {
 	}
 	on := true
 	a.setOpenCodeLocked(command{OpenCodeEnabled: &on, Fingerprint: a.me.fingerprint})
-	if ids, active := b.models(); !active || !slices.Equal(ids, []string{largeModels[4].id, agentPrefix + largeModels[4].id}) {
+	if ids, active := b.models(); !active || !slices.Equal(ids, []string{largeModels[4].id, agentPrefix + largeModels[4].id, workerPrefix + largeModels[4].id}) {
 		t.Fatalf("wrong models %v", ids)
 	}
 	if _, code, _ := b.start(t.Context(), qwenModel, "x", &openCodeJob{}); code != 404 {

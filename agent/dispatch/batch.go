@@ -60,31 +60,40 @@ func completion(costs []durations, order []int, mask int) time.Duration {
 	return max(other, lanes[1-long]+time.Duration(float64(tail)*float64(c.solo)/float64(c.paired)))
 }
 
-// PlanBatch handles a measured asymmetric pair at the start of a batch.
-// The normal live queue handles other layouts, contention and exploration.
+// PlanBatch orders a refillable pair's work and, when there is one
+// measured, slower worker, estimates placements at the start of a batch.
+// Empty worker IDs and a zero deadline only control registration order.
 // At most eight tasks means only 256 assignments. Never make a slower
 // machine responsible for a long answer just because it happened to be free.
 func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
-	if len(requests) < 2 || len(requests) > 8 || len(choices) != 2 {
+	if len(requests) < 2 || len(requests) > 8 || len(choices) < 1 || len(choices) > 2 {
 		return BatchPlan{}
 	}
-	fast, peer := choices[0], choices[1]
-	if fast.Slots != 2 {
-		fast, peer = peer, fast
+	fast := choices[0]
+	var peer Worker
+	if len(choices) == 2 {
+		peer = choices[1]
+		if fast.Slots != 2 {
+			fast, peer = peer, fast
+		}
+		if peer.ID == "" || fast.ID == peer.ID || peer.Slots != 1 || fast.Model != peer.Model {
+			return BatchPlan{}
+		}
 	}
-	if fast.ID == "" || peer.ID == "" || fast.ID == peer.ID || fast.Slots != 2 ||
-		fast.Group != "" || peer.Slots != 1 || fast.Model != peer.Model {
+	if fast.ID == "" || fast.Model == "" || fast.Slots != 2 || fast.Group != "" {
 		return BatchPlan{}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	h := q.history[key{fast.ID, fast.Model}]
 	p := q.history[key{peer.ID, peer.Model}]
-	if len(q.jobs) != 0 || q.limit < len(requests) || h.parallel.count < 2 {
+	if len(q.jobs) != 0 || q.limit < len(requests) {
 		return BatchPlan{}
 	}
 	now := time.Now()
 	fresh := lifetime
+	coldGrant := peer.Group != ""
+	measured := h.parallel.count >= 2
 	costs := make([]durations, len(requests))
 	order := make([]int, len(requests))
 	for i, r := range requests {
@@ -93,16 +102,53 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 		}
 		solo, s := h.predict(now, fast, r)
 		pair, a := h.parallel.predict(now, fast, r)
-		remote, b := p.predict(now, peer, r)
-		fresh = min(fresh, s, a, b)
-		if fresh <= 0 || min(solo, pair, remote) <= 0 || max(solo, pair, remote) > 30*time.Minute ||
-			pair*10 >= solo*18 || remote < 2*max(solo, pair) {
+		if min(solo, pair) <= 0 || max(solo, pair) > 30*time.Minute {
 			return BatchPlan{}
 		}
-		costs[i] = durations{solo, max(solo, pair), remote}
+		// Contention takes a slot away. A missing solo sample does not
+		// trigger calibration while a single-slot grant is unmeasured.
+		if peer.ID != "" && h.parallel.count >= 2 && a > 0 && s > 0 && pair*10 >= solo*18 {
+			return BatchPlan{}
+		}
+		// Missing parallel costs must not mask actual solo measurements.
+		costs[i] = durations{solo: solo, paired: solo}
+		if a > 0 {
+			costs[i].paired = pair
+			if s > 0 {
+				costs[i].paired = max(solo, pair)
+			}
+		}
+		if peer.ID != "" {
+			remote, b := p.predict(now, peer, r)
+			coldGrant = coldGrant && b <= 0
+			fresh = min(fresh, s, a, b)
+			measured = measured && fresh > 0 && remote >= 2*max(solo, pair) && remote <= 30*time.Minute
+			costs[i].peer = remote
+		}
 		order[i] = i
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(costs[b].paired, costs[a].paired) })
+	if peer.ID == "" || coldGrant {
+		if len(order) < 3 {
+			return BatchPlan{}
+		}
+		// Fill the two slots longest first. Give the first overflow
+		// position to the shortest task if a grant still needs timings.
+		// Keep ties stable. The live queue chooses every worker.
+		if coldGrant {
+			i := len(order) - 1
+			for i > 2 && costs[order[i-1]].paired == costs[order[i]].paired {
+				i--
+			}
+			shortest := order[i]
+			copy(order[3:i+1], order[2:i])
+			order[2] = shortest
+		}
+		return BatchPlan{Workers: make([]string, len(order)), Order: order}
+	}
+	if !measured {
+		return BatchPlan{}
+	}
 	alone := completion(costs, order, 0)
 	if alone >= fresh {
 		return BatchPlan{}

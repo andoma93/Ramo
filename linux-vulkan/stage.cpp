@@ -91,6 +91,10 @@ struct Stage::Impl {
     int position = 0;
     bool failed = false;
     std::array<std::vector<KV>, layers> history;
+    // At most 64 KiB of prompt rows. Keep this well below the per-frame
+    // watchdog, even on a worker that must stream most routed projections.
+    std::array<Vec, 8> block;
+    int buffered = 0;
 
     Impl(Weights& w, int firstLayer, int limit, int skipped)
         : weights(w), first(firstLayer), capacity(limit), skip(skipped) {
@@ -107,6 +111,8 @@ struct Stage::Impl {
             std::fill(cache.begin(), cache.end(), KV{});
             cache.clear();
         }
+        for (auto& row : block) std::fill(row.begin(), row.end(), 0.f);
+        buffered = 0;
         weights.resetSequence();
         position = 0;
         skip = skipped;
@@ -206,32 +212,47 @@ struct Stage::Impl {
     }
 
     uint32_t step(const Vec& input) {
-        check(!failed && position < capacity && input.size() == width);
+        check(!failed && position + buffered < capacity && input.size() == width);
         // A failed read or kernel can leave a partially appended session.
         // Never allow its KV rows to be reused in another forward pass.
         failed = true;
-        Vec x = input;
-        roundRow(x, width);
-        const Rotation rotation(position);
+        auto& next = block[buffered++];
+        next = input;
+        roundRow(next, width);
         const bool promptOnly = position < skip;
+        // Only full-model prompt positions with discarded logits can wait.
+        // Drain before the first prediction. Suffixes stay synchronous.
+        if (first == 0 && position + buffered < skip && size_t(buffered) < block.size()) {
+            failed = false;
+            return UINT32_MAX;
+        }
+        std::vector<Rotation> rotations;
+        rotations.reserve(buffered);
+        for (int i = 0; i < buffered; ++i) rotations.emplace_back(position + i);
         for (int layer = first; layer < layers; ++layer) {
             auto base = "model.layers." + std::to_string(layer) + ".";
             bool cacheOnly = promptOnly && layer == layers - 1;
-            auto attn = attention(norm(x, base + "input_layernorm"), layer,
-                                  base + "self_attn.", rotation, cacheOnly);
-            if (cacheOnly) break;
-            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
-            auto hidden = norm(x, base + "post_attention_layernorm");
-            auto delta = layer == 0 ? glu(hidden, base + "mlp.", denseInner)
-                                    : mixture(hidden, layer, base + "mlp.");
-            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
+            // Adjacent tokens often need the same experts. Visit each layer
+            // once per block, always appending KV rows in causal order.
+            for (int j = 0; j < buffered; ++j) {
+                auto& x = block[j];
+                auto attn = attention(norm(x, base + "input_layernorm"), layer,
+                                      base + "self_attn.", rotations[j], cacheOnly);
+                if (cacheOnly) continue;
+                for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
+                auto hidden = norm(x, base + "post_attention_layernorm");
+                auto delta = layer == 0 ? glu(hidden, base + "mlp.", denseInner)
+                                        : mixture(hidden, layer, base + "mlp.");
+                for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
+            }
         }
         uint32_t token = UINT32_MAX;
         if (!promptOnly) {
-            auto logits = linear("lm_head", vocab, norm(std::move(x), "model.norm"));
+            auto logits = linear("lm_head", vocab, norm(std::move(next), "model.norm"));
             token = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
         }
-        ++position;
+        position += buffered;
+        buffered = 0;
         failed = false;
         return token;
     }

@@ -34,6 +34,8 @@ The local supervisor can reuse a healthy helper for a new independent task on th
 
 Each token starts with a single 4 KiB embedding read. Layer zero has a dense feed-forward block. Layers 1–26 select six routed experts per layer and include the shared branch. All weights come from the same four verified read-only files. The helper loads projections on demand and keeps a private attention cache. The GPU weight budget is still at most 5 GiB. If the dense matrices and output head (2,101.5 MiB) do not fit alongside the active experts, the full-model worker can evict and reload dense matrices. SSD bandwidth and cache misses can dominate the runtime. No command, tool or local file path is accepted from the requester.
 
+The full-model helper groups up to eight prompt positions whose predictions are discarded. It processes the group one layer at a time so nearby tokens can reuse expert weights before moving to the next layer. Within each layer, attention still sees tokens in order. A prompt-only marker acknowledges acceptance of a row. The helper finishes any partial group before the first prediction and processes each generated token separately. Reset clears buffered rows as well as attention history. This optimization does not apply to split generation. The 60-second timeout still covers each helper exchange, including the frame that processes a group.
+
 ## What happens during split generation
 
 - Both computers read their own checkpoint. The provider receives a 4 KiB BF16 activation per position over the existing authenticated channel. Intermediate values can reveal information about the prompt. The provider returns a token ID or the prompt-only marker. The PC never accepts a path, shader, download address or executable from the requester.

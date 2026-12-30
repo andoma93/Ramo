@@ -27,6 +27,7 @@ type openCodeBridge struct {
 	owner    *agent
 	listener net.Listener
 	server   *http.Server
+	waves    map[workerScope]*workerWave // guarded by owner.mu
 }
 
 func (a *agent) openCodeViewLocked() *openCodeView {
@@ -140,7 +141,7 @@ func (b *openCodeBridge) models() ([]string, bool) {
 	var ids []string
 	for _, m := range largeModels {
 		if a.catalog.allowed(m.id) {
-			ids = append(ids, m.id, agentPrefix+m.id)
+			ids = append(ids, m.id, agentPrefix+m.id, workerPrefix+m.id)
 		}
 	}
 	slices.Sort(ids)
@@ -185,6 +186,9 @@ func (a *agent) openCodePeerLocked(model string) string {
 }
 
 func (b *openCodeBridge) start(ctx context.Context, model, prompt string, j *openCodeJob) (func(), int, string) {
+	if strings.HasPrefix(model, workerPrefix) {
+		return b.startWorker(ctx, strings.TrimPrefix(model, workerPrefix), prompt, j)
+	}
 	if strings.HasPrefix(model, agentPrefix) {
 		return b.startTeam(ctx, model, prompt, j)
 	}

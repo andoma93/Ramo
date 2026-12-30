@@ -580,3 +580,74 @@ func TestBeginScopedToAttempt(t *testing.T) {
 		t.Fatal("marker leaked across attempts", p, err)
 	}
 }
+
+func TestColdGrantUsesOverflow(t *testing.T) {
+	for _, state := range []string{"cold", "known pair", "pair only", "partial grant", "expired grant"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := New(3)
+				grant := Worker{ID: "one", Model: "m", Group: "batch", Slots: 1}
+				free := Worker{ID: "two", Model: "m", Slots: 2}
+				// The unknown worker's neutral prior beats these real samples.
+				s := Sample{time.Millisecond, time.Second, time.Second}
+				switch state {
+				case "partial grant":
+					q.observe(grant, Sample{Setup: time.Millisecond, Prefill: time.Millisecond})
+				case "expired grant":
+					q.observe(grant, Sample{time.Millisecond, time.Millisecond, time.Millisecond})
+					time.Sleep(lifetime)
+				}
+				if state != "cold" {
+					if state != "pair only" {
+						q.observe(free, s)
+					}
+					pair := free
+					pair.Parallel = true
+					q.observe(pair, s)
+					q.observe(pair, s)
+				}
+				workers := []Worker{grant, free}
+				first := start(t, q, workers, time.Second, s)
+				second := start(t, q, workers, time.Second, s)
+				third := start(t, q, workers, time.Second, Sample{time.Millisecond, time.Millisecond, time.Millisecond})
+				for i, done := range []<-chan result{first, second, third} {
+					x := <-done
+					if x.err != nil || x.Attempts != 1 || x.Wait != 0 || (x.Worker == free.ID) != (i < 2) ||
+						x.Parallel != (i < 2) || x.worker.Parallel != (i == 1) {
+						t.Fatal("unexpected placement", i, x)
+					}
+				}
+				if x := <-start(t, q, workers, time.Millisecond, s); x.err != nil || x.Worker != grant.ID {
+					t.Fatal("real grant timing must override the cold preference", x)
+				}
+			})
+		})
+	}
+}
+
+func TestColdGrantKeepsAdmissionChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New(3)
+		grant := Worker{ID: "one", Model: "m", Group: "batch", Slots: 1}
+		free := Worker{ID: "two", Model: "m", Slots: 2}
+		leader := start(t, q, []Worker{free}, time.Second, Sample{})
+		p, err := q.Do(t.Context(), Request{"m", 1, 2}, offer(free, grant), func(ctx context.Context, w Worker) (Sample, error) {
+			if w.ID == free.ID {
+				if !w.Parallel {
+					t.Fatal("expected second slot")
+				}
+				return Sample{}, ErrSerial
+			}
+			return Sample{}, nil
+		})
+		if err != nil || p.Worker != grant.ID || p.Attempts != 2 || p.Wait != 0 {
+			t.Fatal("failed admission should use the spare grant", p, err)
+		}
+		free.Slots = 1
+		x := <-start(t, q, []Worker{free, grant}, time.Millisecond, Sample{})
+		if x.err != nil || x.Worker != grant.ID || x.Wait != 0 {
+			t.Fatal("reduced capacity must not delay the spare grant", x)
+		}
+		<-leader
+	})
+}

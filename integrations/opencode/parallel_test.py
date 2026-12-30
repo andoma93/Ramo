@@ -1,0 +1,191 @@
+"""Offline checks for parallel OpenCode child sessions."""
+
+import contextlib
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import unittest
+from unittest.mock import patch
+
+import parallel
+
+
+PROFILE = json.loads(Path(__file__).with_name("opencode.json").read_text(encoding="utf-8"))
+
+
+def reply(sid, text="Done"):
+    info = dict(parallel.MODEL, id="msg_1234", role="assistant", sessionID=sid, finish="stop",
+                agent=parallel.AGENT, tokens={"input": 10, "output": 1})
+    part = dict(sessionID=sid, messageID=info["id"])
+    return dict(info=info, parts=[dict(part, type="step-start"), dict(part, type="text", text=text),
+                                  dict(part, type="step-finish")])
+
+
+class ParallelTests(unittest.TestCase):
+    def test_isolated_server_environment_and_cleanup(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {"OPENCODE_SERVER_USERNAME": "other", "OPENCODE_SERVER_PASSWORD": "stale"}), \
+                patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                patch.object(parallel.subprocess, "Popen") as launch, \
+                patch.object(parallel, "run", return_value={"results": []}) as run, \
+                contextlib.redirect_stdout(output):
+            server = launch.return_value
+            server.poll.return_value = None
+            server.stdout = io.BytesIO(b"opencode server listening on http://127.0.0.1:4141\n")
+            parallel.main(["--isolated", "--ramo-port", "19428", "--max-tokens", "24", "One", "Two"])
+        cmd, = launch.call_args.args
+        self.assertEqual(cmd[1:], ["serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"])
+        kwargs = launch.call_args.kwargs
+        env = kwargs["env"]
+        self.assertEqual(env["HOME"], kwargs["cwd"])
+        self.assertEqual(env["TMPDIR"], env["HOME"])
+        self.assertFalse(Path(env["HOME"]).exists())
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        for key in ("config", "cache", "data", "state"):
+            self.assertEqual(Path(env[f"XDG_{key.upper()}_HOME"]).parent, Path(env["HOME"]))
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:1")
+        self.assertEqual(env["HTTPS_PROXY"], env["HTTP_PROXY"])
+        self.assertEqual(env["NO_PROXY"], "127.0.0.1")
+        self.assertEqual(env["OPENCODE_DISABLE_MODELS_FETCH"], "1")
+        self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        self.assertNotIn("OPENCODE_SERVER_USERNAME", env)
+        password = env["OPENCODE_SERVER_PASSWORD"]
+        self.assertNotEqual(password, "stale")
+        self.assertNotIn(password, " ".join(cmd))
+        self.assertNotIn(password, output.getvalue())
+        run.assert_called_once_with(4141, ["One", "Two"], password=password)
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(parallel.check_profile(config), 24)
+        self.assertEqual(config["provider"]["ramo"]["options"]["baseURL"], "http://127.0.0.1:19428/v1")
+        server.terminate.assert_called_once()
+        server.wait.assert_called_once()
+
+    def test_cleanup_on_launch_error_timeout_or_interrupt(self):
+        for error in (ValueError, KeyboardInterrupt, TimeoutError):
+            with patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                    patch.object(parallel.subprocess, "Popen") as launch, \
+                    patch.object(parallel, "server_port", return_value=4141) as startup:
+                server = launch.return_value
+                server.poll.return_value = None
+                server.wait.side_effect = [subprocess.TimeoutExpired("serve", 5), 1]
+                if error is ValueError:
+                    startup.side_effect = error
+                with self.assertRaises(error):
+                    with parallel.isolated():
+                        raise error()
+                server.terminate.assert_called_once()
+                server.kill.assert_called_once()
+                self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
+
+    def test_isolated_options_and_default_port(self):
+        with patch.object(parallel.subprocess, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()):
+            for args in [["--isolated", "--port", "4096"], ["--ramo-port", "19427"],
+                         ["--isolated", "--ramo-port", "0"], ["--isolated", "--ramo-port", "65536"]]:
+                with self.assertRaises(SystemExit):
+                    parallel.main(args + ["One"])
+            launch.assert_not_called()
+        with patch.object(parallel, "run", return_value={}) as run, contextlib.redirect_stdout(io.StringIO()):
+            parallel.main(["One"])
+            run.assert_called_once_with(4096, ["One"])
+
+    def test_concurrent_children_and_ordered_answers(self):
+        barrier = threading.Barrier(3)
+        created = []
+
+        def fake(port, path, body=None):
+            self.assertEqual(port, 4100)
+            if path == "/config":
+                return PROFILE
+            if path == "/session":
+                self.assertEqual(body["permission"], parallel.DENY)
+                self.assertEqual(body.get("parentID"), "ses_0" if created else None)
+                created.append(dict(body, id=f"ses_{len(created)}"))
+                return created[-1]
+            self.assertEqual(body["agent"], parallel.AGENT)
+            self.assertEqual(body["model"], parallel.MODEL)
+            self.assertEqual(body["tools"], {"*": False})
+            sid = path.split("/")[2]
+            self.assertEqual(path, f"/session/{sid}/message")
+            self.assertEqual(body["parts"], [{"type": "text", "text": f"Task {sid[-1]}"}])
+            barrier.wait(timeout=3)
+            return reply(sid, f" {sid}\n")
+
+        with patch.object(parallel, "request", side_effect=fake):
+            result = parallel.run(4100, ["Task 1", "Task 2", "Task 3"])
+        self.assertEqual(result["parent_id"], "ses_0")
+        for i, row in enumerate(result["results"], 1):
+            self.assertEqual(row["session_id"], f"ses_{i}")
+            self.assertEqual(row["text"], f" ses_{i}\n")
+            self.assertEqual((row["prompt_tokens"], row["completion_tokens"]), (10, 1))
+            self.assertTrue(0 <= row["elapsed_ms"] <= result["elapsed_ms"])
+
+    def test_invalid_input_never_connects(self):
+        for port, tasks in [(0, ["A"]), (65536, ["A"]), (1, []), (1, ["A"] * 9),
+                            (1, ["  "]), (1, ["é" * 2049])]:
+            with patch.object(parallel, "request") as req:
+                with self.assertRaises(ValueError):
+                    parallel.run(port, tasks)
+                req.assert_not_called()
+
+    def test_refuse_unexpected_profile_before_creating_sessions(self):
+        for key, value in [("mode", "primary"), ("permission", {"*": "allow"}),
+                           ("tools", {"*": False, "read": True}), ("disable", True),
+                           ("model", "other/model"), ("prompt", "Custom"), ("baseURL", "http://127.0.0.1:99999/v1"), ("baseURL", "http://127.0.0.1.example.org/v1")]:
+            profile = copy.deepcopy(PROFILE)
+            if key == "baseURL":
+                profile["provider"]["ramo"]["options"][key] = value
+            else:
+                profile["agent"][parallel.AGENT][key] = value
+            with patch.object(parallel, "request", return_value=profile) as req:
+                with self.assertRaises(ValueError):
+                    parallel.run(4096, ["Task"])
+                req.assert_called_once_with(4096, "/config")
+
+    def test_mismatched_parent_permissions_and_duplicate_sessions(self):
+        parent = dict(id="ses_parent", permission=parallel.DENY)
+        child = dict(parent, id="ses_child", parentID=parent["id"])
+        for bad in [dict(child, parentID=None), dict(child, id="ses_bad/path"), dict(child, permission=[]), child]:
+            with patch.object(parallel, "request", side_effect=[PROFILE, parent, child, bad]) as req:
+                with self.assertRaises(ValueError):
+                    parallel.run(4096, ["Task", "Another"])
+                self.assertFalse(any("message" in call.args[1] for call in req.call_args_list))
+
+    def test_errors_fallback_tools_and_invalid_usage(self):
+        sid = "ses_abc"
+        for section, fields in [
+                ("info", dict(error={})), ("info", dict(agent="build")), ("info", dict(modelID="other")),
+                ("info", dict(providerID="other")), ("info", dict(finish="tool-calls")),
+                ("info", dict(sessionID="ses_wrong")), ("info", dict(tokens=dict(input=3, output=25))),
+                ("info", dict(tokens=dict(input=True, output=1))), ("part", dict(sessionID="ses_other")),
+                ("part", dict(messageID="msg_other")), ("part", dict(type="tool")), ("part", dict(text=" "))]:
+            doc = reply(sid)
+            (doc["info"] if section == "info" else doc["parts"][1]).update(fields)
+            with self.assertRaises(ValueError):
+                parallel.answer(doc, sid, 24)
+        doc = reply(sid)
+        doc["info"].update(finish="length", tokens=dict(input=32, output=24))
+        self.assertEqual(parallel.answer(doc, sid, 24)["finish"], "length")
+
+    def test_loopback_only_and_no_replay(self):
+        for status, data in [(307, b""), (500, b""), (200, b"[]"), (200, b"invalid"),
+                             (200, b"x" * (parallel.MAX_REPLY + 1))]:
+            with patch.object(parallel.http.client, "HTTPConnection") as ctor, \
+                    patch.dict(os.environ, {"OPENCODE_SERVER_PASSWORD": "test-only"}):
+                conn = ctor.return_value
+                response = conn.getresponse.return_value
+                response.status = status
+                response.read.return_value = data
+                with self.assertRaises(ValueError):
+                    parallel.request(4012, "/session", {})
+                self.assertEqual(ctor.call_args.args, ("127.0.0.1", 4012))
+                self.assertTrue(conn.request.call_args.args[3]["Authorization"].startswith("Basic "))
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

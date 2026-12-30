@@ -272,7 +272,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	eligible := make(map[string]bool)
-	var idle, paired candidate
+	var idle, paired, refillable candidate
 	var preferred string
 	var refill bool
 	var earliest, recheck time.Duration
@@ -294,6 +294,20 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			// A stream of pairs might never yield a solo baseline. Use one
 			// real request to measure it, at most once per history lifetime.
 			calibrate = fresh <= 0 && now.Sub(h.lastProbe) >= lifetime
+			// Don't surrender a usable slot to an unmeasured grant on
+			// the second wave. A lone local task still supplies a solo
+			// baseline without deliberately serializing its siblings.
+			if calibrate && w.Group == "" {
+				for _, alt := range choices {
+					if alt.ID == "" || alt.Group == "" || alt.Model != r.Model || alt.ID == w.ID || alt.Slots > 1 || tried[alt.ID] == exhausted {
+						continue
+					}
+					if _, valid := q.history[key{alt.ID, alt.Model}].predict(now, alt, r); valid <= 0 {
+						calibrate = false
+						break
+					}
+				}
+			}
 			if calibrate || fresh > 0 && float64(sharedCost) >= 1.8*float64(cost) {
 				w.Slots = 1
 			}
@@ -311,9 +325,13 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		}
 		if busy == nil {
 			idleFresh = min(idleFresh, fresh)
+			option := candidate{Worker: w, cost: cost, fresh: fresh, calibration: calibrate}
+			if w.Slots == 2 && w.Group == "" && (refillable.ID == "" || cost < refillable.cost) {
+				refillable = option
+			}
 			// Use a spare node before spending an admission on calibration.
 			if idle.ID == "" || idle.calibration && !calibrate || idle.calibration == calibrate && cost < idle.cost {
-				idle = candidate{Worker: w, cost: cost, fresh: fresh, calibration: calibrate}
+				idle = option
 			}
 			continue
 		}
@@ -324,9 +342,13 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			if sharedFresh <= 0 {
 				sharedCost = cost
 			}
+			w.Parallel = true
+			option := candidate{Worker: w, cost: sharedCost, fresh: sharedFresh, partner: busy}
+			if w.Group == "" && (refillable.ID == "" || sharedCost < refillable.cost) {
+				refillable = option
+			}
 			if paired.ID == "" || sharedCost < paired.cost {
-				w.Parallel = true
-				paired = candidate{Worker: w, cost: sharedCost, fresh: sharedFresh, partner: busy}
+				paired = option
 			}
 		}
 		remaining := busy.finish.Sub(now)
@@ -339,10 +361,14 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			recheck = min(valid, remaining)
 		}
 	}
-	// Spread out by default. Overlap on one machine ahead of an idle
-	// alternative only with the same measured margin required for waiting.
+	// A neutral token prior can make an unmeasured one-slot grant look
+	// faster than even a known good pair. Fill immediately available,
+	// refillable slots first. Once full, let actual overflow measure the
+	// grant. Never wait, open an extra session or replay a task to learn.
 	best := idle
-	if paired.ID != "" && (idle.ID == "" || idleFresh > 0 && paired.fresh > 0 && paired.cost <= idle.cost/20*17) {
+	if idle.Group != "" && idle.Slots == 1 && idle.fresh <= 0 && refillable.ID != "" {
+		best = refillable
+	} else if paired.ID != "" && (idle.ID == "" || idleFresh > 0 && paired.fresh > 0 && paired.cost <= idle.cost/20*17) {
 		best = paired
 		idleFresh = min(idleFresh, paired.fresh)
 	}

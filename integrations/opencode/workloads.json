@@ -1,0 +1,36 @@
+{
+  "cold": [
+    "Python type of 1?",
+    "Python type of 1.5?"
+  ],
+  "single": [
+    "Python: type(None).__name__? Only the name."
+  ],
+  "review": [
+    "Python list length function? Name only.",
+    "Python: replace list(set(xs)) to remove duplicates but preserve order. One expression only.",
+    "Python: replace items=[] with a safe default in def add(items=[]). Just the signature.",
+    "What exception does Python raise evaluating int('abc')? Only name the type.",
+    "Which Python built-in returns pairs from two lists? Just its name.",
+    "Write one pytest assertion checking that sorted([3,1,2]) returns ascending numbers. Only code.",
+    "Python: fix the missing final index in for i in range(len(xs)-1). Only code."
+  ],
+  "tests": [
+    "Python empty tuple literal? Only code.",
+    "Return only the Python expression to merge dicts a and b on Python 3.10.",
+    "Write a single pytest assertion for abs(-3). Code only.",
+    "Fix bool('False') in Python to compare s to 'true' case insensitively. One expression.",
+    "Python: replace s[0] with a slice safe on empty strings. Just code.",
+    "Python: count distinct values in list xs. Give just the expression.",
+    "Python: fix a is 500 to compare values. Just the expression."
+  ],
+  "sql": [
+    "SQL inequality operator? Symbol only.",
+    "SQL to sort orders by price descending? Only the ORDER BY clause.",
+    "Write a SQL query returning the number of users. Code only.",
+    "In SQL, how do you check column x for null? Predicate only.",
+    "SQL query to select distinct cities from users. Code only.",
+    "SQL to select the largest score in games. Query only.",
+    "SQL clause filtering rows with quantity over 10. Only code."
+  ]
+}
