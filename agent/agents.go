@@ -365,6 +365,9 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 		}
 		return agentResult{}, err
 	}
+	if placement.Worker == "local" {
+		a.team.queue.RecordReply(placement, t.MaxTokens, result.CompletionTokens)
+	}
 	result.Slots, result.Parallel = placement.Slots, placement.Parallel
 	result.Calibration = placement.Calibration
 	result.WaitMS, result.RunMS, result.Attempts = placement.Wait.Milliseconds(), placement.Run.Milliseconds(), placement.Attempts

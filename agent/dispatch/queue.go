@@ -527,6 +527,7 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 
 type key struct{ worker, model string }
 type history struct {
+	replies     replyWindow
 	measurement // solo
 	parallel    measurement
 	lastProbe   time.Time

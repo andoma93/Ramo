@@ -16,6 +16,56 @@ type BatchPlan struct {
 
 type durations struct{ solo, paired, peer time.Duration }
 
+// Keep only the last eight reply sizes at the same cap. A maximum length
+// is a poor estimate for every local task in a batch of short answers.
+type replyWindow struct {
+	limit, next int
+	sizes       [8]int
+	times       [8]time.Time
+}
+
+// RecordReply is called after successful, authorized completion. It does
+// not create workers or extend the lifetime of any timing measurement.
+func (q *Queue) RecordReply(p Placement, limit, tokens int) {
+	if limit < 1 || limit > 65536 || tokens < 1 || tokens > limit {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	k := key{p.Worker, p.Model}
+	h, ok := q.history[k]
+	if !ok {
+		return
+	}
+	window := &h.replies
+	if window.limit != limit {
+		*window = replyWindow{limit: limit}
+	}
+	i := window.next
+	window.sizes[i], window.times[i] = tokens, time.Now()
+	window.next = (i + 1) % len(window.sizes)
+	q.history[k] = h
+}
+
+func (w *replyWindow) typical(now time.Time, limit int) int {
+	if w.limit != limit {
+		return limit
+	}
+	total, n := 0, 0
+	for i, t := range w.times {
+		if !t.IsZero() && now.Sub(t) < lifetime {
+			total += w.sizes[i]
+			n++
+		}
+	}
+	if n < 4 {
+		return limit
+	}
+	// Add a possible stop-token step and round up. The generation limit
+	// itself never changes.
+	return min(limit, (total+n-1)/n+1)
+}
+
 // A pair may slow down while later requests are still waiting in the
 // queue. Stop restricting those requests as soon as the pair loses a slot.
 func (q *Queue) PairStillFits(w Worker, r Request) bool {
@@ -148,6 +198,17 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 	}
 	if !measured {
 		return BatchPlan{}
+	}
+	// A single long answer on a slower peer can delay the entire batch.
+	// Keep its full budget and compare with typical local replies. Use
+	// this only for measured planning, not admission or exploration.
+	for i, r := range requests {
+		if typical := h.replies.typical(now, r.Output); typical < r.Output {
+			r.Output = typical
+			solo, _ := h.predict(now, fast, r)
+			pair, _ := h.parallel.predict(now, fast, r)
+			costs[i].solo, costs[i].paired = solo, max(solo, pair)
+		}
 	}
 	alone := completion(costs, order, 0)
 	if alone >= fresh {

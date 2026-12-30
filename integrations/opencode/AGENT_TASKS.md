@@ -20,6 +20,8 @@ The queue keeps separate timings for solo and overlapping tasks per computer and
 
 For a batch on a two-slot Mac and a much slower single-slot peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. If the peer has no recent measurements, the order is a preference and does not reserve a device.
 
+Ramo does not assume every local answer will use the whole output budget. For a measured split it can use the average of up to eight recent local reply lengths for that model and token limit. At least four successful observations within 15 minutes are required. The estimate includes a possible stop token. The slower peer is costed at the full limit so a long reply is less likely to delay the whole group. This affects placement only. Ramo never cuts off a reply to meet a timing estimate.
+
 The regular queue can also wait for either of two occupied local slots if it predicts at least a 15% saving over using an idle worker. It allows up to two such waiters and includes a timing margin capped at one second. Missing measurements, expired samples and changes in eligibility return the decision to live scheduling.
 
 ## Keeping models ready

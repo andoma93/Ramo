@@ -122,3 +122,51 @@ func TestPlanColdOrder(t *testing.T) {
 		check(asks, nodes)
 	})
 }
+
+func TestShortAnswersDoNotOverstateLocalTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New(8)
+		fast := Worker{ID: "fast", Model: "m", Slots: 2}
+		peer := Worker{ID: "peer", Model: "m", Group: "batch", Slots: 1}
+		pair := fast
+		pair.Parallel = true
+		const ms = time.Millisecond
+		q.observe(fast, Sample{ms, 450 * ms, 450 * ms})
+		for range 2 {
+			q.observe(pair, Sample{ms, 650 * ms, 650 * ms})
+		}
+		q.observe(peer, Sample{ms, 2400 * ms, 3100 * ms})
+		tasks := append([]Request{{"m", 20, 24}}, slices.Repeat([]Request{{"m", 32, 24}}, 6)...)
+		check := func(want bool) {
+			plan := q.PlanBatch(tasks, []Worker{fast, peer})
+			if len(plan.Workers) != 7 || slices.Contains(plan.Workers, "peer") != want {
+				t.Fatalf("expected peer=%t, got %+v", want, plan)
+			}
+			if tasks[0].Output != 24 {
+				t.Fatal("prediction changed the actual budget")
+			}
+		}
+		p := Placement{Worker: "fast", Model: "m"}
+		check(true)
+		for range 3 {
+			q.RecordReply(p, 24, 10)
+		}
+		q.RecordReply(p, 24, 25)
+		q.RecordReply(p, 24, 0)
+		check(true)
+		q.RecordReply(p, 24, 10)
+		check(false)
+		h := q.history[key{"fast", "m"}]
+		if h.replies.typical(time.Now(), 24) != 11 || h.replies.typical(time.Now(), 64) != 64 {
+			t.Fatal("missing or mixed budgets")
+		}
+		for range 8 {
+			q.RecordReply(p, 24, 24)
+		}
+		check(true)
+		time.Sleep(lifetime)
+		if h.replies.typical(time.Now(), 24) != 24 {
+			t.Fatal("expired sizes reused")
+		}
+	})
+}
