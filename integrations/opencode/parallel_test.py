@@ -86,41 +86,48 @@ class ParallelTests(unittest.TestCase):
             parallel.answer(doc, "ses_a", 8)
 
     def test_long_profile_limits_and_receipts(self):
-        for cap in (None, 1, 128, 256, 512):
-            with self.subTest(cap=cap), patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
-                    patch.object(parallel.subprocess, "Popen") as launch, \
-                    patch.object(parallel, "server_port", return_value=4141):
-                with parallel.isolated(q4=True, max_tokens=cap):
-                    config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
-                limit = cap or 128
-                self.assertEqual(parallel.check_profile(config, q4=True), limit)
-                self.assertEqual(config["agent"]["ramo-worker"]["prompt"], "Complete the task in full.")
-                provider = config["provider"]["ramo"]
-                self.assertEqual(provider["options"]["timeout"], 1_800_000)
-                self.assertEqual(provider["options"]["chunkTimeout"], 1_800_000)
-                worker = provider["models"]["worker-deepseek-v2-lite-chat-q4"]
-                self.assertEqual(worker["limit"], {"context": 1024, "output": limit})
-                self.assertEqual(provider["models"]["deepseek-v2-lite-chat-bf16"]["limit"]["output"], 64)
-                with self.assertRaises(ValueError):
-                    parallel.check_profile(config, mixed_q4=True)
-                with self.assertRaises(ValueError):
-                    parallel.check_profile(config)
-                doc = reply("ses_a")
-                doc["info"].update(parallel.Q4_MODEL, finish="length", tokens=dict(input=448, output=limit))
-                parent = dict(id="ses_parent", permission=parallel.DENY)
-                child = dict(parent, id="ses_a", parentID=parent["id"])
-                with patch.object(parallel, "request", side_effect=[config, parent, child, doc]) as req:
-                    result = parallel.run(4141, ["One"], q4=True)
-                self.assertEqual(req.call_args.args[2]["model"], parallel.Q4_MODEL)
-                self.assertEqual(result["results"][0]["completion_tokens"], limit)
-                for bad in [dict(tokens=dict(input=448, output=limit + 1)), dict(tokens=dict(input=449, output=1)),
-                            parallel.MODEL, parallel.MIXED_MODEL]:
+        for profile, expected, other in [
+                ({"q4": True}, parallel.Q4_MODEL, parallel.QWEN_CODER_MODEL),
+                ({"qwen_coder": True}, parallel.QWEN_CODER_MODEL, parallel.Q4_MODEL)]:
+            for cap in (None, 1, 128, 256, 512):
+                with self.subTest(profile=profile, cap=cap), patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                        patch.object(parallel.subprocess, "Popen") as launch, \
+                        patch.object(parallel, "server_port", return_value=4141):
+                    with parallel.isolated(max_tokens=cap, **profile):
+                        config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+                    limit = cap or 128
+                    self.assertEqual(parallel.check_profile(config, **profile), limit)
+                    self.assertEqual(config["agent"]["ramo-worker"]["prompt"], "Complete the task in full.")
+                    provider = config["provider"]["ramo"]
+                    self.assertEqual(provider["options"]["timeout"], 1_800_000)
+                    self.assertEqual(provider["options"]["chunkTimeout"], 1_800_000)
+                    worker = provider["models"][expected["modelID"]]
+                    self.assertEqual(worker["limit"], {"context": 1024, "output": limit})
+                    self.assertEqual(provider["models"]["deepseek-v2-lite-chat-bf16"]["limit"]["output"], 64)
                     with self.assertRaises(ValueError):
-                        parallel.answer(dict(doc, info=dict(doc["info"], **bad)), "ses_a", limit, q4=True)
-                for change in [dict(context=512), dict(output=513), dict(output=True)]:
-                    worker["limit"] = dict({"context": 1024, "output": limit}, **change)
+                        parallel.check_profile(config, mixed_q4=True)
                     with self.assertRaises(ValueError):
-                        parallel.check_profile(config, q4=True)
+                        parallel.check_profile(config)
+                    doc = reply("ses_a")
+                    doc["info"].update(expected, finish="length", tokens=dict(input=448, output=limit))
+                    parent = dict(id="ses_parent", permission=parallel.DENY)
+                    child = dict(parent, id="ses_a", parentID=parent["id"])
+                    with patch.object(parallel, "request", side_effect=[config, parent, child, doc]) as req:
+                        result = parallel.run(4141, ["One"], **profile)
+                    self.assertEqual(req.call_args.args[2]["model"], expected)
+                    self.assertEqual(result["results"][0]["completion_tokens"], limit)
+                    for bad in [dict(tokens=dict(input=448, output=limit + 1)), dict(tokens=dict(input=449, output=1)),
+                                parallel.MODEL, parallel.MIXED_MODEL, other]:
+                        with self.assertRaises(ValueError):
+                            parallel.answer(dict(doc, info=dict(doc["info"], **bad)), "ses_a", limit, **profile)
+                    for change in [dict(context=512), dict(output=513), dict(output=True)]:
+                        worker["limit"] = dict({"context": 1024, "output": limit}, **change)
+                        with self.assertRaises(ValueError):
+                            parallel.check_profile(config, **profile)
+
+    def test_qwen_coder_is_benchmark_only(self):
+        self.assertEqual(parallel.QWEN_CODER_MODEL["modelID"], "worker-qwen2.5-coder-7b-instruct-q4-k-m")
+        self.assertNotIn(parallel.QWEN_CODER_MODEL["modelID"], PROFILE["provider"]["ramo"]["models"])
 
     def test_long_workloads_and_mismatched_profiles(self):
         tasks = json.loads(Path(__file__).with_name("long_workloads.json").read_text(encoding="utf-8"))
@@ -132,6 +139,10 @@ class ParallelTests(unittest.TestCase):
         with patch.object(parallel, "request") as req:
             with self.assertRaises(ValueError):
                 parallel.run(4141, tasks["128"], mixed_q4=True, q4=True)
+            with self.assertRaises(ValueError):
+                parallel.run(4141, tasks["128"], qwen_coder=True, q4=True)
+            with self.assertRaises(ValueError):
+                parallel.run(4141, tasks["128"], qwen_coder=True, mixed_q4=True)
             req.assert_not_called()
         with patch.object(parallel, "request", return_value=PROFILE) as req:
             with self.assertRaises(ValueError):
@@ -157,7 +168,7 @@ class ParallelTests(unittest.TestCase):
 
     def test_isolated_options_and_default_port(self):
         with patch.object(parallel.subprocess, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()):
-            for args in [["--mixed-q4"], ["--q4"], ["--isolated", "--q4", "--mixed-q4"],
+            for args in [["--isolated", "--qwen-coder"], ["--mixed-q4"], ["--q4"], ["--isolated", "--q4", "--mixed-q4"],
                          ["--isolated", "--q4", "--max-tokens", "0"], ["--isolated", "--q4", "--max-tokens", "513"],
                          ["--isolated", "--mixed-q4", "--max-tokens", "65"], ["--isolated", "--max-tokens", "65"],
                          ["--isolated", "--port", "4096"], ["--ramo-port", "19427"],

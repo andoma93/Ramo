@@ -4,6 +4,7 @@ Use --isolated for a fresh temporary server, or start OpenCode with the
 dedicated Ramo profile in an empty directory. Existing servers save sessions
 locally. Prompts can reach trusted cluster members.
 Each argument is one task. Only pass text you intend to share.
+The Qwen Coder worker profile is private to the coder_trials benchmark.
 
 Examples
   python3 integrations/opencode/parallel.py --isolated "Explain BFS" "Explain DFS"
@@ -34,15 +35,18 @@ AGENT = "ramo-worker"
 MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-bf16"}
 MIXED_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-mixed-q4"}
 Q4_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-q4"}
+QWEN_CODER_MODEL = {"providerID": "ramo", "modelID": "worker-qwen2.5-coder-7b-instruct-q4-k-m"}
 Q4_INSTRUCTION = "Complete the task in full."
 Q4_TIMEOUT_MS = 1_800_000
 DENY = [{"permission": "*", "pattern": "*", "action": "deny"}]
 MAX_REPLY = 1 << 20
 
 
-def worker_model(mixed_q4, q4):
-    if mixed_q4 and q4:
-        raise ValueError("Choose one worker precision.")
+def worker_model(mixed_q4, q4, qwen_coder=False):
+    if sum(map(bool, (mixed_q4, q4, qwen_coder))) > 1:
+        raise ValueError("Choose one worker profile.")
+    if qwen_coder:
+        return QWEN_CODER_MODEL
     if q4:
         return Q4_MODEL
     return MIXED_MODEL if mixed_q4 else MODEL
@@ -81,10 +85,11 @@ def request(port, path, body=None, *, password=None):
     return doc
 
 
-def check_profile(config, *, mixed_q4=False, q4=False):
+def check_profile(config, *, mixed_q4=False, q4=False, qwen_coder=False):
     """Check routing and permissions before submitting any task text."""
-    expected = worker_model(mixed_q4, q4)
-    instruction = Q4_INSTRUCTION if q4 else "Answer briefly."
+    expected = worker_model(mixed_q4, q4, qwen_coder)
+    extended = q4 or qwen_coder
+    instruction = Q4_INSTRUCTION if extended else "Answer briefly."
     try:
         worker = config["agent"][AGENT]
         provider = config["provider"]["ramo"]
@@ -95,8 +100,8 @@ def check_profile(config, *, mixed_q4=False, q4=False):
         if (config["enabled_providers"] == ["ramo"] and config["share"] == "disabled"
                 and provider["npm"] == "@ai-sdk/openai-compatible"
                 and host and 1 <= int(host[1]) <= 65535 and worker["prompt"] == instruction
-                and model["tool_call"] is False and type(limit) is int and 1 <= limit <= (512 if q4 else 64)
-                and model["limit"]["context"] == (1024 if q4 else 512)
+                and model["tool_call"] is False and type(limit) is int and 1 <= limit <= (512 if extended else 64)
+                and model["limit"]["context"] == (1024 if extended else 512)
                 and worker["model"] == "ramo/" + expected["modelID"] and worker["mode"] == "subagent"
                 and not worker.get("disable") and worker["permission"] == {"*": "deny"}
                 and worker["tools"].get("*") is False and len(worker["tools"]) == 1
@@ -119,8 +124,8 @@ def session(send, title, parent=None):
     return sid
 
 
-def answer(doc, sid, limit, *, mixed_q4=False, q4=False):
-    expected = worker_model(mixed_q4, q4)
+def answer(doc, sid, limit, *, mixed_q4=False, q4=False, qwen_coder=False):
+    expected = worker_model(mixed_q4, q4, qwen_coder)
     try:
         info, parts = doc["info"], doc["parts"]
         tokens = info["tokens"]
@@ -153,14 +158,15 @@ def validate(prompts):
         raise ValueError("Provide 1 to 8 nonempty prompts of up to 4096 UTF-8 bytes each.")
 
 
-def run(port, prompts, *, password=None, mixed_q4=False, q4=False):
+def run(port, prompts, *, password=None, mixed_q4=False, q4=False, qwen_coder=False):
     if not 1 <= port <= 65535:
         raise ValueError("Invalid OpenCode server port.")
     validate(prompts)
-    model = worker_model(mixed_q4, q4)
+    profile = dict(mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder)
+    model = worker_model(**profile)
     send = partial(request, port, password=password) if password is not None else partial(request, port)
     start = time.monotonic()
-    limit = check_profile(send("/config"), mixed_q4=mixed_q4, q4=q4)
+    limit = check_profile(send("/config"), **profile)
     parent = session(send, "Ramo parallel tasks")
     children = [session(send, f"Ramo task {i + 1}", parent) for i in range(len(prompts))]
     if len(set([parent] + children)) != 1 + len(prompts):
@@ -172,7 +178,7 @@ def run(port, prompts, *, password=None, mixed_q4=False, q4=False):
             "agent": AGENT, "model": model, "tools": {"*": False},
             "parts": [{"type": "text", "text": prompt}],
         })
-        result = answer(doc, sid, limit, mixed_q4=mixed_q4, q4=q4)
+        result = answer(doc, sid, limit, **profile)
         result["elapsed_ms"] = round((time.monotonic() - sent) * 1000)
         return result
 
@@ -208,12 +214,12 @@ def server_port(server):
 
 
 @contextmanager
-def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False):
+def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen_coder=False):
     """Start a temporary, authenticated OpenCode server with a private session store."""
     if not 1 <= ramo_port <= 65535:
         raise ValueError("Invalid Ramo server port.")
-    model = worker_model(mixed_q4, q4)
-    maximum = 512 if q4 else 64
+    model = worker_model(mixed_q4, q4, qwen_coder)
+    maximum = 512 if q4 or qwen_coder else 64
     if max_tokens is not None and (type(max_tokens) is not int or not 1 <= max_tokens <= maximum):
         raise ValueError(f"Choose a reply limit between 1 and {maximum} tokens.")
     executable = shutil.which("opencode")
@@ -225,8 +231,8 @@ def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False):
     provider["options"]["baseURL"] = f"http://127.0.0.1:{ramo_port}/v1"
     models = provider["models"]
     entry = models.pop(MODEL["modelID"])
-    if q4:
-        entry["name"] = "DeepSeek V2 Lite Chat · Q4 experts"
+    if q4 or qwen_coder:
+        entry["name"] = "Qwen2.5 Coder 7B Instruct · Q4_K_M" if qwen_coder else "DeepSeek V2 Lite Chat · Q4 experts"
         entry["limit"] = {"context": 1024, "output": 128}
         config["agent"][AGENT]["prompt"] = Q4_INSTRUCTION
         # A long reply can remain queued behind another child. No partial
@@ -238,7 +244,7 @@ def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False):
         entry["limit"]["output"] = max_tokens
     models[model["modelID"]] = entry
     config["agent"][AGENT]["model"] = "ramo/" + model["modelID"]
-    check_profile(config, mixed_q4=mixed_q4, q4=q4)
+    check_profile(config, mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder)
     password = secrets.token_urlsafe(32)
     with tempfile.TemporaryDirectory() as home:
         env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", NO_COLOR="1",

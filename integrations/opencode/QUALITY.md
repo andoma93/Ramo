@@ -1,5 +1,7 @@
 # OpenCode quality benchmark
 
+For a matched DeepSeek and Qwen Coder experiment, see [Compare correct OpenCode answers per minute](CODER.md). It uses the same tasks and grading rules with a separate throughput target.
+
 Compare the time and number of usable replies from four text-only OpenCode children on the Mac and on the cluster. Each [workload](quality_workloads.json) asks for one Python function per child. A separate local evaluator checks seven [held-out cases](quality_cases.py) for each task. The cases are public and omitted from the prompts. The original [long-response benchmark](LAN_BENCHMARK.md#compare-longer-q4-replies) still uses its own unchanged prompts. Compare runs only within the same workload.
 
 ## Run a comparison

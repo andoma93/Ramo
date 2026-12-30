@@ -6,10 +6,12 @@ No prompt, generated code, test input or session ID appears in the report.
 """
 
 import argparse
+import hashlib
 import http.client
 import json
 from pathlib import Path
 import re
+import secrets
 import sys
 
 import long_trials
@@ -113,6 +115,11 @@ def workload(cap, concise=False):
     return [task + suffix for task in tasks]
 
 
+def prompt_digest(prompts):
+    """Record the exact public task order without emitting prompts or answers."""
+    return hashlib.sha256(json.dumps(prompts, separators=(",", ":")).encode()).hexdigest()
+
+
 def summarize(pairs):
     """A stable time claim requires both orders at every cap and no failed task."""
     if not pairs:
@@ -164,10 +171,13 @@ def main(argv=None):
     parser.add_argument("--workload", type=int, choices=tuple(CASES),
                         help="Keep a particular set of tasks and checks while varying the output budget.")
     parser.add_argument("--rounds", type=int, choices=range(1, 9), default=2)
+    parser.add_argument("--build", help="Public build label shared by both nodes, e.g. a commit ID")
     parser.add_argument("--cluster-first", action="store_true")
     parser.add_argument("--concise", action="store_true", help="Request a one-line docstring at 256 and 512.")
     parser.add_argument("--image", default=DEFAULT_IMAGE, help="Local Linux Python image for grading only.")
     args = parser.parse_args(argv)
+    if args.build is not None and not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", args.build):
+        parser.error("Use a short public version label.")
     cap = args.max_tokens
     suite = args.workload or cap
     prompts = workload(suite, args.concise)
@@ -183,6 +193,9 @@ def main(argv=None):
                 trials.append((groups, order[0]))
         for i, (groups, first) in enumerate(trials, 1):
             result = score_pair(cap, groups["LOCAL"], groups["CLUSTER"], first, image, suite=suite)
+            if args.build:
+                result.update(build=args.build, model=parallel.Q4_MODEL["modelID"], pair_id=secrets.token_hex(12),
+                              prompt_digest=prompt_digest(prompts))
             print(json.dumps(dict(round=i, style="concise" if args.concise else "original", **result)), flush=True)
     except ValueError as exc:
         parser.error(str(exc))
