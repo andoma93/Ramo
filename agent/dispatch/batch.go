@@ -14,7 +14,7 @@ type BatchPlan struct {
 	Until   time.Time
 }
 
-type durations struct{ solo, paired, peer time.Duration }
+type durations struct{ solo, paired, peer, peerPaired time.Duration }
 
 // Keep only the last eight reply sizes at the same cap. A maximum length
 // is a poor estimate for every local task in a batch of short answers.
@@ -69,7 +69,7 @@ func (w *replyWindow) typical(now time.Time, limit int) int {
 // A pair may slow down while later requests are still waiting in the
 // queue. Stop restricting those requests as soon as the pair loses a slot.
 func (q *Queue) PairStillFits(w Worker, r Request) bool {
-	if w.Slots != 2 || w.Group != "" || w.Model != r.Model {
+	if w.Slots != 2 || !w.refillable() || w.Model != r.Model {
 		return false
 	}
 	q.mu.Lock()
@@ -81,37 +81,48 @@ func (q *Queue) PairStillFits(w Worker, r Request) bool {
 	return s > 0 && p > 0 && h.parallel.count >= 2 && float64(pair) < 1.8*float64(solo)
 }
 
-// Estimate the last completion for two refillable slots and one slower
-// worker. On the fast machine the longer slot finishes its unmatched tail
-// at solo speed. The queue still handles admission and actual start order.
-func completion(costs []durations, order []int, mask int) time.Duration {
-	var lanes [2]time.Duration
-	var last [2]int
-	var other time.Duration
-	for _, i := range order {
-		c := costs[i]
-		if mask&(1<<i) != 0 {
-			other += c.peer
-			continue
-		}
-		slot := 0
-		if lanes[1] < lanes[0] {
-			slot = 1
-		}
-		lanes[slot] += c.paired
-		last[slot] = i
-	}
-	long := 0
-	if lanes[1] > lanes[0] {
-		long = 1
-	}
-	tail := lanes[long] - lanes[1-long]
-	c := costs[last[long]]
-	return max(other, lanes[1-long]+time.Duration(float64(tail)*float64(c.solo)/float64(c.paired)))
+type wave struct {
+	lanes [2]time.Duration
+	tail  [2]float64
 }
 
-// PlanBatch orders a refillable pair's work and, when there is one
-// measured, slower worker, estimates placements at the start of a batch.
+func (w *wave) add(solo, paired time.Duration) {
+	slot := 0
+	if w.lanes[1] < w.lanes[0] {
+		slot = 1
+	}
+	w.lanes[slot] += paired
+	w.tail[slot] = float64(solo) / float64(paired)
+}
+
+// Once one lane drains, the other finishes its unmatched tail at solo speed.
+func (w wave) finish() time.Duration {
+	long := 0
+	if w.lanes[1] > w.lanes[0] {
+		long = 1
+	}
+	tail := w.lanes[long] - w.lanes[1-long]
+	return w.lanes[1-long] + time.Duration(float64(tail)*w.tail[long])
+}
+
+func completion(costs []durations, order []int, mask int) time.Duration {
+	var local, remote wave
+	var serial time.Duration
+	for _, i := range order {
+		c := costs[i]
+		if mask&(1<<i) == 0 {
+			local.add(c.solo, c.paired)
+		} else if c.peerPaired > 0 {
+			remote.add(c.peer, c.peerPaired)
+		} else {
+			serial += c.peer
+		}
+	}
+	return max(local.finish(), remote.finish(), serial)
+}
+
+// PlanBatch orders a refillable pair's work and estimates placements with
+// one measured, slower worker or a second continuously refillable pair.
 // Empty worker IDs and a zero deadline only control registration order.
 // At most eight tasks means only 256 assignments. Never make a slower
 // machine responsible for a long answer just because it happened to be free.
@@ -123,10 +134,11 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 	var peer Worker
 	if len(choices) == 2 {
 		peer = choices[1]
-		if fast.Slots != 2 {
+		if fast.Slots != 2 || fast.Continuous && fast.Group != "" {
 			fast, peer = peer, fast
 		}
-		if peer.ID == "" || fast.ID == peer.ID || peer.Slots != 1 || fast.Model != peer.Model {
+		if peer.ID == "" || fast.ID == peer.ID || fast.Model != peer.Model ||
+			peer.Slots != 1 && !(peer.Slots == 2 && peer.Continuous && peer.Group != "") {
 			return BatchPlan{}
 		}
 	}
@@ -144,6 +156,7 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 	fresh := lifetime
 	coldGrant := peer.Group != ""
 	measured := h.parallel.count >= 2
+	continuous := peer.Slots == 2
 	costs := make([]durations, len(requests))
 	order := make([]int, len(requests))
 	for i, r := range requests {
@@ -172,8 +185,17 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 			remote, b := p.predict(now, peer, r)
 			coldGrant = coldGrant && b <= 0
 			fresh = min(fresh, s, a, b)
-			measured = measured && fresh > 0 && remote >= 2*max(solo, pair) && remote <= 30*time.Minute
+			measured = measured && fresh > 0 && remote > 0 && remote <= 30*time.Minute
 			costs[i].peer = remote
+			if continuous {
+				shared, valid := p.parallel.predict(now, peer, r)
+				fresh = min(fresh, valid)
+				measured = measured && fresh > 0 && p.parallel.count >= 2 && shared > 0 &&
+					shared <= 30*time.Minute && shared*10 < remote*18
+				costs[i].peerPaired = max(remote, shared)
+			} else {
+				measured = measured && remote >= 2*max(solo, pair)
+			}
 		}
 		order[i] = i
 	}
@@ -182,27 +204,34 @@ func (q *Queue) PlanBatch(requests []Request, choices []Worker) BatchPlan {
 		if len(order) < 3 {
 			return BatchPlan{}
 		}
-		// Fill the two slots longest first. Give the first overflow
-		// position to the shortest task if a grant still needs timings.
+		// Fill the two slots longest first. Give each unmeasured remote
+		// slot a short overflow task if a grant still needs timings.
 		// Keep ties stable. The live queue chooses every worker.
-		if coldGrant {
+		for slot := 2; coldGrant && slot < min(2+peer.Slots, len(order)); slot++ {
 			i := len(order) - 1
-			for i > 2 && costs[order[i-1]].paired == costs[order[i]].paired {
+			for i > slot && costs[order[i-1]].paired == costs[order[i]].paired {
 				i--
 			}
 			shortest := order[i]
-			copy(order[3:i+1], order[2:i])
-			order[2] = shortest
+			copy(order[slot+1:i+1], order[slot:i])
+			order[slot] = shortest
 		}
 		return BatchPlan{Workers: make([]string, len(order)), Order: order}
 	}
 	if !measured {
 		return BatchPlan{}
 	}
-	// A single long answer on a slower peer can delay the entire batch.
-	// Keep its full budget and compare with typical local replies. Use
-	// this only for measured planning, not admission or exploration.
+	// Estimate replies separately on each refillable worker. Keep the full
+	// budget for the slower single-slot peer to avoid a long tail. Use this
+	// only for measured planning, never for admission or generation limits.
 	for i, r := range requests {
+		if continuous {
+			remote := r
+			remote.Output = p.replies.typical(now, r.Output)
+			solo, _ := p.predict(now, peer, remote)
+			pair, _ := p.parallel.predict(now, peer, remote)
+			costs[i].peer, costs[i].peerPaired = solo, max(solo, pair)
+		}
 		if typical := h.replies.typical(now, r.Output); typical < r.Output {
 			r.Output = typical
 			solo, _ := h.predict(now, fast, r)

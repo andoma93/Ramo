@@ -1,6 +1,6 @@
 # Ramo Agents · source preview
 
-Give each worker an independent text task. A worker runs the entire model with its own conversation and attention cache. Ramo can use multiple computers at once and run two independent tasks on one Apple silicon Mac. You do not need to choose a worker count.
+Give each worker an independent text task. A worker runs the entire model with its own conversation and attention cache. Ramo can use multiple computers at once and run two independent tasks on an Apple silicon Mac or a compatible Linux Vulkan provider. You do not need to choose a worker count.
 
 **Check what you share.** A remote worker receives token IDs over authenticated TLS and can reconstruct the prompt. Team mode includes conversation history. The file option includes the selected file's contents. Use only material every eligible cluster member may read. Neither mode grants the model shell access, repository access or permission to edit files.
 
@@ -12,17 +12,21 @@ Give each worker an independent text task. A worker runs the entire model with i
 
 ## How Ramo chooses
 
-When Ramo can immediately run two tasks locally, it fills those slots before trying an unfamiliar single-task peer. With three or more tasks, the scheduler starts the longer tasks first and offers the shortest overflow task to the unmeasured peer. This avoids using a short two-task request just to time a slower computer. The first overflow can still take longer than expected. A Mac can also run two tasks with the same model when memory pressure is normal, Metal reports enough capacity and the available memory budget covers both workers. The Mac keeps at least 2 GiB or one eighth of physical memory for the host, whichever is larger. It applies the selected risk level to the remaining headroom. Each helper has a 2 GiB limit. GPU and system memory on Apple silicon share that budget.
+When Ramo can immediately run two tasks locally, it fills those slots before trying an unfamiliar peer. With three or more tasks, the scheduler starts the longer tasks first and offers the shortest overflow tasks to the available slots on the unmeasured peer. This avoids using a short two-task request just to time a slower computer. The first overflow can still take longer than expected. A Mac can also run two tasks with the same model when memory pressure is normal, Metal reports enough capacity and the available memory budget covers both workers. The Mac keeps at least 2 GiB or one eighth of physical memory for the host, whichever is larger. It applies the selected risk level to the remaining headroom. Each helper has a 2 GiB limit. GPU and system memory on Apple silicon share that budget.
 
-Two tasks sent to the same Mac must come from the same batch. They share one temporary 4 GiB reservation and return together. A peer that only supports individual agents uses one 2 GiB reservation at a time. Linux Vulkan workers stay at one task because each process manages its own GPU cache. If a pair cannot start, Ramo can retry with one worker before sending the prompts.
+Two tasks sent to the same Mac must come from the same batch. They share one temporary 4 GiB reservation and return together. A peer that only supports individual agents uses one 2 GiB reservation at a time. If a pair cannot start, Ramo can retry with one worker before sending the prompts.
+
+A compatible Linux Vulkan worker runs up to two independent DeepSeek sequences in a single process with a shared GPU weight cache and a 2 GiB host reservation. Each sequence keeps separate attention state. When one finishes, the next request can use that slot while the other continues. Only jobs from the same local bridge, cluster, trusted peer and model profile may share this grant. A disconnected child cannot cancel its sibling. No task is resubmitted after its first token has been sent.
 
 The queue keeps separate timings for solo and overlapping tasks per computer and model. It counts a parallel sample only when the overlap covers at least half the run and lasts at least a millisecond. After two parallel samples, Ramo can use one queued task to measure solo performance if needed, at most once in 15 minutes. This uses the original request once. If a task in parallel is predicted to take at least 1.8 times as long as a solo task, Ramo chooses one slot. Measurements expire after 15 minutes. These are scheduling heuristics. Measure elapsed time for the whole batch to judge any speedup.
 
-For a batch on a two-slot Mac and a much slower single-slot peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. If the peer has no recent measurements, the order is a preference and does not reserve a device.
+For a batch on a two-slot Mac and either a much slower single-slot peer or a two-slot Vulkan peer, Ramo estimates when the **last answer** will arrive. It uses recent measurements of setup, input processing and generation for each worker. With an empty queue, one model and enough samples, it checks up to 256 assignments for eight tasks. A split needs a predicted saving of at least 5% over running the batch on the Mac. A short job can go to the peer while the Mac works through longer ones. Live capacity and trust checks still apply. If the peer has no recent measurements, the order is a preference and does not reserve a device.
 
-Ramo does not assume every local answer will use the whole output budget. For a measured split it can use the average of up to eight recent local reply lengths for that model and token limit. At least four successful observations within 15 minutes are required. The estimate includes a possible stop token. The slower peer is costed at the full limit so a long reply is less likely to delay the whole group. This affects placement only. Ramo never cuts off a reply to meet a timing estimate.
+Ramo does not assume every local answer will use the whole output budget. For a measured split it can use the average of up to eight recent local reply lengths for that model and token limit. At least four successful observations within 15 minutes are required. The estimate includes a possible stop token. Ramo also estimates reply lengths separately on a two-slot Vulkan peer. The single-slot peer keeps the full estimate so a long reply is less likely to delay the whole group. This affects placement only. Ramo never cuts off a reply to meet a timing estimate.
 
-The regular queue can also wait for either of two occupied local slots if it predicts at least a 15% saving over using an idle worker. It allows up to two such waiters and includes a timing margin capped at one second. Missing measurements, expired samples and changes in eligibility return the decision to live scheduling.
+The Vulkan provider measures requested bytes and time spent waiting for weights. Ramo estimates how many bytes the next prompt and reply will need and prices them at the latest observed rate. It adds the part of execution that did not involve waiting for reads. The estimate falls back to elapsed time when measurements are missing or inconsistent. Separate measurements cover prompt processing, generation, solo execution and parallel execution.
+
+The regular queue can also wait for either of two occupied refillable slots if it predicts at least a 15% saving over using an idle worker. It allows up to two such waiters and includes a timing margin capped at one second. Missing measurements, expired samples and changes in eligibility return the decision to live scheduling.
 
 ## Keeping models ready
 
@@ -32,7 +36,7 @@ Ramo measures how much memory the matching local workers or generation stages al
 
 See the [physical two-computer benchmark](LAN_BENCHMARK.md) to compare a Mac alone with a Mac and a Vulkan PC. The Mac tests below use one physical computer.
 
-Each task starts with an empty attention cache. Every remote request gets a new reservation and access check. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
+Each task starts with an empty attention cache. Each grant has its own reservation. Both computers check access throughout the grant, including when a new task joins. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
 
 ## Run independent OpenCode subagents
 
@@ -54,6 +58,22 @@ The client uses DeepSeek. The two `worker-` model aliases in the profile also ac
 Ramo groups at most eight requests for the same model and cluster arriving within 100 milliseconds for scheduling. Each keeps its own permission checks, conversation, cancellation and result. A reply is released as soon as its own worker finishes. Other children may still be running. This mode handles questions and code snippets without shell access, file edits or automatic tool calls.
 
 See [the LAN test](LAN_BENCHMARK.md#compare-real-opencode-sessions) for a reproducible comparison.
+
+### Try compressed DeepSeek experts
+
+Keep the default BF16 profile for original-precision inference. The optional mixed profile lets a Linux provider read and upload compressed routed experts. The Mac still uses BF16. Results may differ, including answer length. The cluster can choose the Mac alone.
+
+1. Prepare the [Q4 file on Linux](../../linux-vulkan/README.md#optional-q4-routed-experts) using the existing checkpoint. The original weights stay in place.
+2. Start the matching Ramo build on each computer. Wait for the provider to verify the additional 8.38 GiB file.
+3. On the Mac, run an isolated session from the repository root.
+
+```sh
+python3 integrations/opencode/parallel.py --isolated --mixed-q4 --max-tokens 24 \
+  "What does len([]) return?" "Name a Python mapping type." \
+  "SQL expression for the largest price?" "Name two Python numeric types."
+```
+
+This changes the model for those child sessions only. To inspect placement directly, use `agents.py --model deepseek-v2-lite-chat-mixed-q4 --json` with the same prompts. In the batch response, `routed_q4` is true only on an actual compressed run. `weight_read_bytes` is the task's share of logical weight requests, including OS cache hits. `weight_wait_ms` is elapsed time blocked on those reads. Two jobs may wait on the same read. Do not add their wait times. Optional counters can be absent or zero.
 
 ## Ask for one combined answer
 

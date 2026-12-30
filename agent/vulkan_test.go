@@ -54,10 +54,65 @@ func TestVulkanProtocol(t *testing.T) {
 			t.Fatal("accepted a different workload, split or an uninitialized row")
 		}
 	}
+	if s.validVulkanOperation(m.header(batchInit, batchBF16, 0)) {
+		t.Fatal("a manual grant cannot open a refillable worker")
+	}
 	s.compute = &engine{}
 	if s.pendingVulkan() || s.validVulkanOperation(m.header(1, 23, 0)) || !s.validVulkanOperation(m.header(2, 23, 0)) {
 		t.Fatal("incorrect worker state")
 	}
+}
+
+// A per-slot running sum stands in for KV state. Refilling one slot must
+// reset that sum without changing the other slot's output.
+type fixtureSequence struct {
+	skip, left uint16
+	sum        uint32
+}
+
+func vulkanBatchReply(slots *[2]fixtureSequence, data []byte) []byte {
+	if len(data) != 12 {
+		return nil
+	}
+	reply := []byte{1}
+	var active, cleared uint64
+	for i := range slots {
+		row := data[6*i:]
+		skip, token := binary.LittleEndian.Uint16(row), binary.LittleEndian.Uint32(row[2:])
+		slot := &slots[i]
+		if skip != continueSlot {
+			if skip >= maxPrompt {
+				return nil
+			}
+			*slot = fixtureSequence{skip: skip, left: skip + maxAnswer}
+		}
+		if token == idleToken {
+			if skip == 0 {
+				cleared++
+			} else if skip != continueSlot {
+				return nil
+			}
+		} else {
+			if token >= 102400 || slot.left == 0 {
+				return nil
+			}
+			active++
+			slot.left--
+			slot.sum = (slot.sum + token) % 102400
+			token = slot.sum
+			if slot.skip > 0 {
+				slot.skip--
+				token = idleToken
+			}
+		}
+		reply = binary.LittleEndian.AppendUint32(reply, token)
+	}
+	// Only the internal handoff may send a frame with no active tokens.
+	if cleared == 1 || active == 0 && cleared != 2 {
+		return nil
+	}
+	reply = binary.LittleEndian.AppendUint64(reply, active*65536)
+	return binary.LittleEndian.AppendUint64(reply, active*17)
 }
 
 // Re-executed test child. Verify mode, framing and inherited read-only
@@ -71,7 +126,8 @@ func vulkanFixture() int {
 		return 0
 	}
 	agentMode := os.Args[1] == "--agent-model"
-	if !agentMode && os.Args[1] != "--large-stage" {
+	batchMode := os.Args[1] == "--agent-batch"
+	if !agentMode && !batchMode && os.Args[1] != "--large-stage" {
 		return 2
 	}
 	for i := 0; i < 4; i++ {
@@ -86,6 +142,7 @@ func vulkanFixture() int {
 		f.Close()
 	}
 	var position, skip uint16
+	var slots [2]fixtureSequence
 	for frame := 0; ; frame++ {
 		var n uint32
 		if err := binary.Read(os.Stdin, binary.LittleEndian, &n); err != nil {
@@ -101,10 +158,10 @@ func vulkanFixture() int {
 		reply := []byte{1}
 		if frame == 0 {
 			want := []byte{4, 23, 27, 0, 2}
-			if agentMode {
+			if agentMode || batchMode {
 				want[1] = 0
 			}
-			if (n != 5 && n != 7) || !bytes.Equal(data[:5], want) {
+			if (n != 5 && (batchMode || n != 7)) || !bytes.Equal(data[:5], want) {
 				return 5
 			}
 			if n == 7 {
@@ -113,8 +170,13 @@ func vulkanFixture() int {
 					return 5
 				}
 			}
-			if !agentMode && skip != 1 {
+			if !agentMode && !batchMode && skip != 1 {
 				return 5
+			}
+		} else if batchMode {
+			reply = vulkanBatchReply(&slots, data)
+			if reply == nil {
+				return 6
 			}
 		} else if agentMode && n == 3 {
 			skip = binary.LittleEndian.Uint16(data[1:])
@@ -192,6 +254,11 @@ func vulkanTestProvider(t *testing.T) (*agent, *agent, route) {
 
 func TestLinuxVulkanAgent(t *testing.T) {
 	a, b, r := vulkanTestProvider(t)
+	// This fixture deliberately implements only the original device check.
+	// The standard grant below must still work when packed shaders fail.
+	if probeVulkan(t.Context(), b.vulkan, true) {
+		t.Fatal("BF16-only helper accepted for packed weights")
+	}
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
 	s, problem := a.largeSession(ctx, []route{r})
@@ -217,6 +284,92 @@ func TestLinuxVulkanAgent(t *testing.T) {
 	}
 	b.action(catalogToggle(b.me, m.id, false))
 	waitFor(t, a, func(v screen) bool { return len(v.Outgoings) == 0 })
+}
+
+// Exercise the real control and TLS data connections. Only the GPU and
+// weights are synthetic. A completed grant may lend its cleared process
+// to a fresh grant from the same trusted requester.
+func TestLinuxVulkanContinuousGrant(t *testing.T) {
+	t.Setenv("RAMO_DEEPSEEK_Q4_DIR", "")
+	a, b, r := vulkanTestProvider(t)
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	m := largeModels[vulkanModelCode]
+	open := func() (*session, *modelUse) {
+		t.Helper()
+		s, problem := a.largeSession(ctx, []route{r})
+		if s == nil {
+			t.Fatal("missing trusted Vulkan grant", problem)
+		}
+		if _, err := a.expertCall(s, m.header(batchInit, batchBF16, 0)); err != nil {
+			t.Fatal("initializing batch worker", err)
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		in := b.in
+		if !b.live(in) || !in.Automatic || !in.Trusted || !in.vulkan || in.modelUses[0] == nil || in.modelUses[1] != nil {
+			t.Fatal("expected one shared worker on an automatic trusted grant")
+		}
+		use := in.modelUses[0]
+		if use.key.mode != batchBF16 || use.key.pin != a.me.fingerprint || use.key.model != m {
+			t.Fatal("worker bound to the wrong mode, requester or model")
+		}
+		return s, use
+	}
+	type row struct {
+		skip     uint16
+		in, want uint32
+	}
+	idle := row{continueSlot, idleToken, idleToken}
+	step := func(s *session, left, right row) {
+		t.Helper()
+		body := m.header(batchStep, 0, 0)
+		var active uint64
+		for _, x := range []row{left, right} {
+			body = binary.LittleEndian.AppendUint16(body, x.skip)
+			body = binary.LittleEndian.AppendUint32(body, x.in)
+			if x.in != idleToken {
+				active++
+			}
+		}
+		reply, err := a.expertCall(s, body)
+		if err != nil || len(reply) != 25 || reply[0] != 1 ||
+			binary.LittleEndian.Uint32(reply[1:]) != left.want || binary.LittleEndian.Uint32(reply[5:]) != right.want ||
+			binary.LittleEndian.Uint64(reply[9:]) != active*65536 || binary.LittleEndian.Uint64(reply[17:]) != active*17 {
+			t.Fatalf("incorrect slot result or read counters %x (%v)", reply, err)
+		}
+	}
+	s, first := open()
+	if _, err := a.expertCall(s, append(m.header(batchStep, 0, 0), batchFrame()...)); !errors.Is(err, errProtocol) {
+		t.Fatal("accepted an empty batch step")
+	}
+	step(s, row{1, 1, idleToken}, row{0, 7, 7})
+	step(s, row{continueSlot, 2, 3}, row{1, 9, idleToken})
+	step(s, row{continueSlot, 3, 6}, row{continueSlot, 10, 19})
+	step(s, idle, row{continueSlot, 11, 30})
+	if _, err := a.expertCall(s, m.header(batchFinish, 0, 0)); err != nil {
+		t.Fatal("finishing the batch", err)
+	}
+	if _, err := a.expertCall(s, m.header(batchInit, batchBF16, 0)); !errors.Is(err, errProtocol) {
+		t.Fatal("accepted another worker on a finished grant")
+	}
+	a.action(command{Op: "close", Id: s.Id})
+	waitFor(t, b, func(v screen) bool { return v.Incoming == nil })
+	s, second := open()
+	checkVulkanReuse(t, first, second)
+	step(s, row{0, 8, 8}, idle)
+	b.action(command{Op: "revokeAccess", Fingerprint: a.me.fingerprint})
+	waitFor(t, a, func(v screen) bool { return len(v.Outgoings) == 0 })
+	select {
+	case <-second.done:
+	case <-ctx.Done():
+		t.Fatal("worker survived revocation during generation")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.in != nil || len(b.idle) != 0 {
+		t.Fatal("revocation retained a grant or a warm worker")
+	}
 }
 
 func TestLinuxVulkanGrant(t *testing.T) {

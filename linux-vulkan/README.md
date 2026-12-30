@@ -24,25 +24,63 @@ If the setup card is missing, verify the Linux app version and saved identity. I
 
 ## Independent agent tasks
 
-The Linux Vulkan worker runs one agent at a time. Each process owns its own GPU cache, so starting a second process could exceed the device's VRAM budget. Other cluster members can work on independent tasks at the same time.
+The Linux provider uses one Vulkan process with one GPU weight cache. Matching development builds can [run two independent sequences](#continuous-batching) inside that process. Starting a second process could exceed the device's VRAM budget. Other cluster members can work on independent tasks at the same time.
 
 The 0.39.0 package supports split generation. For independent tasks, both computers need a build with agent support, mutual trust and the verified model. The Linux operator must have enabled DeepSeek and GPU use. The requester sends **the tokenized prompt** to the selected computer over the authenticated session. Token IDs can reveal the original text. Send only tasks whose content you can share with that computer.
 
-The Linux agent feeds the prompt and subsequent generated token IDs through local pipes to a helper in `--agent-model` mode. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.
+For a single task in `--agent-model` mode, the Linux agent feeds the prompt and subsequent generated token IDs through local pipes to the helper. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.
 
 The local supervisor can reuse a healthy helper for a new independent task on the same verified model. A reset clears the attention history, mapped activation buffers, routing state and position. The worker keeps verified weights that fit the current GPU budget. The three-byte reset payload contains `0x52` and the next prompt length minus one as a little-endian uint16 (0–447). Like initialization, it uses a little-endian uint32 length prefix and expects a framed one-byte success reply. Only the local full-model pipe accepts this command. A split generation cannot reset its sequence.
 
-Each token starts with a single 4 KiB embedding read. Layer zero has a dense feed-forward block. Layers 1–26 select six routed experts per layer and include the shared branch. All weights come from the same four verified read-only files. The helper loads projections on demand and keeps a private attention cache. The GPU weight budget is still at most 5 GiB. If the dense matrices and output head (2,101.5 MiB) do not fit alongside the active experts, the full-model worker can evict and reload dense matrices. SSD bandwidth and cache misses can dominate the runtime. No command, tool or local file path is accepted from the requester.
+Each token starts with a single 4 KiB embedding read. Layer zero has a dense feed-forward block. Layers 1–26 select six routed experts per layer and include the shared branch. In BF16 mode all weights come from the same four verified read-only files. The helper loads projections on demand and keeps a private attention cache. The GPU weight budget is still at most 5 GiB. If the dense matrices and output head (2,101.5 MiB) do not fit alongside the active experts, the full-model worker can evict and reload dense matrices. SSD bandwidth and cache misses can dominate the runtime. No command, tool or local file path is accepted from the requester.
 
 The full-model helper groups up to eight prompt positions whose predictions are discarded. It processes the group one layer at a time so nearby tokens can reuse expert weights before moving to the next layer. Within each layer, attention still sees tokens in order. A prompt-only marker acknowledges acceptance of a row. The helper finishes any partial group before the first prediction and processes each generated token separately. Reset clears buffered rows as well as attention history. This optimization does not apply to split generation. The 60-second timeout still covers each helper exchange, including the frame that processes a group.
+
+### Continuous batching
+
+The development worker supports two independent slots in `--agent-batch` (BF16) and `--agent-batch-q4` (mixed precision). These modes need matching source builds on both computers. Each slot has a separate prompt buffer, position and attention history. A new task can replace a finished one while the other continues. Both slots visit the same layer before advancing to the next, reusing resident projections when possible. The helper processes up to eight prompt rows in total per step. A slot that's ready to decode can advance while its neighbor is still processing the prompt.
+
+The requester controls stop tokens and refills over the authenticated session. A step takes one round trip with up to two active tokens. Measure network latency as well as the GPU's throughput. The same 448-token input and 64-token output limits apply per sequence. The two attention histories together reserve up to 439 MiB of the 2 GiB host budget. Device weights share the existing 5 GiB ceiling. Each slot reset clears its own attention and buffered rows, and clears shared activation scratch space. Both slots reset before the helper can be reused on a new grant.
+
+The private supervisor pipe uses little-endian integers and a uint32 payload length. The initialization payload is `04 00 1b 00 02` in hex, with a one-byte success response of `01`. Each subsequent request holds two six-byte records in slot order.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| Skip | uint16 | Set to prompt length minus one (0–447) for a fresh slot, or 65535 to continue |
+| Token | uint32 | Advance the slot with ID 0–102399, or 4294967295 to leave it idle |
+
+Each 25-byte response contains `01`, two uint32 predictions in slot order, uint64 bytes requested and uint64 microseconds blocked waiting for reads. The prediction is 4294967295 for a skipped or idle slot. The two counters cover the whole step, including reads served by the OS page cache. They exclude GPU execution and upload time. Use the operating system's disk counters to measure physical SSD traffic separately.
+
+### Optional Q4 routed experts
+
+The experimental OpenCode model `worker-deepseek-v2-lite-chat-mixed-q4` allows the Linux provider to use a locally converted copy of the routed experts. The Mac uses the original BF16 model. Precision can change predictions. Use the BF16 model for comparisons that require the original weights.
+
+Only the routed expert projections use four-bit codes. Each 32-value group stores 16 bytes of codes and a BF16 base and scale, 20 bytes in total instead of 64. The Vulkan worker keeps this representation from disk through the PCIe transfer and in GPU memory. Each projection miss requires 68.75% fewer bytes to read and upload. A packed projection reserves 1.75 MiB of GPU memory after alignment, down from 5.5 MiB.
+
+The shader reconstructs each weight pair, rounds to BF16 and accumulates the products in FP32 in the same order as the BF16 path. The Q4 worker and `--probe-q4` compare a small packed matrix against a CPU-expanded copy on the selected GPU. The router, shared experts, attention, dense layers, embeddings and output head remain BF16. Keep all four original shards. The additional file takes 8.38 GiB and needs a further 5 GiB free during setup.
+
+After verifying the files on a host with less than 40 GiB of physical RAM, the Q4 helper asks Linux to release clean cached pages for the original routed projections only. The original files stay intact. Linux can ignore this hint. The helper leaves the dense weights and other files alone.
+
+On Linux, build the matching [agent and desktop from source](../desktop/README.md#run-from-source). Use the [build dependencies below](#test-and-reproduce) and Python 3.11 or later for this one-time conversion. Run the following in the repository root as the provider user. Set `RAMO_TEST_DEEPSEEK` to the existing verified checkpoint directory. Choose a new absolute `RAMO_DEEPSEEK_Q4_DIR` outside that directory.
+
+```sh
+sh linux-vulkan/build.sh dist
+export RAMO_DEEPSEEK_Q4_DIR="$HOME/.ramo-deepseek-q4"
+python3 -IB linux-vulkan/verify-agent.py --checkpoint "$RAMO_TEST_DEEPSEEK" \
+    --pack-q4 dist/ramo-pack-q4
+```
+
+The script checks every catalog file against the pinned sizes and SHA-256 digests, then passes the same four open shard descriptors to the converter. It creates a private directory (0700) and publishes `deepseek.q4` (0600) only after a complete write. It refuses to overwrite an existing file.
+
+Start the Linux agent with the same `RAMO_DEEPSEEK_Q4_DIR` environment variable. A service needs this setting in its own environment. The agent checks the [pinned size and digest](../agent/modelstore/q4.go) before passing the derived file on descriptor 7. The existing GPU permission, model permission and mutual trust still apply. To stop offering Q4, unset the variable and restart the agent.
 
 ## What happens during split generation
 
 - Both computers read their own checkpoint. The provider receives a 4 KiB BF16 activation per position over the existing authenticated channel. Intermediate values can reveal information about the prompt. The provider returns a token ID or the prompt-only marker. The PC never accepts a path, shader, download address or executable from the requester.
 - The local helper accepts only four verified read-only shard descriptors and a bounded binary protocol. It checks the exact pinned safetensors headers, tensor shapes and offsets. It runs under the desktop user as a supervised subprocess. Its Linux permissions differ from the macOS app sandbox.
-- The Vulkan kernel stores two BF16 values per 32-bit word and accumulates matrix-vector products in FP32. The GPU executes attention projections, router projection, routed and shared expert projections and the output head. The CPU handles the remaining operations, including KV state, rotary embeddings, attention scores and routing decisions. A 64-lane subgroup path can reduce on capable hardware. A portable reduction works on other supported devices.
+- The BF16 Vulkan kernel stores two BF16 values per 32-bit word and accumulates matrix-vector products in FP32. The GPU executes attention projections, router projection, routed and shared expert projections and the output head. The CPU handles the remaining operations, including KV state, rotary embeddings, attention scores and routing decisions. A 64-lane subgroup path can reduce on capable hardware. A portable reduction works on other supported devices.
 - After routing, up to three readers issue positional reads for just the missing projections of six experts, at most 99 MiB at a time. Shared expert computation can overlap these reads. The helper keeps dense matrices and the active six experts, and favors recently reused routed projections over one-time reads when space is tight. Reuse credits decay every 16 routing groups. All read buffers are local to the grant.
-- The 2 GiB process limit and the GPU allocation are separate. Device weights are capped at 5 GiB with a reserve of at least 768 MiB or one eighth of the GPU heap, whichever is greater. Allocation failure, host pressure, a lost session or revocation stops work. The maximum routed set for four layers is 4,224 MiB. Dense matrices and the head add about 638 MiB. During idle intervals in an approved request, Ramo stages dense projections and the output head. It also preloads routed weights if the entire assigned stage fits the current budget. This can move work earlier and read some unused projections. Demand reuses queued reads and takes precedence over new preloads. At most three background reads or one 400 MiB head may overlap demand. The helper releases all cached weights when the request ends. The kernel page cache can satisfy reads without physical disk traffic.
+- The 2 GiB process limit and the GPU allocation are separate. Device weights are capped at 5 GiB with a reserve of at least 768 MiB or one eighth of the GPU heap, whichever is greater. Allocation failure, host pressure, a lost session or revocation stops work. The maximum routed set for four layers is 4,224 MiB. Dense matrices and the head add about 638 MiB. During idle intervals in an approved request, Ramo stages dense projections and the output head. It also preloads routed weights if the entire assigned stage fits the current budget. This can move work earlier and read some unused projections. Demand reuses queued reads and takes precedence over new preloads. At most three background reads or one 400 MiB head may overlap demand. A suffix worker releases its weights when the request ends. A full-model agent can retain them for up to 60 seconds. The kernel page cache can satisfy reads without physical disk traffic.
 - This is a two-computer path. There is no third simultaneous stage. A decode token depends on the preceding result. Streaming improves capacity but is sensitive to SSD speed, cache misses and PCIe transfers.
 
 ## Test and reproduce

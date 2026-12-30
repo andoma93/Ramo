@@ -17,7 +17,7 @@ import (
 type lanWorkerBackend struct{ *openCodeBridge }
 
 func (b lanWorkerBackend) start(ctx context.Context, model, prompt string, j *openCodeJob) (func(), int, string) {
-	if model != workerPrefix+largeModels[vulkanModelCode].id {
+	if model != workerPrefix+largeModels[vulkanModelCode].id && model != workerPrefix+mixedDeepSeek {
 		return nil, 404, "Choose the DeepSeek worker."
 	}
 	start := time.Now()
@@ -28,7 +28,7 @@ func (b lanWorkerBackend) start(ctx context.Context, model, prompt string, j *op
 	}
 	return func() {
 		stop()
-		fmt.Printf("WORKER remote=%t prompt=%d ms=%d\n", j.peer.Load() != nil, j.promptTokens, time.Since(start).Milliseconds())
+		fmt.Printf("WORKER remote=%t prompt=%d ms=%d q4=%t bytes=%d read_ms=%d\n", j.peer.Load() != nil, j.promptTokens, time.Since(start).Milliseconds(), j.routedQ4, j.weightReadBytes, j.weightWaitMS)
 	}, 0, ""
 }
 

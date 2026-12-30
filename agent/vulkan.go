@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/andoma93/Ramo/agent/modelstore"
 )
 
 // Only the trusted catalog protocol can use this fixed provider. The
@@ -75,13 +77,17 @@ func (a *agent) claimVulkan(ctx context.Context) (func(), error) {
 
 // Keep diagnostics local and require the helper's numeric check, not a
 // display adapter label. There is no software rendering fallback on a grant.
-func probeVulkan(helper string) bool {
+func probeVulkan(parent context.Context, helper string, packed bool) bool {
 	if !validVulkanHelper(helper) {
 		return false
 	}
-	ctx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	mode := "--probe"
+	if packed {
+		mode = "--probe-q4"
+	}
+	ctx, stop := context.WithTimeout(parent, 15*time.Second)
 	defer stop()
-	cmd := vulkanCommand(ctx, helper, "--probe")
+	cmd := vulkanCommand(ctx, helper, mode)
 	output, err := cmd.Output()
 	return err == nil && (bytes.Equal(output, []byte("RAMO_VULKAN_OK")) || bytes.Equal(output, []byte("RAMO_VULKAN_OK\n")))
 }
@@ -99,12 +105,13 @@ func (a *agent) initVulkan(path string) {
 	}
 	a.vulkanStatus = "checking"
 	go func() {
-		ok := probeVulkan(a.vulkan)
+		ok := probeVulkan(context.Background(), a.vulkan, false)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.vulkanStatus = "unavailable"
 		if ok {
 			a.vulkanStatus = "ready"
+			a.prepareRoutedLocked()
 		}
 		a.changed()
 	}()
@@ -136,6 +143,10 @@ func (s *session) validVulkanOperation(body []byte) bool {
 		return s.pendingVulkan()
 	case 1:
 		return s.pendingVulkan() && body[23] == vulkanSplit
+	case batchInit:
+		return s.pendingVulkan() && s.Automatic
+	case batchStep, batchFinish:
+		return s.compute != nil && s.bank.continuous.mode != 0 && s.Automatic
 	case agentInit:
 		return s.pendingVulkan() && body[23] == 0
 	case agentSubmit, agentCollect:
@@ -144,4 +155,55 @@ func (s *session) validVulkanOperation(body []byte) bool {
 		return s.compute != nil && body[23] == vulkanSplit
 	}
 	return false
+}
+
+// Verify once in the background when the operator opts in to both the
+// local conversion and DeepSeek. A missing or invalid file never blocks
+// BF16 inference and cannot trigger repeated verification from the network.
+func (a *agent) prepareRoutedLocked() {
+	if a.vulkan == "" {
+		return
+	}
+	if !a.vulkanReadyLocked() {
+		if a.q4Cancel != nil {
+			a.q4Cancel()
+		}
+		a.q4, a.q4Loading, a.q4Cancel = nil, nil, nil
+		return
+	}
+	dir := os.Getenv("RAMO_DEEPSEEK_Q4_DIR")
+	if a.q4 != nil || a.q4Loading != nil || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return
+	}
+	store := modelstore.New(dir)
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Minute)
+	a.q4Loading, a.q4Cancel = store, stop
+	go func() {
+		defer stop()
+		// Check the optional packed shader independently. A BF16-only driver
+		// must stay eligible for the original model and skip the file scan.
+		release, err := a.claimVulkan(ctx)
+		ready := false
+		if err == nil {
+			ready = probeVulkan(ctx, a.vulkan, true)
+			release()
+		}
+		if ready {
+			f, err := store.OpenRoutedQ4(ctx)
+			ready = err == nil
+			if ready {
+				f.Close()
+			}
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.q4Loading != store {
+			return
+		}
+		a.q4Loading, a.q4Cancel = nil, nil
+		if ready && ctx.Err() == nil && a.vulkanReadyLocked() {
+			a.q4 = store
+			a.changed()
+		}
+	}()
 }

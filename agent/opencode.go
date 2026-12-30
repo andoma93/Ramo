@@ -139,9 +139,16 @@ func (b *openCodeBridge) models() ([]string, bool) {
 		return nil, false
 	}
 	var ids []string
+	var reserved map[string]time.Time
+	if a.team != nil {
+		reserved = a.team.reserved
+	}
 	for _, m := range largeModels {
 		if a.catalog.allowed(m.id) {
 			ids = append(ids, m.id, agentPrefix+m.id, workerPrefix+m.id)
+			if m.code == vulkanModelCode && slices.ContainsFunc(a.targetsLocked(m.code, reserved), func(r clusterRoute) bool { return r.q4 && r.Ready&(1<<m.code) != 0 }) {
+				ids = append(ids, workerPrefix+mixedDeepSeek)
+			}
 		}
 	}
 	slices.Sort(ids)
@@ -333,11 +340,14 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // A bounded mailbox holds only the latest cumulative text. A slow or
 // disconnected client must not block token processing or the agent lock.
 type openCodeJob struct {
-	peer         atomic.Pointer[string]
-	allowed      func() bool
-	limit        int
-	promptTokens int
-	updates      chan openCodeUpdate
+	weightReadBytes uint64
+	weightWaitMS    int64
+	routedQ4        bool
+	peer            atomic.Pointer[string]
+	allowed         func() bool
+	limit           int
+	promptTokens    int
+	updates         chan openCodeUpdate
 }
 
 func (j *openCodeJob) setPeer(peer string) {

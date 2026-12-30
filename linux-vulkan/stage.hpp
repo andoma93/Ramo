@@ -1,5 +1,6 @@
 #pragma once
 #include "device.hpp"
+#include <array>
 namespace ramo {
 // The stage deals in named, row-major BF16 matrices. The weight store owns
 // the loader, resident device slots and per-session counters.
@@ -24,5 +25,8 @@ public:
     // Only a healthy full-model worker can start another independent prompt.
     void reset(int skip);
     uint32_t step(const Vec& x);
+    // Both full-model sequences must share a weight store. An empty row
+    // pauses that slot without advancing its attention history.
+    std::array<uint32_t, 2> stepPair(Stage& other, const std::array<Vec, 2>& rows);
 };
 }

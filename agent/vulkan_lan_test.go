@@ -39,6 +39,17 @@ func TestWarmLANProvider(t *testing.T) {
 		t.Fatal("model verification failed")
 	}
 	t.Logf("Offline verification %.2fs", time.Since(start).Seconds())
+	var q4 *modelstore.Store
+	if dir := os.Getenv("RAMO_DEEPSEEK_Q4_DIR"); dir != "" {
+		start := time.Now()
+		q4 = modelstore.New(dir)
+		f, err := q4.OpenRoutedQ4(t.Context())
+		if err != nil {
+			t.Fatal("Q4 verification failed")
+		}
+		f.Close()
+		t.Logf("Offline Q4 verification %.2fs", time.Since(start).Seconds())
+	}
 	owner := policyOwner(t)
 	fmt.Println("PROVIDER", owner.fingerprint)
 	input := bufio.NewScanner(os.Stdin)
@@ -59,6 +70,12 @@ func TestWarmLANProvider(t *testing.T) {
 	if waitFor(t, b, func(v screen) bool { return v.Vulkan != "checking" }).Vulkan != "ready" {
 		t.Fatal("GPU unavailable")
 	}
+	if q4 != nil && !probeVulkan(t.Context(), b.vulkan, true) {
+		t.Fatal("GPU failed the packed Q4 check")
+	}
+	b.mu.Lock()
+	b.q4 = q4
+	b.mu.Unlock()
 	b.cluster = loadClusters(b.me)
 	b.cluster.Managed = false
 	b.cluster.NodeName = "Vulkan"

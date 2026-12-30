@@ -22,7 +22,8 @@ import stat
 import sys
 
 
-MODELS = ("deepseek-v2-lite-chat-bf16", "qwen3-30b-a3b-instruct-2507-8bit")
+MIXED_MODEL = "deepseek-v2-lite-chat-mixed-q4"
+MODELS = ("deepseek-v2-lite-chat-bf16", "qwen3-30b-a3b-instruct-2507-8bit", MIXED_MODEL)
 TEXT_TYPES = {".txt", ".md", ".go", ".rs", ".py", ".swift", ".c", ".h", ".cpp", ".hpp",
               ".js", ".jsx", ".ts", ".tsx", ".java", ".kt", ".css", ".html", ".sql"}
 SENSITIVE = re.compile(
@@ -118,6 +119,10 @@ def submit(jobs):
                 or not all(type(row.get(k)) is int and row[k] >= 0 for k in
                            ("attempts", "prompt_tokens", "completion_tokens", "wait_ms", "run_ms"))
                 or type(row.get("slots", 1)) is not int or row.get("slots", 1) not in (1, 2)
+                or type(row.get("routed_q4", False)) is not bool
+                or (row.get("routed_q4") and job["model"] != MIXED_MODEL)
+                or not all(type(row.get(k, 0)) is int and row.get(k, 0) >= 0
+                           for k in ("weight_read_bytes", "weight_wait_ms"))
                 or type(row.get("parallel", False)) is not bool
                 or type(row.get("reused", False)) is not bool
                 or (row.get("parallel") and row.get("slots") != 2)
@@ -155,6 +160,11 @@ def main(argv=None):
             mode = " · Parallel on this worker" if row.get("parallel") else ""
             if row.get("calibration"):
                 mode = " · Measuring solo speed"
+            if row.get("routed_q4"):
+                mode += " · Q4 experts"
+            if row.get("weight_read_bytes"):
+                mib = row["weight_read_bytes"] / (1 << 20)
+                mode += f" · {mib:.1f} MiB requested · {row.get('weight_wait_ms', 0)} ms waiting for weights"
             if row.get("reused"):
                 mode += " · Warm model"
             print(f"[{row['id']}] {readable(row['worker'])} · {row['run_ms']} ms{mode}")

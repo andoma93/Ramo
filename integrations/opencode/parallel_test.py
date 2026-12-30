@@ -57,12 +57,33 @@ class ParallelTests(unittest.TestCase):
         self.assertNotEqual(password, "stale")
         self.assertNotIn(password, " ".join(cmd))
         self.assertNotIn(password, output.getvalue())
-        run.assert_called_once_with(4141, ["One", "Two"], password=password)
+        run.assert_called_once_with(4141, ["One", "Two"], password=password, mixed_q4=False)
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(parallel.check_profile(config), 24)
         self.assertEqual(config["provider"]["ramo"]["options"]["baseURL"], "http://127.0.0.1:19428/v1")
         server.terminate.assert_called_once()
         server.wait.assert_called_once()
+
+    def test_routed_q4_requires_matching_opt_in_and_receipt(self):
+        with patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                patch.object(parallel.subprocess, "Popen") as launch:
+            server = launch.return_value
+            server.poll.return_value = None
+            server.stdout = io.BytesIO(b"opencode server listening on http://127.0.0.1:4141\n")
+            with parallel.isolated(mixed_q4=True, max_tokens=8):
+                config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(parallel.check_profile(config, mixed_q4=True), 8)
+        with self.assertRaises(ValueError):
+            parallel.check_profile(config)
+        with self.assertRaises(ValueError):
+            parallel.check_profile(PROFILE, mixed_q4=True)
+        doc = reply("ses_a")
+        with self.assertRaises(ValueError):
+            parallel.answer(doc, "ses_a", 8, mixed_q4=True)
+        doc["info"].update(parallel.MIXED_MODEL)
+        self.assertEqual(parallel.answer(doc, "ses_a", 8, mixed_q4=True)["text"], "Done")
+        with self.assertRaises(ValueError):
+            parallel.answer(doc, "ses_a", 8)
 
     def test_cleanup_on_launch_error_timeout_or_interrupt(self):
         for error in (ValueError, KeyboardInterrupt, TimeoutError):
@@ -83,7 +104,7 @@ class ParallelTests(unittest.TestCase):
 
     def test_isolated_options_and_default_port(self):
         with patch.object(parallel.subprocess, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()):
-            for args in [["--isolated", "--port", "4096"], ["--ramo-port", "19427"],
+            for args in [["--mixed-q4"], ["--isolated", "--port", "4096"], ["--ramo-port", "19427"],
                          ["--isolated", "--ramo-port", "0"], ["--isolated", "--ramo-port", "65536"]]:
                 with self.assertRaises(SystemExit):
                     parallel.main(args + ["One"])

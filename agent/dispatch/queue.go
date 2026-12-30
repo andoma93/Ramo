@@ -38,14 +38,21 @@ type Worker struct {
 	// Slots is the current limit (default one, maximum two). The callback
 	// receives the effective limit after applying contention and retry policy.
 	Slots int
-	// Concurrent work requires an identical model and group. A nonempty
-	// group identifies a two-task grant that cannot accept replacements.
+	// Concurrent work requires an identical model, group and refill policy.
+	// A nonempty group normally identifies a fixed two-task grant.
 	Group string
+	// Continuous permits replacements within the same group when the
+	// worker supports independent sequences on a shared model.
+	Continuous bool
 	// Parallel is output only. It marks a callback joining an existing run.
 	Parallel bool
 	// TrackStart separates admission from execution. The callback must call
 	// Begin when work starts. By default execution starts on reservation.
 	TrackStart bool
+}
+
+func (w Worker) refillable() bool {
+	return w.Group == "" || w.Continuous
 }
 
 type startKey struct{}
@@ -95,6 +102,8 @@ func Retry(err error) error {
 type ticket struct {
 	active, model, group            string
 	joinable, parallel, calibration bool
+	continuous                      bool
+	reads                           readPhases
 	reserved                        time.Time
 	mark                            *atomic.Pointer[time.Time]
 	overlap                         time.Duration
@@ -165,7 +174,7 @@ func (q *Queue) release(t *ticket, p *Placement, sample *Sample, retry, refused 
 		// Incidental overlap is evidence for neither profile. In particular,
 		// a late arrival must not inflate an existing solo measurement.
 		if sample != nil && !start.IsZero() && (!t.parallel || t.overlap >= max(time.Millisecond, now.Sub(start)/2)) {
-			q.observe(Worker{ID: t.active, Model: t.model, Parallel: t.parallel}, *sample)
+			q.observeRun(Worker{ID: t.active, Model: t.model, Parallel: t.parallel}, *sample, t.reads)
 		}
 	}
 	if retry {
@@ -219,7 +228,7 @@ func (q *Queue) refillWait(t *ticket, w Worker, now time.Time) (time.Duration, t
 		if other.active != w.ID {
 			continue
 		}
-		if other.model != w.Model || other.group != "" || !other.joinable ||
+		if other.model != w.Model || other.group != w.Group || other.continuous != w.Continuous || !other.joinable ||
 			!other.pairFinish.After(now) || !other.pairValidUntil.After(now) {
 			return 0, 0
 		}
@@ -261,7 +270,7 @@ func (q *Queue) slots(w Worker, choices []Worker, policy attemptPolicy) int {
 		return 1
 	}
 	for _, other := range choices {
-		if other.ID == w.ID && other.Model == w.Model && (other.Slots < 2 || other.Group != w.Group) {
+		if other.ID == w.ID && other.Model == w.Model && (other.Slots < 2 || other.Group != w.Group || other.Continuous != w.Continuous) {
 			return 1
 		}
 	}
@@ -299,7 +308,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			// baseline without deliberately serializing its siblings.
 			if calibrate && w.Group == "" {
 				for _, alt := range choices {
-					if alt.ID == "" || alt.Group == "" || alt.Model != r.Model || alt.ID == w.ID || alt.Slots > 1 || tried[alt.ID] == exhausted {
+					if alt.ID == "" || alt.Group == "" || alt.Model != r.Model || alt.ID == w.ID || alt.Slots > 1 && !alt.Continuous || tried[alt.ID] == exhausted {
 						continue
 					}
 					if _, valid := q.history[key{alt.ID, alt.Model}].predict(now, alt, r); valid <= 0 {
@@ -313,7 +322,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			}
 		}
 		if !next {
-			if w.Slots == 2 && w.Group == "" && fresh > 0 && sharedFresh > 0 {
+			if w.Slots == 2 && w.refillable() && fresh > 0 && sharedFresh > 0 {
 				remaining, valid := q.refillWait(t, w, now)
 				run := max(cost, sharedCost)
 				if valid > 0 && remaining <= math.MaxInt64-run && (preferred == "" || remaining+run < earliest) {
@@ -338,7 +347,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		if busy.model != w.Model {
 			continue
 		}
-		if w.Slots == 2 && busy.joinable && w.Group == busy.group {
+		if w.Slots == 2 && busy.joinable && w.Group == busy.group && busy.continuous == w.Continuous {
 			if sharedFresh <= 0 {
 				sharedCost = cost
 			}
@@ -361,12 +370,12 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			recheck = min(valid, remaining)
 		}
 	}
-	// A neutral token prior can make an unmeasured one-slot grant look
+	// A neutral token prior can make an unmeasured remote worker look
 	// faster than even a known good pair. Fill immediately available,
 	// refillable slots first. Once full, let actual overflow measure the
 	// grant. Never wait, open an extra session or replay a task to learn.
 	best := idle
-	if idle.Group != "" && idle.Slots == 1 && idle.fresh <= 0 && refillable.ID != "" {
+	if idle.Group != "" && (idle.Slots == 1 || idle.Continuous) && idle.fresh <= 0 && refillable.ID != "" {
 		best = refillable
 	} else if paired.ID != "" && (idle.ID == "" || idleFresh > 0 && paired.fresh > 0 && paired.cost <= idle.cost/20*17) {
 		best = paired
@@ -384,6 +393,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	} else if best.ID != "" {
 		t.active, t.eligible, t.waitingFor = best.ID, nil, ""
 		t.reserved, t.model, t.group = now, best.Model, best.Group
+		t.continuous = best.Continuous
 		if best.TrackStart {
 			// A fresh marker prevents a late signal from a prior attempt
 			// starting a replacement that reuses the same queue ticket.
@@ -399,12 +409,12 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			h.lastProbe = now
 			q.history[k] = h
 		}
-		if best.partner != nil && best.Group != "" {
+		if best.partner != nil && !best.refillable() {
 			t.joinable, best.partner.joinable = false, false
 		}
 		if best.fresh > 0 {
 			t.finish, t.validUntil = now.Add(best.cost), now.Add(best.fresh)
-			if best.Slots == 2 && best.Group == "" {
+			if best.Slots == 2 && best.refillable() {
 				h := q.history[key{best.ID, best.Model}]
 				if cost, fresh := h.parallel.predict(now, best.Worker, r); fresh > 0 {
 					// Include modest runtime jitter in the 15% comparison.
@@ -498,12 +508,16 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 		if t.mark != nil || ctx.Value(startKey{}) != nil {
 			runCtx = context.WithValue(ctx, startKey{}, t.mark)
 		}
-		sample, err := run(runCtx, w)
+		reads := new(atomic.Pointer[readPhases])
+		sample, err := run(context.WithValue(runCtx, readKey{}, reads), w)
 		p.Run += time.Since(start)
 		if ctx.Err() != nil {
 			return p, ctx.Err()
 		}
 		if err == nil {
+			if r := reads.Load(); r != nil {
+				t.reads = *r
+			}
 			completed = &sample
 			return p, nil
 		}
@@ -542,6 +556,7 @@ func (h history) latest() time.Time {
 
 type measurement struct {
 	Sample
+	prefillReads, decodeReads    readEstimate
 	count                        uint8
 	at                           time.Time
 	setupAt, prefillAt, decodeAt time.Time
@@ -565,7 +580,7 @@ func smooth(previous, current time.Duration, at *time.Time, now time.Time) time.
 
 // Called under the queue lock at release so a new job cannot join a
 // completed run between recording the measurement and freeing its slot.
-func (q *Queue) observe(w Worker, s Sample) {
+func (q *Queue) observeRun(w Worker, s Sample, reads readPhases) {
 	if s.Setup <= 0 && s.Prefill <= 0 && s.Decode <= 0 {
 		return
 	}
@@ -591,6 +606,8 @@ func (q *Queue) observe(w Worker, s Sample) {
 	if m.count < math.MaxUint8 {
 		m.count++
 	}
+	m.prefillReads.observe(reads.prefill, s.Prefill, now.Sub(m.prefillAt) >= lifetime)
+	m.decodeReads.observe(reads.decode, s.Decode, now.Sub(m.decodeAt) >= lifetime)
 	m.Setup = smooth(m.Setup, s.Setup, &m.setupAt, now)
 	m.Prefill = smooth(m.Prefill, s.Prefill, &m.prefillAt, now)
 	m.Decode = smooth(m.Decode, s.Decode, &m.decodeAt, now)
@@ -624,7 +641,7 @@ func (m measurement) predict(now time.Time, w Worker, r Request) (time.Duration,
 			total += unit * time.Duration(n)
 		}
 	}
-	add(cost(m.Prefill, prefillAge, w.Prefill, 250*time.Millisecond), r.Input)
-	add(cost(m.Decode, decodeAge, w.Decode, 250*time.Millisecond), r.Output-1)
+	add(cost(m.prefillReads.predict(m.Prefill), prefillAge, w.Prefill, 250*time.Millisecond), r.Input)
+	add(cost(m.decodeReads.predict(m.Decode), decodeAge, w.Decode, 250*time.Millisecond), r.Output-1)
 	return total, lifetime - age
 }

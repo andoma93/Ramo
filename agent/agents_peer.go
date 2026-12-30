@@ -18,6 +18,7 @@ type peerPartner struct {
 }
 
 type peerAnswer struct {
+	reads       [2]dispatch.ReadSample
 	data        []byte
 	label       string
 	err         error
@@ -43,6 +44,9 @@ func (a peerAnswer) split() (peerAnswer, peerAnswer) {
 // Only wait for a sibling that is ready to start now. If the first request
 // has moved on, the queue can reconsider the second one as serial work.
 func (b *agentBatch) peerTask(ctx context.Context, w dispatch.Worker, t preparedTask) peerAnswer {
+	if w.Continuous {
+		return b.continuousTask(ctx, w.ID, t)
+	}
 	if w.Slots > 1 {
 		b.owner.mu.Lock()
 		join := b.joins[w.ID]

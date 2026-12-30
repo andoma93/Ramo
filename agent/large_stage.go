@@ -14,7 +14,7 @@ import (
 )
 
 // A separate revision-pinned operation keeps higher-precision weights out of the
-// 4-bit expert loader. Each worker owns exactly one sequence and its KV state.
+// 4-bit expert loader. Each sequence owns its KV state.
 const (
 	largeOp        byte = 14
 	largeBudgetMiB      = 2048
@@ -45,6 +45,7 @@ func (m largeModel) header(phase, split byte, position uint16) []byte {
 // entire reservation. Phase 2 accepts one finite BF16 row in sequence order.
 // Phases 3–5 run one independent text task, with token IDs on the wire.
 // Phases 6–8 reserve and run an isolated pair on a capable Metal provider.
+// Phases 9–11 operate two refillable Vulkan slots in one grant.
 // There are no fields for paths, executable code or weights.
 func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 	if len(body) < largeHeader || body[0] != largeOp {
@@ -55,7 +56,12 @@ func (bank expertBank) planLarge(body []byte) (expertBank, int, error) {
 		return bank, 0, errProtocol
 	}
 	phase, split, pos := body[22], body[23], binary.BigEndian.Uint16(body[24:])
+	if bank.continuous.mode != 0 && phase < batchInit {
+		return bank, 0, errProtocol
+	}
 	switch phase {
+	case batchInit, batchStep, batchFinish:
+		return bank.planContinuous(m, body)
 	case 0, 1:
 		if bank != (expertBank{}) || len(body) != largeHeader {
 			return bank, 0, errProtocol
@@ -113,6 +119,13 @@ func (e *engine) largeStep(input []byte, expected int) ([]byte, error) {
 }
 
 func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16, provider *session) (*modelUse, error) {
+	return a.openLargeMode(ctx, m, first, end, skip, provider, 0)
+}
+
+func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte, skip uint16, provider *session, mode byte) (*modelUse, error) {
+	if mode != 0 && (a.vulkan == "" || provider == nil || !provider.vulkan || first != 0 || skip != 0 || mode != batchBF16 && mode != batchQ4) {
+		return nil, errWorkload
+	}
 	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && end != m.layers && skip != 0 {
 		return nil, errWorkload
 	}
@@ -149,11 +162,16 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 	pressureOK := wholeNormalPressure
 	footprintOf := wholeFootprint
 	if vulkan {
-		mode := "--large-stage"
+		command := "--large-stage"
 		if first == 0 {
-			mode = "--agent-model"
+			command = "--agent-model"
+			if mode == batchBF16 {
+				command = "--agent-batch"
+			} else if mode == batchQ4 {
+				command = "--agent-batch-q4"
+			}
 		}
-		cmd = vulkanCommand(process, a.vulkan, mode)
+		cmd = vulkanCommand(process, a.vulkan, command)
 		// Linux's available-memory estimate also observes cgroup limits.
 		// Resident host memory and device-local VRAM are separate budgets.
 		pressureOK = func() bool { return !hardware.Pressure() }
@@ -174,12 +192,32 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		defer f.Close()
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
+	if mode == batchQ4 {
+		a.mu.Lock()
+		store := a.q4
+		a.mu.Unlock()
+		if len(cmd.ExtraFiles) != 4 || store == nil {
+			return nil, errWorkload
+		}
+		f, err := store.OpenRoutedQ4(ctx)
+		if err != nil {
+			a.mu.Lock()
+			if a.q4 == store && ctx.Err() == nil {
+				a.q4 = nil
+				a.changed()
+			}
+			a.mu.Unlock()
+			return nil, err
+		}
+		defer f.Close()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
+	}
 	reserve := wholeReserveMiB(a.hardware.TotalMiB)
 	if ctx.Err() != nil || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
 		stop()
 		return nil, errWholeCapacity
 	}
-	key := modelKey{model: m, first: first, end: end, helper: cmd.Path}
+	key := modelKey{mode: mode, model: m, first: first, end: end, helper: cmd.Path}
 	if provider != nil {
 		key.pin = provider.Fingerprint
 	}
@@ -267,7 +305,11 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 		return []byte{1, status}, nil
 	case agentSubmit, agentCollect, agentPairSubmit, agentPairCollect:
 		return a.agentReply(s, m, body)
-	case 1, agentInit, agentPairInit:
+	case batchStep:
+		return s.compute.largeStep(body[largeHeader:], expected)
+	case batchFinish:
+		return []byte{1}, nil
+	case 1, agentInit, agentPairInit, batchInit:
 		// Reap the empty bank before loading any stage. This also invalidates the
 		// old worker's exit callback. Revoking the grant still cancels both.
 		budget := largeBudgetMiB
@@ -294,7 +336,11 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 		if body[22] == agentPairInit {
 			return a.openAgentPair(s, m, pairLengths(body))
 		}
-		use, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]), s)
+		first, mode := body[23], byte(0)
+		if body[22] == batchInit {
+			mode, first = first, 0
+		}
+		use, err := a.openLargeMode(s.ctx, m, first, m.layers, binary.BigEndian.Uint16(body[24:]), s, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -305,7 +351,7 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 			return nil, errUnavailable
 		}
 		s.compute = use.engine
-		if body[22] == agentInit {
+		if body[22] == agentInit || body[22] == batchInit {
 			s.modelUses[0] = use
 		}
 		go a.watchUse(s, use)

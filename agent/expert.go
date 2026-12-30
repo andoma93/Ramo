@@ -28,6 +28,7 @@ const (
 // The fixed bank size is charged in full as soon as initialization succeeds.
 // Runtime, transfer buffers, and accelerator overhead are additional.
 type expertBank struct {
+	continuous                batchBudget
 	largeCode, largeSplit     byte
 	largePosition, largeLimit uint16
 	pairLengths               [2]uint16
@@ -322,6 +323,9 @@ func (a *agent) planExpertLocked(s *session, body []byte, offset int) (expertBan
 	if body[0] == largeOp {
 		m := largeModels[body[1]]
 		budget := largeBudgetMiB
+		if body[22] >= batchInit && s == a.in && (!s.vulkan || !s.Automatic || a.caller != "desktop") {
+			return expertBank{}, 0, errWorkload
+		}
 		if next.pairLengths[0] != 0 {
 			budget = agentPairBudgetMiB
 			if s == a.in && (s.vulkan || !s.Automatic || a.caller != "desktop") {
@@ -357,7 +361,7 @@ func (a *agent) planExpertLocked(s *session, body []byte, offset int) (expertBan
 func (a *agent) commitExpert(s *session, bank expertBank) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.live(s) || bank.pairLengths[0] != 0 && s == a.in &&
+	if !a.live(s) || (bank.pairLengths[0] != 0 || bank.continuous.mode != 0) && s == a.in &&
 		(!a.authorizedLocked(s) || !a.catalog.allowed(largeModels[bank.largeCode].id)) {
 		return false
 	}
@@ -418,7 +422,7 @@ func (a *agent) serveExpertStream(c net.Conn, s *session, secondaryRows int) boo
 			return false
 		}
 		var pending []*idleModel
-		if body[0] == largeOp && (body[22] == agentCollect || body[22] == agentPairCollect) && reply[1] != 0 {
+		if body[0] == largeOp && (body[22] == batchFinish || (body[22] == agentCollect || body[22] == agentPairCollect) && reply[1] != 0) {
 			pending = a.parkProvider(s)
 		}
 		c.SetWriteDeadline(minTime(s.deadline, time.Now().Add(timeout)))
@@ -453,7 +457,7 @@ func (a *agent) expertCall(s *session, body []byte) ([]byte, error) {
 	if body[0] == wholeOp || body[0] == largeOp {
 		limit = 90 * time.Second
 	}
-	if body[0] == largeOp && (body[22] == agentInit || body[22] == agentPairInit) {
+	if body[0] == largeOp && (body[22] == agentInit || body[22] == agentPairInit || body[22] == batchInit) {
 		// Offline verification may read an entire checkpoint from SSD.
 		limit = 5 * time.Minute
 	}

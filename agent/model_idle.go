@@ -15,6 +15,7 @@ import (
 const modelIdleTTL = 60 * time.Second
 
 type modelKey struct {
+	mode        byte
 	model       largeModel
 	first, end  byte
 	helper, pin string
@@ -57,7 +58,13 @@ func (p *modelProcess) close() {
 // offset, never model paths or prompt tokens. Kill on a stalled ack.
 func (p *modelProcess) reset(skip uint16) bool {
 	timer := time.AfterFunc(2*time.Second, p.cancel)
-	_, err := p.largeStep(binary.LittleEndian.AppendUint16([]byte{0x52}, skip), 1)
+	request, size := binary.LittleEndian.AppendUint16([]byte{0x52}, skip), 1
+	if p.key.mode != 0 {
+		request, size = batchFrame(), stepReply
+		binary.LittleEndian.PutUint16(request, 0)
+		binary.LittleEndian.PutUint16(request[6:], 0)
+	}
+	_, err := p.largeStep(request, size)
 	return timer.Stop() && err == nil
 }
 

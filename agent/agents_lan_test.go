@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -89,6 +90,9 @@ func TestWarmLANClient(t *testing.T) {
 	fmt.Println("Connected to verified Vulkan provider")
 	if os.Getenv("RAMO_TEST_LAN_OPENCODE") == "1" {
 		runOpenCodeLAN(t, ctx, bridge, group)
+		if os.Getenv("RAMO_TEST_LAN_REFILL") == "1" {
+			checkLANRefill(t, ctx, bridge, group, pin)
+		}
 		return
 	}
 	answers := map[string]string{}
@@ -168,4 +172,92 @@ func TestWarmLANClient(t *testing.T) {
 	if remoteTotal == 0 {
 		t.Fatal("no physical offload observed")
 	}
+}
+
+// An optional protocol check after the timed OpenCode trials. Exercise the
+// physical provider directly so a local placement cannot mask a broken refill.
+func checkLANRefill(t *testing.T, ctx context.Context, bridge *openCodeBridge, group, pin string) {
+	t.Helper()
+	a := bridge.owner
+	a.mu.Lock()
+	a.cluster.ActiveID = group
+	a.mu.Unlock()
+	b, err := bridge.beginAgents(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	tasks, err := b.prepare([]agentTask{
+		{Model: mixedDeepSeek, Prompt: "Hello", MaxTokens: 24},
+		{Model: mixedDeepSeek, Prompt: "Hi", MaxTokens: 1},
+		{Model: mixedDeepSeek, Prompt: "Hi", MaxTokens: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A paused route can still have an old Q4 capability in the directory.
+	// Wait for the same live capacity and trust checks as a scheduled task.
+	deadline := time.After(35 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+admission:
+	for {
+		for _, w := range b.workers(tasks[0]) {
+			if w.ID == pin && w.Continuous && w.Slots == 2 {
+				break admission
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-deadline:
+			a.mu.Lock()
+			r := a.cluster.online[pin]
+			live := a.validRouteLocked(r)
+			a.mu.Unlock()
+			t.Fatalf("no eligible refill provider: route=%t q4=%t capacity=%d MiB", live, r.q4, r.MiB)
+		case <-tick.C:
+		}
+	}
+	long := make(chan peerAnswer, 1)
+	go func() { long <- b.continuousTask(b.ctx, pin, tasks[0]) }()
+	// Read the grant directly. The UI snapshot prunes discovery entries
+	// after 33 seconds, and this fixed LAN route has no multicast beacons.
+	deadline = time.After(35 * time.Second)
+	var original *continuousGrant
+	for original == nil {
+		select {
+		case answer := <-long:
+			t.Fatalf("long request exited before refill: %v", answer.err)
+		case <-deadline:
+			t.Fatal("long request did not start")
+		case <-tick.C:
+		}
+		a.mu.Lock()
+		original = a.team.streams[pin]
+		a.mu.Unlock()
+	}
+	var token uint32
+	for i := 1; i <= 2; i++ {
+		answer := b.continuousTask(b.ctx, pin, tasks[i])
+		if answer.err != nil || len(answer.data) != agentReplySize || answer.data[1] != 1 || answer.reads[0].Bytes == 0 {
+			t.Fatal("short task failed during refill")
+		}
+		got := binary.LittleEndian.Uint32(answer.data[18:])
+		if i == 2 && token != got {
+			t.Fatal("refilling a slot changed its prediction")
+		}
+		token = got
+	}
+	answer := <-long
+	if answer.err != nil || len(answer.data) != agentReplySize || answer.data[1] < 2 {
+		t.Fatal("long request did not complete")
+	}
+	a.mu.Lock()
+	count := original.accepted
+	a.mu.Unlock()
+	if count != 3 {
+		t.Fatal("requests did not share one grant")
+	}
+	fmt.Printf("REFILL requests=%d long_tokens=%d repeated_token_equal=true\n", count, answer.data[1])
 }

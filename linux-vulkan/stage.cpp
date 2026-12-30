@@ -211,7 +211,7 @@ struct Stage::Impl {
         return mixed;
     }
 
-    uint32_t step(const Vec& input) {
+    void append(const Vec& input) {
         check(!failed && position + buffered < capacity && input.size() == width);
         // A failed read or kernel can leave a partially appended session.
         // Never allow its KV rows to be reused in another forward pass.
@@ -219,42 +219,60 @@ struct Stage::Impl {
         auto& next = block[buffered++];
         next = input;
         roundRow(next, width);
-        const bool promptOnly = position < skip;
-        // Only full-model prompt positions with discarded logits can wait.
-        // Drain before the first prediction. Suffixes stay synchronous.
-        if (first == 0 && position + buffered < skip && size_t(buffered) < block.size()) {
-            failed = false;
-            return UINT32_MAX;
+    }
+
+    void visit(int layer, const std::string& base, const std::vector<Rotation>& rotations) {
+        const bool cacheOnly = position < skip && layer == layers - 1;
+        for (int j = 0; j < buffered; ++j) {
+            auto& x = block[j];
+            auto attn = attention(norm(x, base + "input_layernorm"), layer,
+                                  base + "self_attn.", rotations[j], cacheOnly);
+            if (cacheOnly) continue;
+            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
+            auto hidden = norm(x, base + "post_attention_layernorm");
+            auto delta = layer == 0 ? glu(hidden, base + "mlp.", denseInner)
+                                    : mixture(hidden, layer, base + "mlp.");
+            for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
         }
-        std::vector<Rotation> rotations;
-        rotations.reserve(buffered);
-        for (int i = 0; i < buffered; ++i) rotations.emplace_back(position + i);
-        for (int layer = first; layer < layers; ++layer) {
-            auto base = "model.layers." + std::to_string(layer) + ".";
-            bool cacheOnly = promptOnly && layer == layers - 1;
-            // Adjacent tokens often need the same experts. Visit each layer
-            // once per block, always appending KV rows in causal order.
-            for (int j = 0; j < buffered; ++j) {
-                auto& x = block[j];
-                auto attn = attention(norm(x, base + "input_layernorm"), layer,
-                                      base + "self_attn.", rotations[j], cacheOnly);
-                if (cacheOnly) continue;
-                for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + attn[i]);
-                auto hidden = norm(x, base + "post_attention_layernorm");
-                auto delta = layer == 0 ? glu(hidden, base + "mlp.", denseInner)
-                                        : mixture(hidden, layer, base + "mlp.");
-                for (int i = 0; i < width; ++i) x[i] = bf16(x[i] + delta[i]);
-            }
-        }
+    }
+
+    uint32_t finish() {
         uint32_t token = UINT32_MAX;
-        if (!promptOnly) {
-            auto logits = linear("lm_head", vocab, norm(std::move(next), "model.norm"));
+        if (position >= skip) {
+            auto logits = linear("lm_head", vocab, norm(std::move(block[buffered-1]), "model.norm"));
             token = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
         }
         position += buffered;
         buffered = 0;
-        failed = false;
         return token;
+    }
+
+    static std::array<uint32_t, 2> forward(std::array<Impl*, 2> slots, bool flush) {
+        std::array<uint32_t, 2> result{UINT32_MAX, UINT32_MAX};
+        // Drain before a prediction, on suffix steps, or when the combined
+        // prompt block is full. Decoding never waits for the other sequence.
+        int firstLayer = layers;
+        for (auto* s : slots) if (s) {
+            firstLayer = s->first;
+            flush |= s->first != 0 || s->position + s->buffered >= s->skip;
+        }
+        if (flush) {
+            std::array<std::vector<Rotation>, 2> rotations;
+            for (size_t i = 0; i < slots.size(); ++i) if (auto* s = slots[i]) {
+                rotations[i].reserve(s->buffered);
+                for (int j = 0; j < s->buffered; ++j) rotations[i].emplace_back(s->position + j);
+            }
+            // Both slots visit a layer before moving on. They can reuse
+            // resident projections while each builds its own causal KV.
+            for (int layer = firstLayer; layer < layers; ++layer) {
+                auto base = "model.layers." + std::to_string(layer) + ".";
+                for (size_t i = 0; i < slots.size(); ++i) if (auto* s = slots[i])
+                    s->visit(layer, base, rotations[i]);
+            }
+            for (size_t i = 0; i < slots.size(); ++i) if (slots[i]) result[i] = slots[i]->finish();
+        }
+        for (auto* s : slots) if (s) s->failed = false;
+        return result;
     }
 };
 
@@ -262,5 +280,20 @@ Stage::Stage(Weights& weights, int firstLayer, int capacity, int skip)
     : impl(std::make_unique<Impl>(weights, firstLayer, capacity, skip)) {}
 Stage::~Stage() = default;
 void Stage::reset(int skip) { impl->reset(skip); }
-uint32_t Stage::step(const Vec& x) { return impl->step(x); }
+uint32_t Stage::step(const Vec& x) {
+    impl->append(x);
+    return Impl::forward({impl.get(), nullptr}, size_t(impl->buffered) == impl->block.size())[0];
+}
+std::array<uint32_t, 2> Stage::stepPair(Stage& other, const std::array<Vec, 2>& rows) {
+    check(this != &other && &impl->weights == &other.impl->weights &&
+          impl->first == 0 && other.impl->first == 0 && !impl->failed && !other.impl->failed);
+    std::array<Impl*, 2> active{impl.get(), other.impl.get()};
+    for (size_t i = 0; i < active.size(); ++i) {
+        if (rows[i].empty()) active[i] = nullptr;
+        else active[i]->append(rows[i]);
+    }
+    // Reserve room for two new rows even if the caller switches slots.
+    const size_t buffered = impl->buffered + other.impl->buffered;
+    return Impl::forward(active, buffered + 2 > impl->block.size());
+}
 } // namespace ramo

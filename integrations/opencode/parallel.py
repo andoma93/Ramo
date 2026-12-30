@@ -31,6 +31,7 @@ import time
 
 AGENT = "ramo-worker"
 MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-bf16"}
+MIXED_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-mixed-q4"}
 DENY = [{"permission": "*", "pattern": "*", "action": "deny"}]
 MAX_REPLY = 1 << 20
 
@@ -68,20 +69,21 @@ def request(port, path, body=None, *, password=None):
     return doc
 
 
-def check_profile(config):
+def check_profile(config, *, mixed_q4=False):
     """Check routing and permissions before submitting any task text."""
+    expected = MIXED_MODEL if mixed_q4 else MODEL
     try:
         worker = config["agent"][AGENT]
         provider = config["provider"]["ramo"]
         url = provider["options"]["baseURL"]
-        model = provider["models"][MODEL["modelID"]]
+        model = provider["models"][expected["modelID"]]
         limit = model["limit"]["output"]
         host = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/v1", url)
         if (config["enabled_providers"] == ["ramo"] and config["share"] == "disabled"
                 and provider["npm"] == "@ai-sdk/openai-compatible"
                 and host and 1 <= int(host[1]) <= 65535 and worker["prompt"] == "Answer briefly."
                 and model["tool_call"] is False and type(limit) is int and 1 <= limit <= 64
-                and worker["model"] == "ramo/" + MODEL["modelID"] and worker["mode"] == "subagent"
+                and worker["model"] == "ramo/" + expected["modelID"] and worker["mode"] == "subagent"
                 and not worker.get("disable") and worker["permission"] == {"*": "deny"}
                 and worker["tools"].get("*") is False and len(worker["tools"]) == 1
                 and all(config["agent"][key]["disable"] is True for key in ("title", "summary"))):
@@ -103,12 +105,13 @@ def session(send, title, parent=None):
     return sid
 
 
-def answer(doc, sid, limit):
+def answer(doc, sid, limit, *, mixed_q4=False):
+    expected = MIXED_MODEL if mixed_q4 else MODEL
     try:
         info, parts = doc["info"], doc["parts"]
         tokens = info["tokens"]
         if (info["sessionID"] != sid or info["role"] != "assistant" or info.get("error") is not None
-                or info["agent"] != AGENT or any(info[k] != v for k, v in MODEL.items())
+                or info["agent"] != AGENT or any(info[k] != v for k, v in expected.items())
                 or not re.fullmatch(r"msg_[a-zA-Z0-9]{1,80}", info["id"])
                 or info["finish"] not in ("stop", "length")
                 or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= 448
@@ -136,13 +139,13 @@ def validate(prompts):
         raise ValueError("Provide 1 to 8 nonempty prompts of up to 4096 UTF-8 bytes each.")
 
 
-def run(port, prompts, *, password=None):
+def run(port, prompts, *, password=None, mixed_q4=False):
     if not 1 <= port <= 65535:
         raise ValueError("Invalid OpenCode server port.")
     validate(prompts)
     send = partial(request, port, password=password) if password is not None else partial(request, port)
     start = time.monotonic()
-    limit = check_profile(send("/config"))
+    limit = check_profile(send("/config"), mixed_q4=mixed_q4)
     parent = session(send, "Ramo parallel tasks")
     children = [session(send, f"Ramo task {i + 1}", parent) for i in range(len(prompts))]
     if len(set([parent] + children)) != 1 + len(prompts):
@@ -151,10 +154,10 @@ def run(port, prompts, *, password=None):
     def task(sid, prompt):
         sent = time.monotonic()
         doc = send(f"/session/{sid}/message", {
-            "agent": AGENT, "model": MODEL, "tools": {"*": False},
+            "agent": AGENT, "model": MIXED_MODEL if mixed_q4 else MODEL, "tools": {"*": False},
             "parts": [{"type": "text", "text": prompt}],
         })
-        result = answer(doc, sid, limit)
+        result = answer(doc, sid, limit, mixed_q4=mixed_q4)
         result["elapsed_ms"] = round((time.monotonic() - sent) * 1000)
         return result
 
@@ -190,7 +193,7 @@ def server_port(server):
 
 
 @contextmanager
-def isolated(ramo_port=19427, *, max_tokens=None):
+def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False):
     """Start a temporary, authenticated OpenCode server with a private session store."""
     if not 1 <= ramo_port <= 65535:
         raise ValueError("Invalid Ramo server port.")
@@ -204,6 +207,13 @@ def isolated(ramo_port=19427, *, max_tokens=None):
     config["provider"]["ramo"]["options"]["baseURL"] = f"http://127.0.0.1:{ramo_port}/v1"
     if max_tokens is not None:
         config["provider"]["ramo"]["models"][MODEL["modelID"]]["limit"]["output"] = max_tokens
+    if mixed_q4:
+        models = config["provider"]["ramo"]["models"]
+        entry = models.pop(MODEL["modelID"])
+        entry["name"] = "DeepSeek V2 Lite Chat · BF16 or routed Q4"
+        models[MIXED_MODEL["modelID"]] = entry
+        config["agent"][AGENT]["model"] = "ramo/" + MIXED_MODEL["modelID"]
+        check_profile(config, mixed_q4=True)
     password = secrets.token_urlsafe(32)
     with tempfile.TemporaryDirectory() as home:
         env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", NO_COLOR="1",
@@ -237,16 +247,19 @@ def main(argv=None):
     mode.add_argument("--isolated", action="store_true", help="Run OpenCode with temporary settings and sessions.")
     parser.add_argument("--ramo-port", type=int, help="Local Ramo port with --isolated (default 19427).")
     parser.add_argument("--max-tokens", type=int, help="Reply limit per child with --isolated (1 to 64).")
+    parser.add_argument("--mixed-q4", action="store_true",
+                        help="Allow verified 4-bit routed experts on the Vulkan peer with --isolated. Answers may change.")
     parser.add_argument("prompts", nargs="+", help="One quoted prompt per subagent.")
     args = parser.parse_args(argv)
     try:
         if args.isolated:
             validate(args.prompts)
-            with isolated(19427 if args.ramo_port is None else args.ramo_port, max_tokens=args.max_tokens) as (port, password):
-                result = run(port, args.prompts, password=password)
+            port = 19427 if args.ramo_port is None else args.ramo_port
+            with isolated(port, max_tokens=args.max_tokens, mixed_q4=args.mixed_q4) as (port, password):
+                result = run(port, args.prompts, password=password, mixed_q4=args.mixed_q4)
         else:
-            if args.ramo_port is not None or args.max_tokens is not None:
-                parser.error("--ramo-port and --max-tokens require --isolated.")
+            if args.ramo_port is not None or args.max_tokens is not None or args.mixed_q4:
+                parser.error("--ramo-port, --max-tokens and --mixed-q4 require --isolated.")
             result = run(args.port, args.prompts)
         print(json.dumps(result, indent=2))
     except ValueError as exc:

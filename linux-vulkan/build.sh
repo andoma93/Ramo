@@ -16,6 +16,8 @@ for object in checkpoint device stage stream; do
 done
 compile linux-vulkan/main.cpp "$build/"*.o -lvulkan -lcrypto -o "$build/ramo-vulkan"
 install -m 755 "$build/ramo-vulkan" "$out/ramo-vulkan"
+compile linux-vulkan/q4_pack.cpp "$build/checkpoint.o" -lcrypto -o "$build/ramo-pack-q4"
+install -m 755 "$build/ramo-pack-q4" "$out/ramo-pack-q4"
 if [ "${2:-}" = test ]; then
     for target in device stage stream; do
         compile "linux-vulkan/${target}_test.cpp" "$build/$target.o" -lvulkan -o "$build/test-$target"
@@ -27,6 +29,7 @@ if [ "${2:-}" = test ]; then
     done
     compile -DRAMO_SOFTWARE_TEST linux-vulkan/main.cpp "$build/"*.o -lvulkan -lcrypto -o "$build/test-vulkan"
     test "$("$build/test-vulkan" --probe)" = RAMO_SOFTWARE_TEST
+    test "$("$build/test-vulkan" --probe-q4)" = RAMO_SOFTWARE_TEST
     if [ -n "${RAMO_TEST_DEEPSEEK:-}" ]; then
         python3 -IB linux-vulkan/verify-agent.py --helper "$build/test-vulkan" --checkpoint "$RAMO_TEST_DEEPSEEK"
     fi

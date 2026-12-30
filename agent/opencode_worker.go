@@ -109,6 +109,7 @@ func (c *workerCall) complete(r agentResult, err error) {
 		return
 	}
 	c.job.setPeer(r.pin)
+	c.job.weightReadBytes, c.job.weightWaitMS, c.job.routedQ4 = r.ReadBytes, r.ReadWaitMS, r.RoutedQ4
 	c.job.promptTokens = r.PromptTokens
 	c.job.publish(&clusterGeneration{Text: r.Text, Tokens: r.CompletionTokens, Status: "Complete"})
 }

@@ -19,6 +19,7 @@ type clusterAdvert struct {
 	Ready  byte   `json:"ready"`
 }
 type clusterRoute struct {
+	continuous, q4 bool
 	clusterAdvert
 	pin, peer     string
 	legacy        bool
@@ -59,7 +60,12 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	out := &packet{Op: "nodeStatusReply", Run: a.run, Node: info}
 	if info.Ready != 0 {
 		out.Id = agentCapability
-		if info.MiB >= agentPairBudgetMiB && a.dualMetalLocked() {
+		if a.vulkanReadyLocked() && info.Ready&(1<<vulkanModelCode) != 0 {
+			out.Revision = continuousCapability
+			if a.q4 != nil {
+				out.Revision = q4Capability
+			}
+		} else if info.MiB >= agentPairBudgetMiB && a.dualMetalLocked() {
 			out.Revision = agentPairCapability
 		}
 	}
@@ -153,6 +159,8 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 			device.clusterAdvert = *answer.Node
 			device.agents = answer.Id == agentCapability
 			device.paired = device.agents && answer.Revision == agentPairCapability
+			device.continuous = device.agents && device.OS == "Linux" && (answer.Revision == continuousCapability || answer.Revision == q4Capability)
+			device.q4 = device.continuous && answer.Revision == q4Capability
 		}
 		found = device
 		break

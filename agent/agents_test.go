@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -138,6 +139,37 @@ func TestAgentsQueueAndScope(t *testing.T) {
 		}
 	}
 	remote(batch, 1)
+	// Vulkan slots can be refilled by another independent OpenCode child
+	// on the same trusted cluster. The mixed model needs a separate opt-in.
+	route.OS, route.continuous = "Linux", true
+	check(2)
+	for _, b := range []*agentBatch{batch, other} {
+		if w := b.workers(task)[1]; !w.Continuous || w.Group != a.cluster.ActiveID || w.Slots != 2 {
+			t.Fatal("missing shared Vulkan capacity")
+		}
+	}
+	task.Model = mixedDeepSeek
+	check(1)
+	route.q4 = true
+	check(2)
+	if w := batch.workers(task)[1]; w.Model != mixedDeepSeek {
+		t.Fatal("wrong timing profile")
+	}
+	live := &generationSlot{task: task, ctx: t.Context()}
+	live.task.input.ids = []uint32{22}
+	cancelled, stop := context.WithCancel(t.Context())
+	stop()
+	g := &continuousGrant{bridge: bridge, pin: pin, slots: [2]*generationSlot{{ctx: cancelled}, live}}
+	_, frame, active := g.next(batch, m)
+	if active != 1 || binary.LittleEndian.Uint32(frame[2:]) != idleToken || binary.LittleEndian.Uint32(frame[8:]) != 22 {
+		t.Fatal("cancellation affected the wrong slot")
+	}
+	a.cluster.Groups[0].Members = nil
+	if _, _, active := g.next(batch, m); active != 0 || !g.closing {
+		t.Fatal("removed member could receive tokens")
+	}
+	a.cluster.Groups[0].Members = []string{pin}
+	task.Model, route.OS, route.continuous, route.q4 = m.id, "macOS", false, false
 	route.paired = true
 	remote(batch, 2)
 	remote(other, 2)

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/andoma93/Ramo/agent/hardware"
+	"github.com/andoma93/Ramo/agent/modelstore"
 	"github.com/andoma93/Ramo/agent/scheduler"
 )
 
@@ -27,6 +28,9 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	q4Loading            *modelstore.Store
+	q4Cancel             context.CancelFunc
+	q4                   *modelstore.Store
 	vulkanSlot           chan struct{}
 	idle                 []*idleModel
 	team                 *agentTeam

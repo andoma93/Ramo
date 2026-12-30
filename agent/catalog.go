@@ -311,6 +311,7 @@ func (a *agent) changeCatalogLocked(cmd command) {
 		return
 	}
 	ok := a.catalog.change(cmd)
+	a.prepareRoutedLocked()
 	a.notice = ""
 	if disabling || cmd.Op == "cancelClusterModel" {
 		a.cancelGenerationLocked()

@@ -1,5 +1,8 @@
 #include "stream.hpp"
+#include "q4.hpp"
+#include <array>
 #include <cstdio>
+#include <fcntl.h>
 #include <iostream>
 #include <stdexcept>
 #include <unistd.h>
@@ -7,6 +10,8 @@
 namespace {
 using namespace ramo;
 constexpr size_t matrix = 2048 * 1408 * 2;
+constexpr size_t packedBytes = matrix / 64 * sizeof(q4::Block);
+constexpr size_t packedReserve = 1792 * 1024;
 void check(bool ok) {
     if (!ok) throw std::runtime_error("Incorrect streamed weights");
 }
@@ -33,8 +38,146 @@ public:
     }
 };
 
+class NativeDevice : public TestDevice {
+public:
+    size_t limit = 18 * packedReserve, packedUploads = 0;
+    bool supportsQ4() const override { return true; }
+    size_t budget() const override { return limit; }
+    void uploadQ4(int id, const uint16_t* data, size_t words) override {
+        check(words * 2 == packedBytes);
+        ++packedUploads;
+        // The first and last marker codes must survive the upload without
+        // CPU expansion or the padding used only for device allocation.
+        const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+        auto code = bytes[4] & 15;
+        check(code == bytes[packedBytes-1] >> 4 && (code == 0 || code == 15));
+        slots.emplace(id, code == 15 ? 0x3f80 : 0);
+    }
+};
+
 std::string prefix(int id) {
     return "model.layers.23.mlp.experts." + std::to_string(id) + ".";
+}
+
+void quantization() {
+    using namespace ramo::q4;
+    std::array<uint16_t, 96> raw{}, decoded{};
+    for (int i = 0; i < 16; ++i) {
+        raw[i] = narrow(float(i-8));
+        raw[i+16] = narrow(float(7-i));
+    }
+    for (int i = 0; i < 32; ++i) {
+        raw[i+32] = narrow(-0.25f);
+        raw[i+64] = narrow((i-12) * 0.001f);
+    }
+    Block blocks[]{encode(raw.data()), encode(raw.data()+32), encode(raw.data()+64)};
+    check(widen(blocks[0].base) == -8 && widen(blocks[0].scale) == 1);
+    for (int i = 0; i < 16; ++i) check(blocks[0].codes[i] == i + 16*(15-i));
+    check(blocks[1].scale == 0);
+    expand(blocks, 3, decoded.data());
+    for (int i = 0; i < 64; ++i) check(raw[i] == decoded[i]);
+    for (int i = 64; i < 96; ++i)
+        check(std::abs(widen(raw[i]) - widen(decoded[i])) < 0.0012f);
+    raw[3] = 0x7f80;
+    reject([&]{ encode(raw.data()); });
+}
+
+void packedStream() {
+    using namespace ramo::q4;
+    Plane a{3, 10, 4, 8}, b{3, 74, 4, 8}, c{3, 200, 4, 8}, d{4, 264, 4, 8};
+    std::vector<std::array<uint64_t,3>> ranges;
+    replacedRanges({&a,&b,&c,&d}, [&](int file, uint64_t offset, uint64_t length) {
+        ranges.push_back({uint64_t(file), offset, length});
+    });
+    check(ranges == decltype(ranges){{3,10,128},{3,200,64},{4,264,64}});
+    // A sparse file spans the real layout without requiring model weights.
+    auto closeFile = [](FILE* file) { fclose(file); };
+    std::unique_ptr<FILE, decltype(closeFile)> f(tmpfile(), closeFile);
+    check(bool(f));
+    int fd = fileno(f.get());
+    int ro = open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY);
+    check(ro >= 0);
+    Planes planes;
+    int index = 0;
+    for (int layer = 1; layer <= 26; ++layer) {
+        for (int id = 0; id < 64; ++id) {
+            std::string base = "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(id) + ".";
+            for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+                bool down = part[0] == 'd';
+                planes.emplace(base+part, Plane{3+index/1300, matrix*(index%1300), down ? 2048 : 1408, down ? 1408 : 2048});
+                ++index;
+            }
+        }
+    }
+    auto shared = "model.layers.1.mlp.shared_experts.gate_proj.weight";
+    planes.emplace(shared, Plane{3,42,2816,2048});
+    reject([&]{ applyQ4(planes, ro); });
+    check(ftruncate(fd, fileBytes) == 0);
+    reject([&]{ applyQ4(planes, fd); });
+    auto missing = planes.extract(prefix(1)+"gate_proj.weight");
+    reject([&]{ applyQ4(planes, ro); });
+    planes.insert(std::move(missing));
+    applyQ4(planes, ro);
+    reject([&]{ applyQ4(planes, ro); });
+    check(!planes.at(shared).packed && planes.at(shared).fd == 3 && planes.at(shared).offset == 42);
+    const std::string first = "model.layers.1.mlp.experts.0.gate_proj.weight";
+    const std::string last = "model.layers.26.mlp.experts.63.down_proj.weight";
+    check(planes.at(first).offset == 0 && planes.at(first).fd == ro);
+    check(planes.at(last).offset == fileBytes - packedBytes && planes.at(last).fd == ro);
+    std::array<uint16_t, 32> src{};
+    src[0] = src[31] = 0x3f80;
+    auto one = encode(src.data());
+    for (auto offset : {uint64_t(0), uint64_t(packedBytes - sizeof(Block))})
+        check(pwrite(fd, &one, sizeof(one), offset) == sizeof(one));
+    auto verify = [&](TestDevice& d) {
+        Stream s(d, planes, 0);
+        s.prepare(1, {0,1,2,3,4,5});
+        for (int id = 0; id < 6; ++id) {
+            for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+                auto name = "model.layers.1.mlp.experts." + std::to_string(id) + "." + part;
+                auto p = planes.at(name);
+                check(s.linear(name, p.rows, Vec(p.cols))[0] == (name == first ? 0x3f80 : 0));
+            }
+        }
+        check(s.stats().scheduled == 18 && s.stats().readBytes == 18*packedBytes);
+        check(s.stats().peakBytes == d.budget() && s.stats().evictions == 0);
+        s.resetSequence();
+        check(s.stats().readBytes == 0 && s.stats().readWaitMicros == 0);
+        check(s.linear(first, 1408, Vec(2048))[0] == 0x3f80);
+        check(s.stats().hits == 1 && s.stats().readBytes == 0);
+        check(s.linear(last, 2048, Vec(1408))[0] == 0);
+        check(s.stats().evictions == 1 && s.stats().peakBytes == d.budget());
+        check(s.stats().readBytes == packedBytes && d.slots.size() == 18);
+    };
+    TestDevice fallback;
+    verify(fallback);
+    NativeDevice direct;
+    verify(direct);
+    check(direct.slots.empty() && direct.packedUploads == 19);
+    {
+        // Idle planning must account for both formats and the unused last
+        // page of each routed projection, including during a budget change.
+        auto routed = prefix(0) + "gate_proj.weight";
+        Planes small{{routed, planes.at(first)}, {"lm_head.weight", Plane{ro,matrix,1408,2048}}};
+        Stream s(direct, small);
+        direct.limit = matrix + packedReserve - 1;
+        s.warmIdle(23, []{ return false; });
+        check(s.stats().warmUploads == 1 && s.stats().peakBytes == matrix);
+        ++direct.limit;
+        s.warmIdle(23, []{ return false; });
+        check(s.stats().warmUploads == 2 && s.stats().peakBytes == direct.limit);
+        check(s.stats().readBytes == matrix + packedBytes);
+        check(s.linear(routed, 1408, Vec(2048))[0] == 0x3f80 && s.stats().warmHits == 1);
+        --direct.limit;
+        s.warmIdle(23, []{ return false; });
+        check(s.stats().evictions == 1 && direct.slots.size() == 1);
+    }
+    check(ftruncate(fd, fileBytes-1) == 0);
+    for (auto* device : std::array<TestDevice*, 2>{&direct, &fallback}) {
+        Stream s(*device, planes, 0);
+        reject([&]{ s.linear(last, 2048, Vec(1408)); });
+    }
+    close(ro);
 }
 
 void route(Stream& s, const Planes& planes, const std::vector<int>& ids) {
@@ -229,6 +372,8 @@ void exercise() {
 }
 }
 int main() {
+    quantization();
+    packedStream();
     exercise();
-    std::cout << "Bounded concurrent reads, reuse, eviction and short reads passed.\n";
+    std::cout << "BF16 and Q4 reads, reuse, eviction and short reads passed.\n";
 }

@@ -1,4 +1,4 @@
-#include "stage.hpp"
+#include "batch.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -224,6 +224,93 @@ void promptBlocks() {
     reject([&] { model.step(zero); });
 }
 
+struct BatchFixture : Fixture {
+    struct Stats { uint64_t readBytes = 0, readWaitMicros = 0; } io;
+    Stats stats() const { return io; }
+    Vec contexts;
+    BatchFixture() { mode = Mode::Attention; }
+    void resetSequence() override {
+        Fixture::resetSequence();
+        io = {};
+    }
+    Vec embedding(uint32_t token) {
+        io.readBytes += 4096;
+        io.readWaitMicros += 7;
+        Vec row(2048);
+        row[0] = token == 1;
+        return row;
+    }
+    Vec linear(const std::string& name, int rows, const Vec& x) override {
+        if (name == "model.layers.0.self_attn.o_proj.weight") contexts.push_back(x.at(256));
+        return Fixture::linear(name, rows, x);
+    }
+};
+
+void batch() {
+    BatchFixture weights;
+    using Pipe = ramo::BatchPipe<BatchFixture>;
+    Pipe pipe(weights);
+    constexpr uint16_t carry = UINT16_MAX;
+    constexpr uint32_t none = UINT32_MAX;
+    auto step = [&](uint16_t skip0, uint32_t token0, uint16_t skip1, uint32_t token1,
+                    uint32_t expected0, uint32_t expected1) {
+        Pipe::Request frame;
+        std::memcpy(frame.data(), &skip0, 2);
+        std::memcpy(frame.data()+2, &token0, 4);
+        std::memcpy(frame.data()+6, &skip1, 2);
+        std::memcpy(frame.data()+8, &token1, 4);
+        weights.contexts.clear();
+        auto out = pipe.step(frame);
+        uint32_t tokens[2];
+        uint64_t bytes, wait;
+        std::memcpy(tokens, out.data()+1, 8);
+        std::memcpy(&bytes, out.data()+9, 8);
+        std::memcpy(&wait, out.data()+17, 8);
+        const uint64_t active = (token0 != none) + (token1 != none);
+        expect(out[0] == 1 && tokens[0] == expected0 && tokens[1] == expected1);
+        expect(bytes == 4096*active && wait == 7*active);
+    };
+    reject([&] { step(carry, 0, carry, none, none, none); }); // No init yet.
+    reject([&] { step(448, 1, carry, none, none, none); });
+    reject([&] { step(carry, none, 0, 102400, none, none); });
+
+    // Slot 0 has a longer prompt. Its nonzero first value must never
+    // appear in slot 1, even though the same weights serve both rows.
+    step(2, 1, 0, 0, none, 42);
+    expect(weights.contexts == Vec({1.f, 0.f}));
+    expect(weights.scheduled.size() == 51 && weights.scheduled.back() == 26);
+    for (int i = 0; i < 50; ++i) expect(weights.scheduled.at(i) == i/2 + 1);
+    step(carry, 0, carry, 0, none, 42);
+    expect(weights.contexts == Vec({.5f, 0.f}));
+    // Refill slot 1 while slot 0 starts decoding. Pause and resume 0.
+    step(carry, 0, 1, 1, 42, none);
+    expect(weights.contexts == Vec({.333984375f, 1.f}));
+    step(carry, none, carry, 0, none, 42);
+    expect(weights.contexts == Vec({.5f}));
+    step(carry, 0, 0, 0, 42, 42);
+    expect(weights.contexts == Vec({.25f, 0.f}));
+
+    // Four paired rows fill the block. Discard one pending row on reset.
+    step(10, 1, 10, 0, none, none);
+    for (int i = 0; i < 3; ++i) {
+        expect(weights.contexts.empty());
+        step(carry, 0, carry, 0, none, none);
+    }
+    expect(weights.contexts == Vec({1.f, .5f, .333984375f, .25f, 0.f, 0.f, 0.f, 0.f}));
+    step(carry, 1, carry, 1, none, none);
+    expect(weights.contexts.empty());
+    step(0, none, carry, none, none, none);
+    step(carry, 0, carry, 0, 42, none);
+    expect(weights.contexts == Vec({0.f, .2001953125f, .1669921875f}));
+    for (int i = 1; i < 64; ++i) step(carry, 0, carry, none, 42, none);
+    reject([&] { step(carry, 0, carry, none, none, none); });
+
+    weights.mode = Fixture::Mode::FailLoad;
+    reject([&] { step(0, 0, 0, 0, 42, 42); });
+    weights.mode = Fixture::Mode::Attention;
+    reject([&] { step(0, 0, 0, 0, 42, 42); });
+}
+
 void attention(int count, float first, float second, float last) {
     Fixture weights;
     weights.mode = Fixture::Mode::Attention;
@@ -268,6 +355,7 @@ int main() {
     fullModel();
     resetModel();
     promptBlocks();
+    batch();
     // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
     attention(4, 1.f, 0.94921875f, -0.65234375f);
     attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);
@@ -277,5 +365,5 @@ int main() {
     expect(suffix.step(Vec(2048)) == UINT32_MAX && suffix.step(Vec(2048)) == 42);
     expect(weights.scheduled == std::vector<int>({25, 25, 26}));
     guards();
-    std::cout << "DeepSeek full model, reset, suffix, routing, prompt KV, YaRN and bounds passed\n";
+    std::cout << "DeepSeek full model, batch refill, reset, suffix, routing, prompt KV, YaRN and bounds passed\n";
 }

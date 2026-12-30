@@ -73,6 +73,25 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(headers, {"Content-Type": "application/json"})
             conn.close.assert_called_once()
 
+    def test_q4_receipt_and_read_metrics(self):
+        jobs, _ = self.invoke("--model", agents.MIXED_MODEL, "Test")
+        receipt = dict(answer(jobs[0]), routed_q4=True, weight_read_bytes=1 << 20, weight_wait_ms=300)
+        with patch.object(agents.http.client, "HTTPConnection") as ctor, contextlib.redirect_stdout(io.StringIO()) as out:
+            response = ctor.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({"results": [receipt]}).encode()
+            agents.main(["--model", agents.MIXED_MODEL, "Test"])
+            self.assertIn("Q4 experts", out.getvalue())
+            self.assertIn("1.0 MiB requested", out.getvalue())
+            for invalid in [dict(routed_q4=1), dict(weight_read_bytes=-1), dict(weight_wait_ms=True)]:
+                response.read.return_value = json.dumps({"results": [dict(receipt, **invalid)]}).encode()
+                with self.assertRaises(ValueError):
+                    agents.submit(jobs)
+            receipt["model"] = jobs[0]["model"] = agents.MODELS[0]
+            response.read.return_value = json.dumps({"results": [receipt]}).encode()
+            with self.assertRaises(ValueError):
+                agents.submit(jobs)
+
     def test_parallel_indicator_uses_observed_overlap(self):
         jobs, _ = self.invoke("One", "Two")
         rows = [dict(answer(j), slots=2, parallel=i == 0) for i, j in enumerate(jobs)]

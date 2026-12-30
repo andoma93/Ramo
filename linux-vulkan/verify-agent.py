@@ -1,4 +1,4 @@
-"""Offline DeepSeek V2 Lite BF16 full-model regression on Linux, Python 3.11+."""
+"""Verify DeepSeek V2 Lite BF16, then test generation or pack routed experts on Linux, Python 3.11+."""
 
 import argparse
 from contextlib import ExitStack
@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import stat
 import struct
 import time
 
@@ -87,14 +89,38 @@ def verify(helper, files, indices):
                 os.waitpid(pid, 0)
 
 
+def q4_destination(checkpoint):
+    raw = os.environ.get("RAMO_DEEPSEEK_Q4_DIR", "")
+    directory = Path(raw)
+    if str(directory.resolve()) != raw or directory.is_relative_to(checkpoint.resolve()):
+        raise ValueError("Set RAMO_DEEPSEEK_Q4_DIR to an absolute, separate private directory")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("The provider must own the Q4 directory with mode 0700")
+    output = directory / "deepseek.q4"
+    if output.exists() or output.is_symlink():
+        raise FileExistsError("Choose a new directory to avoid replacing deepseek.q4")
+    if shutil.disk_usage(directory).free < 8_996_782_080 + (5 << 30):
+        raise ValueError("The Q4 file needs 8.38 GiB plus 5 GiB free")
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--helper", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--helper", type=Path)
+    mode.add_argument("--pack-q4", type=Path, metavar="CONVERTER",
+                      help="Create deepseek.q4 in RAMO_DEEPSEEK_Q4_DIR using the local ramo-pack-q4 executable.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--case", type=int, choices=range(len(CASES)))
     parser.add_argument("--reset", action="store_true",
                         help="Run the selected cases in one helper and repeat the first after reset.")
     args = parser.parse_args()
+    if args.pack_q4 and (args.case is not None or args.reset):
+        parser.error("--case and --reset require --helper")
+    if args.pack_q4:
+        output = q4_destination(args.checkpoint)
     manifest = Path(__file__).resolve().parents[1] / "agent/modelstore/manifest.json"
     model = next(m for m in json.loads(manifest.read_bytes())["models"] if m["id"] == "deepseek-v2-lite-chat-bf16")
     with ExitStack() as stack:
@@ -109,6 +135,16 @@ def main():
         if len(files) != 4:
             raise ValueError("Expected four shards")
         print("Verified local DeepSeek checkpoint.", flush=True)
+        if args.pack_q4:
+            # Keep the verified descriptors open. The converter reads them
+            # with pread, independently of the hash pass and path changes.
+            converter = args.pack_q4.resolve(strict=True)
+            actions = [(os.POSIX_SPAWN_DUP2, f.fileno(), i) for i, f in enumerate(files, 3)]
+            pid = os.posix_spawn(converter, [converter, output], {}, file_actions=actions)
+            if os.waitpid(pid, 0)[1] != 0:
+                raise RuntimeError("Could not pack DeepSeek routed experts")
+            print("Created deepseek.q4. Ramo verifies the output before inference.")
+            return
         indices = list(range(len(CASES))) if args.case is None else [args.case]
         if args.reset:
             verify(args.helper.resolve(), files, indices + indices[:1])

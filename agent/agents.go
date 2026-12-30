@@ -16,6 +16,7 @@ import (
 // Batches and OpenCode requests share a bounded queue. Track live local
 // helpers across checkouts without retaining any task or conversation.
 type agentTeam struct {
+	streams     map[string]*continuousGrant
 	queue       *dispatch.Queue
 	preparing   chan struct{}
 	active      map[*agentBatch]context.CancelFunc
@@ -49,6 +50,9 @@ type agentTask struct {
 	localOnly  bool
 }
 type agentResult struct {
+	ReadBytes        uint64 `json:"weight_read_bytes,omitempty"`
+	ReadWaitMS       int64  `json:"weight_wait_ms,omitempty"`
+	RoutedQ4         bool   `json:"routed_q4,omitempty"`
 	ID               string `json:"id"`
 	Model            string `json:"model"`
 	Worker           string `json:"worker"`
@@ -70,6 +74,9 @@ var errInput = errors.New("invalid or oversized task")
 var errAgent = errors.New("agent generation stopped")
 
 func agentModel(id string) largeModel {
+	if id == mixedDeepSeek {
+		return largeModels[vulkanModelCode]
+	}
 	for _, m := range largeModels {
 		if m.id == id {
 			return m
@@ -217,7 +224,7 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 		return nil
 	}
 	var choices []dispatch.Worker
-	if a.localModelLocked(t.Model) && a.pressureSamples == 0 {
+	if a.localModelLocked(t.m.id) && a.pressureSamples == 0 {
 		slots := 1
 		if a.metalPairForLocked(t.m, false) {
 			slots = 2
@@ -230,6 +237,12 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 	for _, r := range a.targetsLocked(t.m.code, a.team.reserved) {
 		if r.agents && r.Ready&(1<<t.m.code) != 0 {
 			w := dispatch.Worker{ID: r.pin, Model: t.Model, Setup: r.latency, Slots: 1, Group: b.id, TrackStart: true}
+			if t.Model == mixedDeepSeek && !r.q4 {
+				continue
+			}
+			if r.continuous && t.m.code == vulkanModelCode {
+				w.Group, w.Slots, w.Continuous = b.group, 2, true
+			}
 			released, seen := a.team.reserved[r.pin]
 			if b.size > 1 && r.acceptsPair() && (!seen || !released.IsZero()) {
 				w.Slots = 2
@@ -307,7 +320,7 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 		live := b.workers(t)
 		if pref.worker != "" && time.Now().Before(pref.until) {
 			for _, w := range live {
-				if w.ID == pref.worker && (w.ID != "local" || a.team.queue.PairStillFits(w, request)) {
+				if w.ID == pref.worker && (w.ID != "local" && !w.Continuous || a.team.queue.PairStillFits(w, request)) {
 					return []dispatch.Worker{w}
 				}
 			}
@@ -354,6 +367,12 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 			return empty, errProtocol
 		}
 		sample, err := unpackAgent(t, reply.data, elapsed, &result)
+		if w.Continuous && err == nil {
+			dispatch.RecordReads(ctx, reply.reads[0], reply.reads[1])
+			result.ReadBytes = reply.reads[0].Bytes + reply.reads[1].Bytes
+			result.ReadWaitMS = (reply.reads[0].Wait + reply.reads[1].Wait).Milliseconds()
+			result.RoutedQ4 = t.Model == mixedDeepSeek
+		}
 		if reply.pairedTotal > 0 {
 			sample.Setup = elapsed - reply.pairedTotal
 		}
@@ -365,7 +384,7 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 		}
 		return agentResult{}, err
 	}
-	if placement.Worker == "local" {
+	if placement.Worker == "local" || result.ReadBytes > 0 {
 		a.team.queue.RecordReply(placement, t.MaxTokens, result.CompletionTokens)
 	}
 	result.Slots, result.Parallel = placement.Slots, placement.Parallel

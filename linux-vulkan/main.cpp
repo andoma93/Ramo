@@ -1,9 +1,11 @@
-#include "stream.hpp"
+#include "batch.hpp"
+#include "q4.hpp"
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdexcept>
 #include <unistd.h>
@@ -24,12 +26,12 @@ bool readExact(void* data, size_t count) {
     }
     return true;
 }
-void reply(int channel, uint32_t token, bool init = false) {
-    uint32_t size = init ? 1 : 5;
-    std::array<unsigned char, 9> frame{};
+template<size_t N>
+void writeFrame(int channel, const std::array<uint8_t, N>& body) {
+    const uint32_t size = N;
+    std::array<uint8_t, N+4> frame;
     std::memcpy(frame.data(), &size, 4);
-    frame[4] = 1;
-    std::memcpy(frame.data()+5, &token, 4);
+    std::memcpy(frame.data()+4, body.data(), size);
     for (size_t cursor = 0; cursor < size+4;) {
         auto n = write(channel, frame.data()+cursor, size+4-cursor);
         if (n < 0 && errno == EINTR) continue;
@@ -37,8 +39,14 @@ void reply(int channel, uint32_t token, bool init = false) {
         cursor += size_t(n);
     }
 }
+void reply(int channel, uint32_t token, bool init = false) {
+    if (init) return writeFrame(channel, std::array<uint8_t, 1>{1});
+    std::array<uint8_t, 5> body{1};
+    std::memcpy(body.data()+1, &token, 4);
+    writeFrame(channel, body);
+}
 
-std::unique_ptr<ramo::Device> testedDevice() {
+std::unique_ptr<ramo::Device> testedDevice(bool checkPacked) {
 #ifdef RAMO_SOFTWARE_TEST
     auto gpu = ramo::openDevice(true);
 #else
@@ -59,23 +67,63 @@ std::unique_ptr<ramo::Device> testedDevice() {
     auto y = gpu->matvec(0, 3, width, x);
     gpu->drop(0);
     require(y == ramo::Vec{3072.f,-1024.f,1.f});
+    if (!checkPacked) return gpu;
+    // Check both halves of each packed group against the CPU expansion
+    // on this driver, including BF16 rounding and a nonuniform input.
+    std::vector<ramo::q4::Block> blocks(matrix.size() / 32);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].base = 0xbe80;
+        blocks[i].scale = 0x3d01 + i % 13;
+        for (int j = 0; j < 16; ++j) blocks[i].codes[j] = uint8_t(i + j*71);
+    }
+    ramo::q4::expand(blocks.data(), blocks.size(), matrix.data());
+    std::vector<uint16_t> packed(blocks.size()*10);
+    std::memcpy(packed.data(), blocks.data(), packed.size()*2);
+    for (int j = 0; j < width; ++j) x[j] = float(j%17 - 8);
+    gpu->upload(0, matrix.data(), matrix.size());
+    auto expected = gpu->matvec(0, 3, width, x);
+    gpu->uploadQ4(0, packed.data(), packed.size());
+    require(gpu->matvec(0, 3, width, x) == expected);
+    gpu->drop(0);
     return gpu;
 }
-void run(int first) {
+void run(int first, bool batch = false, bool packed = false) {
     uint32_t n;
     std::array<uint8_t, 7> config{};
     require(readExact(&n, 4) && (n == 5 || n == 7) && readExact(config.data(), n));
     const int limit = config[3] + 256*config[4];
     int skip = config[5] + 256*config[6];
     require(config[0] == 4 && config[1] == first && config[2] == 27 && limit == 512 &&
-            (n == 5 || (skip > 0 && skip < 448)));
+            (n == 5 || (!batch && skip > 0 && skip < 448)));
     // Validate inherited descriptors before the Vulkan loader opens anything.
     auto planes = ramo::checkpoint();
+    if (packed) {
+        // Verification just read the original shards. On a smaller host
+        // their unused pages can crowd the sidecar out of the OS cache.
+        // Advise only the ranges replaced by verified Q4 projections.
+        const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && pageSize > 0 && uint64_t(pages)*pageSize < (40ULL << 30)) {
+            ramo::q4::replacedRanges(ramo::q4::routed(planes), [](int fd, uint64_t start, uint64_t size) {
+                (void)posix_fadvise(fd, start, size, POSIX_FADV_DONTNEED);
+            });
+        }
+        ramo::applyQ4(planes, 7);
+    }
     // Keep driver output out of the private protocol.
     int channel = dup(STDOUT_FILENO);
     require(channel >= 0 && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0);
-    auto gpu = testedDevice();
+    auto gpu = testedDevice(packed);
     ramo::Stream weights(*gpu, std::move(planes), first);
+    if (batch) {
+        ramo::BatchPipe pipe(weights);
+        ramo::BatchPipe<ramo::Stream>::Request frame;
+        reply(channel, 0, true);
+        while (readExact(&n, 4)) {
+            require(n == frame.size() && readExact(frame.data(), n));
+            writeFrame(channel, pipe.step(frame));
+        }
+        return;
+    }
     ramo::Stage stage(weights, first, limit, skip);
     reply(channel, 0, true);
     std::array<uint16_t, 2048> row;
@@ -125,8 +173,9 @@ void run(int first) {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) return 2;
-        if (!std::strcmp(argv[1], "--probe")) {
-            auto device = testedDevice();
+        const bool probePacked = !std::strcmp(argv[1], "--probe-q4");
+        if (probePacked || !std::strcmp(argv[1], "--probe")) {
+            auto device = testedDevice(probePacked);
 #ifdef RAMO_SOFTWARE_TEST
             std::puts("RAMO_SOFTWARE_TEST");
 #else
@@ -136,6 +185,10 @@ int main(int argc, char** argv) {
             run(23);
         } else if (!std::strcmp(argv[1], "--agent-model")) {
             run(0);
+        } else if (!std::strcmp(argv[1], "--agent-batch")) {
+            run(0, true);
+        } else if (!std::strcmp(argv[1], "--agent-batch-q4")) {
+            run(0, true, true);
         } else return 2;
         return 0;
     } catch (...) {

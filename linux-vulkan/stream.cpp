@@ -1,4 +1,5 @@
 #include "stream.hpp"
+#include "q4.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -6,11 +7,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <fcntl.h>
 #include <future>
 #include <limits>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -21,16 +24,27 @@ constexpr size_t MiB = 1024 * 1024;
 void require(bool ok) {
     if (!ok) throw std::runtime_error("Invalid weight or cache budget");
 }
-Data load(Plane p) {
-    require(p.bytes() > 0 && p.bytes() <= 400 * MiB);
-    Data out(p.bytes() / 2);
+void readPlane(Plane p, void* dest) {
     size_t cursor = 0;
-    while (cursor < p.bytes()) {
-        auto n = pread(p.fd, reinterpret_cast<char*>(out.data()) + cursor,
-                       std::min(p.bytes() - cursor, MiB), p.offset + cursor);
+    while (cursor < p.readBytes()) {
+        auto n = pread(p.fd, static_cast<char*>(dest) + cursor,
+                       std::min(p.readBytes() - cursor, MiB), p.offset + cursor);
         if (n < 0 && errno == EINTR) continue;
         require(n > 0);
         cursor += size_t(n);
+    }
+}
+Data load(Plane p, bool nativeQ4 = false) {
+    require(p.bytes() > 0 && p.bytes() <= 400 * MiB);
+    require(!p.packed || p.bytes() == 2048 * 1408 * sizeof(uint16_t));
+    Data out(p.uploadBytes(nativeQ4) / sizeof(uint16_t));
+    if (p.packed && !nativeQ4) {
+        const size_t count = out.size() / 32;
+        auto blocks = std::make_unique_for_overwrite<q4::Block[]>(count);
+        readPlane(p, blocks.get());
+        q4::expand(blocks.get(), count, out.data());
+    } else {
+        readPlane(p, out.data());
     }
     return out;
 }
@@ -66,14 +80,28 @@ public:
         } catch (...) { close(); throw; }
     }
     ~Readers() { close(); }
-    auto submit(Plane p) {
-        std::packaged_task<Data()> job([p]{ return load(p); });
+    auto submit(Plane p, bool nativeQ4) {
+        std::packaged_task<Data()> job([p, nativeQ4]{ return load(p, nativeQ4); });
         auto reply = job.get_future();
         { std::lock_guard guard(lock); jobs.push_back(std::move(job)); }
         changed.notify_one();
         return reply;
     }
 };
+}
+
+void applyQ4(Planes& planes, int fd) {
+    struct stat st{};
+    require(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && uint64_t(st.st_size) == q4::fileBytes);
+    require((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    uint64_t offset = 0;
+    for (auto* p : q4::routed(planes)) {
+        p->fd = fd;
+        p->packed = true;
+        p->offset = offset;
+        offset += p->readBytes();
+    }
+    require(offset == q4::fileBytes);
 }
 
 struct Stream::Impl {
@@ -89,6 +117,7 @@ struct Stream::Impl {
         std::future<Data> data;
     };
     Device& gpu;
+    const bool nativeQ4;
     const Planes planes;
     const int firstLayer;
     std::map<std::string, Slot> resident;
@@ -101,12 +130,14 @@ struct Stream::Impl {
     int warmFirst = 0;
     Readers readers;
     StreamStats counters;
+    std::chrono::steady_clock::duration readWait{};
     size_t used = 0;
     uint64_t clock = 0;
     unsigned groups = 0;
     int serial = 0;
 
-    Impl(Device& d, Planes p, int first) : gpu(d), planes(std::move(p)), firstLayer(first) {
+    Impl(Device& d, Planes p, int first)
+        : gpu(d), nativeQ4(d.supportsQ4()), planes(std::move(p)), firstLayer(first) {
         require(first == 0 || first == 23);
     }
     ~Impl() {
@@ -119,13 +150,20 @@ struct Stream::Impl {
         return p;
     }
 
+    // Measure only foreground stalls, including CPU unpacking that did
+    // not overlap other work. Adding up reader times would overcount it.
+    template<typename F> Data wait(F read) {
+        const auto start = std::chrono::steady_clock::now();
+        Data data = read();
+        readWait += std::chrono::steady_clock::now() - start;
+        return data;
+    }
+
     void makeRoom(size_t bytes, size_t limit) {
         require(bytes <= limit);
         // Each reuse protects a projection for half a cache scan. Cap and
         // age credits so an old hot set cannot crowd out a changing prompt.
-        constexpr size_t projectionBytes = 2048 * 1408 * sizeof(uint16_t);
-        const auto credit = limit / (2 * projectionBytes);
-        auto priority = [credit](const Slot& s) { return s.age + s.reuse * credit; };
+        auto priority = [limit](const Slot& s) { return s.age + s.reuse * (limit / (2 * s.bytes)); };
         while (used > limit - bytes) {
             // Keep the head, shared experts, attention and the current six
             // routed experts. Evict old routed projections before new ones.
@@ -155,10 +193,13 @@ struct Stream::Impl {
     }
 
     int upload(const std::string& name, const Data& data, bool speculative) {
-        const size_t bytes = data.size() * sizeof(uint16_t);
+        const auto& p = planes.at(name);
+        require(data.size() * sizeof(uint16_t) == p.uploadBytes(nativeQ4));
+        const size_t bytes = p.residentBytes(nativeQ4);
         require(serial < std::numeric_limits<int>::max());
         int id = ++serial;
-        gpu.upload(id, data.data(), data.size());
+        if (nativeQ4 && p.packed) gpu.uploadQ4(id, data.data(), data.size());
+        else gpu.upload(id, data.data(), data.size());
         bool routed = name.find(".experts.") != std::string::npos;
         resident.emplace(name, Slot{id, bytes, speculative ? 0 : ++clock, 0, routed});
         used += bytes;
@@ -176,17 +217,17 @@ struct Stream::Impl {
             ++counters.hits;
             return slot->second.id;
         }
-        makeRoom(p.bytes(), gpu.budget());
+        makeRoom(p.residentBytes(nativeQ4), gpu.budget());
         // A prompt can arrive while a reader is still in flight. Consume
         // that exact read instead of dispatching it twice.
         if (auto it = warming(name); it != warm.end()) {
-            auto data = it->data.get();
+            auto data = wait([&]{ return it->data.get(); });
             warm.erase(it);
             return upload(name, data, false);
         }
         auto job = pending.extract(name);
-        auto data = job.empty() ? load(p) : job.mapped().get();
-        counters.readBytes += p.bytes();
+        auto data = wait([&]{ return job.empty() ? load(p, nativeQ4) : job.mapped().get(); });
+        counters.readBytes += p.readBytes();
         return upload(name, data, false);
     }
 
@@ -199,13 +240,13 @@ struct Stream::Impl {
             const auto prefix = "model.layers." + std::to_string(layer) + ".";
             for (auto it = planes.lower_bound(prefix); it != planes.end() && it->first.starts_with(prefix); ++it) {
                 if (!it->second.cols) continue;
-                footprint += it->second.bytes();
+                footprint += it->second.residentBytes(nativeQ4);
                 if (it->first.find(".experts.") == std::string::npos) ahead.push_back(it->first);
                 else routed.push_back(it->first);
             }
         }
         if (auto it = planes.find("lm_head.weight"); it != planes.end()) {
-            footprint += it->second.bytes();
+            footprint += it->second.residentBytes(nativeQ4);
             ahead.push_back(it->first);
         }
         ahead.insert(ahead.end(), routed.begin(), routed.end());
@@ -232,8 +273,8 @@ struct Stream::Impl {
                 if (!warm.empty() && (warm.front().name == "lm_head.weight" || name == "lm_head.weight"))
                     break;
                 auto p = planes.at(name);
-                warm.push_back({name, readers.submit(p)});
-                counters.readBytes += p.bytes();
+                warm.push_back({name, readers.submit(p, nativeQ4)});
+                counters.readBytes += p.readBytes();
                 ahead.pop_front();
             }
             if (warm.empty()) return;
@@ -244,7 +285,7 @@ struct Stream::Impl {
             // No speculative upload may displace a useful weight. Shrink
             // or skip unfinished warm-up when another app needs the card.
             limit = gpu.budget();
-            if (used <= limit && data.size() * sizeof(uint16_t) <= limit - used)
+            if (used <= limit && planes.at(w.name).residentBytes(nativeQ4) <= limit - used)
                 upload(w.name, data, true);
             warm.pop_front();
         }
@@ -254,7 +295,11 @@ struct Stream::Impl {
 Stream::Stream(Device& d, Planes p, int firstLayer)
     : impl(std::make_unique<Impl>(d, std::move(p), firstLayer)) {}
 Stream::~Stream() = default;
-StreamStats Stream::stats() const { return impl->counters; }
+StreamStats Stream::stats() const {
+    StreamStats out = impl->counters;
+    out.readWaitMicros = std::chrono::duration_cast<std::chrono::microseconds>(impl->readWait).count();
+    return out;
+}
 void Stream::resetSequence() {
     // All routed reads must have been consumed by the previous forward pass.
     auto& s = *impl;
@@ -269,6 +314,7 @@ void Stream::resetSequence() {
     }
     s.makeRoom(0, s.gpu.budget());
     s.counters = {};
+    s.readWait = {};
     s.counters.peakBytes = s.used;
 }
 
@@ -282,7 +328,7 @@ Vec Stream::embedding(uint32_t token) {
     auto row = impl->plane("model.embed_tokens.weight", 102400, 2048);
     row.rows = 1;
     row.offset += token * row.bytes();
-    const auto raw = load(row);
+    const auto raw = impl->wait([&]{ return load(row); });
     impl->counters.readBytes += row.bytes();
     Vec output;
     output.reserve(raw.size());
@@ -296,7 +342,7 @@ Vec Stream::vector(const std::string& name, int length) {
         return it->second;
     }
     require(length == 2048 || length == 512);
-    auto raw = load(impl->plane(name, length, 0));
+    auto raw = impl->wait([&]{ return load(impl->plane(name, length, 0)); });
     impl->counters.readBytes += raw.size() * 2;
     Vec result;
     result.reserve(raw.size());
@@ -332,7 +378,7 @@ void Stream::prepare(int layer, const std::vector<int>& ids) {
     }
     impl->makeRoom(0, impl->gpu.budget());
     for (const auto& [name, p] : requests) {
-        impl->pending.emplace(name, impl->readers.submit(p));
+        impl->pending.emplace(name, impl->readers.submit(p, impl->nativeQ4));
         ++impl->counters.scheduled;
     }
 }

@@ -10,10 +10,32 @@ layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer Matrix { uint weights[]; };
 layout(binding = 1, std430) readonly buffer Input { vec2 x[]; };
 layout(binding = 2, std430) writeonly buffer Output { float y[]; };
-layout(push_constant) uniform Shape { uint pairs; uint rows; uint first; };
+layout(push_constant) uniform Shape { uint pairs; uint rows; uint first; uint q4; };
 #ifndef WAVE64
 shared float partial[64];
 #endif
+
+vec2 pairAt(uint index) {
+    if (q4 == 0u) {
+        uint word = weights[index];
+        return vec2(uintBitsToFloat(word << 16), uintBitsToFloat(word & 0xffff0000u));
+    }
+    // Each group stores its BF16 base and scale, then 16 code bytes.
+    // The second half of the group occupies the high nibbles.
+    uint block = (index >> 4) * 5u;
+    uint params = weights[block];
+    float base = uintBitsToFloat(params << 16);
+    float scale = uintBitsToFloat(params & 0xffff0000u);
+    uint codes = weights[block + 1u + ((index >> 1) & 3u)];
+    codes >>= ((index & 1u) * 16u) + ((index & 8u) >> 1);
+    vec2 values = vec2(uvec2(codes, codes >> 8) & 15u);
+    // Match q4::expand, with separate multiply/add and ties-to-even BF16
+    // rounding before the two original FP32 accumulations.
+    precise vec2 restored = base + scale * values;
+    uvec2 bits = floatBitsToUint(restored);
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xffff0000u);
+}
 
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
@@ -21,10 +43,10 @@ void main() {
     uint lane = gl_LocalInvocationID.x;
     float sum = 0.0;
     for (uint j = lane; j < pairs; j += 64) {
-        uint word = weights[row * pairs + j];
+        vec2 w = pairAt(row * pairs + j);
         vec2 v = x[j];
-        sum = fma(uintBitsToFloat(word << 16), v.x, sum);
-        sum = fma(uintBitsToFloat(word & 0xffff0000u), v.y, sum);
+        sum = fma(w.x, v.x, sum);
+        sum = fma(w.y, v.y, sum);
     }
 #ifdef WAVE64
     float reduced = subgroupAdd(sum);
