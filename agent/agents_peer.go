@@ -18,11 +18,13 @@ type peerPartner struct {
 }
 
 type peerAnswer struct {
-	reads       [2]dispatch.ReadSample
-	data        []byte
-	label       string
-	err         error
-	pairedTotal time.Duration
+	hedgeStarted, hedgeWon bool
+	reads                  [2]dispatch.ReadSample
+	data                   []byte
+	label                  string
+	err                    error
+	pairedTotal            time.Duration
+	localCleanup           time.Duration
 }
 
 // Both results arrive together. Do not attribute time spent waiting for the

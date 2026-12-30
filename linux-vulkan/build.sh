@@ -8,6 +8,8 @@ build=$(mktemp -d "$out/build-vulkan.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
 sh linux-vulkan/build-device.sh "$build"
 compile() {
+    # Diagnostic build with the previous two-submission expert path.
+    if [ "${RAMO_VULKAN_Q4_HOST:-0}" = 1 ]; then set -- -DRAMO_Q4_HOST "$@"; fi
     "${CXX:-c++}" -std=c++20 -O3 -ffp-contract=off -fstack-protector-strong \
         -Wall -Wextra -Werror -pthread -I"$build" "$@"
 }
@@ -30,6 +32,11 @@ if [ "${2:-}" = test ]; then
     compile -DRAMO_SOFTWARE_TEST linux-vulkan/main.cpp "$build/"*.o -lvulkan -lcrypto -o "$build/test-vulkan"
     test "$("$build/test-vulkan" --probe)" = RAMO_SOFTWARE_TEST
     test "$("$build/test-vulkan" --probe-q4)" = RAMO_SOFTWARE_TEST
+    if [ "${RAMO_VULKAN_Q4_HOST:-0}" = 1 ]; then
+        if "$build/test-vulkan" --probe-resident 2>/dev/null; then exit 1; fi
+    else
+        test "$("$build/test-vulkan" --probe-resident)" = RAMO_SOFTWARE_TEST
+    fi
     if [ -n "${RAMO_TEST_DEEPSEEK:-}" ]; then
         python3 -IB linux-vulkan/verify-agent.py --helper "$build/test-vulkan" --checkpoint "$RAMO_TEST_DEEPSEEK"
     fi

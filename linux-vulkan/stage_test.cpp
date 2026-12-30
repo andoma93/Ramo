@@ -182,6 +182,36 @@ void groupedRouting() {
     }
 }
 
+void residentRouting() {
+    struct Resident : Grouped {
+        int calls = 0;
+        bool shortRow = false, nanRow = false;
+        bool residentQ4() const override { return true; }
+        Vec mixQ4(const Vec& x, std::span<const float> scores, const Vec& sharedRow) override {
+            expect(++calls == 1 && passes == 0 && shared == 1 && routed == 0);
+            expect(x.size() == 2048 && scores.size() == 6);
+            for (float score : scores) expect(score == 1.f / 64.f);
+            expect(sharedRow.size() == 2048 && sharedRow[9] == 2.f);
+            auto result = sharedRow;
+            result[4] = 6.f;
+            if (shortRow) result.pop_back();
+            if (nanRow) result.back() = std::numeric_limits<float>::quiet_NaN();
+            return result;
+        }
+    };
+    Resident weights;
+    Stage stage(weights, 26, 1, 0);
+    expect(stage.step(Vec(2048, 1.f)) == 42 && weights.calls == 1);
+    for (bool shortRow : {false, true}) {
+        Resident invalid;
+        invalid.shortRow = shortRow;
+        invalid.nanRow = !shortRow;
+        Stage bad(invalid, 26, 1, 0);
+        reject([&]{ bad.step(Vec(2048, 1.f)); });
+        expect(invalid.calls == 1 && invalid.predictions == 0);
+    }
+}
+
 void fullModel() {
     Fixture weights;
     Stage model(weights, 0, 2, 1);
@@ -449,6 +479,7 @@ void guards() {
 int main() {
     routing();
     groupedRouting();
+    residentRouting();
     fullModel();
     resetModel();
     promptBlocks();

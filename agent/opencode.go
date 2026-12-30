@@ -343,14 +343,16 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // A bounded mailbox holds only the latest cumulative text. A slow or
 // disconnected client must not block token processing or the agent lock.
 type openCodeJob struct {
-	weightReadBytes uint64
-	weightWaitMS    int64
-	routedQ4        bool
-	peer            atomic.Pointer[string]
-	allowed         func() bool
-	limit           int
-	promptTokens    int
-	updates         chan openCodeUpdate
+	observeWorker          func(agentResult)
+	hedgeStarted, hedgeWon bool
+	weightReadBytes        uint64
+	weightWaitMS           int64
+	routedQ4               bool
+	peer                   atomic.Pointer[string]
+	allowed                func() bool
+	limit                  int
+	promptTokens           int
+	updates                chan openCodeUpdate
 }
 
 func (j *openCodeJob) setPeer(peer string) {

@@ -1,4 +1,4 @@
-#include "q4.hpp"
+#include "resident_probe.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -90,6 +90,7 @@ void compareGroups(Device& device, RoutedPass pass) {
     for (int j = 0; j < inputs; ++j) x[j] = float((j * 17) % 103 - 51) / 89;
     std::vector<q4::Block> blocks(size_t(rows) * cols / 32);
     std::vector<uint16_t> packed(blocks.size() * 10);
+    std::vector<std::vector<uint16_t>> originals;
     for (int i = 0; i < count; ++i) {
         slots.push_back(30 - i);
         for (size_t j = 0; j < blocks.size(); ++j) {
@@ -99,11 +100,31 @@ void compareGroups(Device& device, RoutedPass pass) {
                 blocks[j].codes[k] = uint8_t(i * 193 + j * 71 + k);
         }
         std::memcpy(packed.data(), blocks.data(), packed.size() * 2);
+        originals.push_back(packed);
         device.uploadQ4(slots.back(), packed.data(), packed.size());
         auto first = x.begin() + (pass == RoutedPass::GateUp ? 0 : i * cols);
         auto single = device.matvec(slots.back(), rows, cols, Vec(first, first + cols));
         reference.insert(reference.end(), single.begin(), single.end());
     }
+    // The reference used one upload per dispatch. Rebuild every slot in
+    // reverse order without dispatching in between. The twelve gate/up
+    // matrices cross the nine-copy boundary, then the last three share
+    // the compute submission. The caller may reuse its storage immediately.
+    for (int i = count - 1; i >= 0; --i) {
+        device.drop(slots[i]);
+        auto& source = originals[i];
+        device.uploadQ4(slots[i], source.data(), source.size());
+        std::fill(source.begin(), source.end(), 0);
+    }
+    check(device.projectQ4(pass, slots, x) == reference);
+    // Drop and replace queued destinations before their first dispatch.
+    // Only the last upload of the final slot may affect the result.
+    std::vector<uint16_t> zeros(packed.size());
+    device.uploadQ4(90, zeros.data(), zeros.size());
+    device.drop(90);
+    device.uploadQ4(slots.back(), zeros.data(), zeros.size());
+    device.uploadQ4(slots.back(), packed.data(), packed.size());
+    std::fill(packed.begin(), packed.end(), 0);
     check(device.projectQ4(pass, slots, x) == reference);
     auto invalid = slots;
     invalid.back() = 0; // A BF16 matrix.
@@ -140,7 +161,14 @@ void head(Device& device) {
 int main(int argc, char** argv) try {
     bool software = argc >= 2 && std::string(argv[1]) == "--software";
     if (software) reject([] { openDevice(); });
-    auto device = openDevice(software);
+    {
+        // BF16 workers never opt into the routed shader. The previous
+        // packed matvec path must also work with the minimal scratch binding.
+        auto legacy = openDevice(software);
+        check(!legacy->supportsResidentQ4() && !checkResidentQ4(*legacy));
+        compareQ4(*legacy, 65, 32);
+    }
+    auto device = openDevice(software, true);
     std::cout << "Vulkan numerical test on " << device->name() << std::endl;
     check(device->budget() >= size_t(512) << 20);
     check(device->budget() <= (size_t(5) << 30) && device->budget() % 65536 == 0);
@@ -152,6 +180,19 @@ int main(int argc, char** argv) try {
     compare(*device, 2048, 1408);
     compare(*device, 3072, 2048);
     check(device->supportsQ4() && device->supportsGroupedQ4());
+#ifdef RAMO_Q4_HOST
+    check(!device->supportsResidentQ4());
+#else
+    check(checkResidentQ4(*device));
+    std::cout << "Resident Q4 activation and weighted reduction matched the host path." << std::endl;
+#endif
+    std::array<int, 18> ids{};
+    Vec row(2048), scores(6);
+    reject([&]{ device->mixQ4(ids, row, scores, row); }); // BF16 slot
+    reject([&]{ device->mixQ4(std::span(ids).first(17), row, scores, row); });
+    reject([&]{ device->mixQ4(ids, Vec(2047), scores, row); });
+    reject([&]{ device->mixQ4(ids, row, Vec(7), row); });
+    reject([&]{ device->mixQ4(ids, row, scores, Vec(2049)); });
     compareGroups(*device, RoutedPass::GateUp);
     compareGroups(*device, RoutedPass::Down);
     compareQ4(*device, 65, 32);

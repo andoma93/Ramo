@@ -226,6 +226,13 @@ struct Stage::Impl {
         // The shared branch can run while the SSD serves routed cache misses.
         weights.prepare(layer, ids);
         auto shared = glu(x, base + "shared_experts.", 2*inner);
+        if (weights.residentQ4()) {
+            std::array<float, top> scores{};
+            for (int e = 0; e < top; ++e) scores[e] = p[ids[e]];
+            auto mixed = weights.mixQ4(x, scores, shared);
+            roundRow(mixed, width);
+            return mixed;
+        }
         Vec mixed(width);
         // Preserve the router's accumulation order and every BF16 boundary.
         auto accumulate = [&](int id, const float* out) {

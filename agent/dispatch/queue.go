@@ -128,6 +128,7 @@ func (t *ticket) started() time.Time {
 // in FIFO order. Share one queue across all models and clients that may
 // use the same physical node.
 type Queue struct {
+	hedge   *Hedge
 	mu      sync.Mutex
 	limit   int
 	jobs    []*ticket
@@ -143,6 +144,15 @@ func New(limit int) *Queue {
 func (q *Queue) signal() {
 	close(q.changed)
 	q.changed = make(chan struct{})
+}
+
+// A retry after failed admission has the same priority over speculative
+// work as a new request. Only Release frees the local worker.
+func (q *Queue) enqueueLocked(t *ticket) {
+	if q.hedge != nil {
+		q.hedge.Cancel()
+	}
+	q.jobs = append(q.jobs, t)
 }
 
 func (q *Queue) release(t *ticket, p *Placement, sample *Sample, retry, refused bool) {
@@ -179,7 +189,7 @@ func (q *Queue) release(t *ticket, p *Placement, sample *Sample, retry, refused 
 	}
 	if retry {
 		*t = ticket{}
-		q.jobs = append(q.jobs, t)
+		q.enqueueLocked(t)
 	}
 	q.signal()
 }
@@ -287,6 +297,12 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	var earliest, recheck time.Duration
 	idleFresh := lifetime
 	now := time.Now()
+	// A batch preference can expire while both local slots are occupied.
+	// With long outputs an unpriced second stream can then delay both
+	// peer replies. Allow one overflow job and re-evaluate on refill.
+	longOverflow := r.Output >= 128 && slices.ContainsFunc(choices, func(w Worker) bool {
+		return w.Group == "" && w.ID != "" && w.Model == r.Model && tried[w.ID] != exhausted
+	})
 	// Learn a new continuous peer's solo speed before allowing two jobs
 	// to block each other when the local device has a single lane or
 	// already has measured pair throughput. Use actual overflow only.
@@ -306,6 +322,9 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 			continue
 		}
 		eligible[w.ID] = true
+		if q.hedge != nil && q.hedge.id == w.ID {
+			continue
+		}
 		busy, next := q.owner(t, w.ID)
 		w.Parallel = false
 		w.Slots = q.slots(w, choices, tried[w.ID])
@@ -314,7 +333,7 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		sharedCost, sharedFresh := h.parallel.predict(now, w, r)
 		calibrate := probePeer && w.Slots == 2 && w.Group != "" && w.Continuous &&
 			fresh <= 0 && sharedFresh <= 0 && now.Sub(h.lastProbe) >= lifetime
-		if calibrate {
+		if calibrate || longOverflow && w.Continuous && w.Group != "" && (h.parallel.count < 2 || sharedFresh <= 0) {
 			w.Slots = 1
 		}
 		if w.Slots == 2 && h.parallel.count >= 2 && sharedFresh > 0 {
@@ -400,11 +419,16 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		idleFresh = min(idleFresh, paired.fresh)
 	}
 	delay := time.Second // Refresh discovery even without a queue event.
-	// Require at least 15% savings including the remaining run time.
-	// Reserve one place per slot so a later job can use the idle node.
-	// If that run overruns or disappears, avoid chaining speculative waits.
-	if best.ID != "" && idleFresh > 0 && preferred != "" && earliest <= best.cost/20*17 &&
+	// If we could use the preempted worker, refresh all choices after
+	// teardown instead of routing around a transiently occupied slot.
+	// Reserve only its place in line so peer-only siblings can proceed.
+	if q.hedge != nil && eligible[q.hedge.id] {
+		eligible = map[string]bool{q.hedge.id: true}
+	} else if best.ID != "" && idleFresh > 0 && preferred != "" && earliest <= best.cost/20*17 &&
 		(t.waitingFor == "" || t.waitingFor == preferred) {
+		// Require at least 15% savings including the remaining run time.
+		// Reserve one place per slot so a later job can use the idle node.
+		// If that run overruns or disappears, avoid chaining speculative waits.
 		t.waitingFor, t.refill, t.model = preferred, refill, r.Model
 		eligible = map[string]bool{preferred: true}
 		delay = min(delay, recheck, idleFresh)
@@ -503,7 +527,7 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 		return p, ErrFull
 	}
 	t := new(ticket)
-	q.jobs = append(q.jobs, t)
+	q.enqueueLocked(t)
 	q.mu.Unlock()
 	var completed *Sample
 	defer func() { q.release(t, &p, completed, false, errors.Is(err, ErrSerial)) }()
@@ -536,7 +560,11 @@ func (q *Queue) Do(ctx context.Context, r Request, workers func() []Worker, run 
 			if r := reads.Load(); r != nil {
 				t.reads = *r
 			}
-			completed = &sample
+			// An answer recovered by a different device carries no
+			// observation of the original worker's full execution.
+			if sample != (Sample{}) {
+				completed = &sample
+			}
 			return p, nil
 		}
 		// Bound retries even when discovery keeps introducing new nodes.

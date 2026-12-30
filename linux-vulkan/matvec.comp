@@ -10,7 +10,12 @@ layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer Matrix { uint weights[]; };
 layout(binding = 1, std430) readonly buffer Input { vec2 x[]; };
 layout(binding = 2, std430) writeonly buffer Output { float y[]; };
-layout(push_constant) uniform Shape { uint pairs; uint rows; uint first; uint q4; uint inputPair; };
+// Grouped products use disjoint ranges of device-local storage. Down
+// matrices read the activated gate/up result without a host round trip.
+layout(binding = 3, std430) buffer Scratch { float scratch[]; };
+layout(push_constant) uniform Shape {
+    uint pairs; uint rows; uint first; uint q4; uint inputPair; uint resident;
+};
 #ifndef WAVE64
 shared float partial[64];
 #endif
@@ -37,6 +42,11 @@ vec2 pairAt(uint index) {
     return uintBitsToFloat(bits & 0xffff0000u);
 }
 
+void storeProduct(uint row, float result) {
+    if (resident == 0u) y[first + row] = result;
+    else scratch[first + row] = result;
+}
+
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (row >= rows) return;
@@ -44,19 +54,20 @@ void main() {
     float sum = 0.0;
     for (uint j = lane; j < pairs; j += 64) {
         vec2 w = pairAt(row * pairs + j);
-        vec2 v = x[inputPair + j];
+        uint pair = inputPair + j;
+        vec2 v = resident == 2u ? vec2(scratch[2u*pair], scratch[2u*pair+1u]) : x[pair];
         sum = fma(w.x, v.x, sum);
         sum = fma(w.y, v.y, sum);
     }
 #ifdef WAVE64
     float reduced = subgroupAdd(sum);
-    if (subgroupElect()) y[first + row] = reduced;
+    if (subgroupElect()) storeProduct(row, reduced);
 #else
     partial[lane] = sum;
     for (uint stride = 32; stride != 0; stride >>= 1) {
         barrier();
         if (lane < stride) partial[lane] += partial[lane + stride];
     }
-    if (lane == 0) y[first + row] = partial[0];
+    if (lane == 0) storeProduct(row, partial[0]);
 #endif
 }

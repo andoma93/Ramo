@@ -16,6 +16,10 @@ public:
     virtual Vec projectQ4(RoutedPass, const Vec&) {
         throw std::runtime_error("Grouped Q4 projections unavailable");
     }
+    virtual bool residentQ4() const { return false; }
+    virtual Vec mixQ4(const Vec&, std::span<const float>, const Vec&) {
+        throw std::runtime_error("Resident Q4 experts unavailable");
+    }
     virtual void resetSequence() = 0;
 };
 

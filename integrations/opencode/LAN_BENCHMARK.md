@@ -168,6 +168,69 @@ The 40% target remains unproven. At 256 tokens the last two cluster times differ
 
 Every child reached the token cap. Equal token counts do not guarantee usable answers. The benchmark checked transport and compared outputs without executing generated code. Increasing throughput alone cannot establish that the programming tasks were solved.
 
+## Resident Q4 experts and quality checks
+
+The [coding comparison](QUALITY.md) adds seven functional checks per task, counts truncated outputs and tests both orders at every budget. Use `RAMO_TEST_LAN_METRICS=1` on the Mac before launching the requester. Each `PLACEMENT` line records the assigned slot count, actual overlap, calibration, queue time, execution time, local worker reuse and whether a speculative copy ran or returned the answer. The matching `WORKER` record names the initial placement. Check the provider's `GRANT` for remote reuse. Omit the extra lines when using the earlier timing-only client.
+
+### Radeon worker in isolation
+
+The [resident Q4 path](../../linux-vulkan/README.md#optional-q4-routed-experts) keeps the six routed experts' intermediate results on the RX 580. One hardware sequence used the same eight input tokens and sixteen greedy predictions per slot as the earlier projection test. Each helper ran one slot first and then two slots together. The table shows wall time for the final fifteen decode steps in each run, excluding prompt processing and the first prediction.
+
+| Build in execution order | One slot | Two slots |
+| --- | ---: | ---: |
+| Previous grouped path | 6.589 s | 12.462 s |
+| Grouped with profiling | 5.602 s | 12.345 s |
+| Resident intermediates | 4.805 s | 9.756 s |
+| Resident with direct input writes and batched uploads | 4.476 s | 8.614 s |
+| Resident intermediates | 6.470 s | 16.174 s |
+| Previous grouped path | 6.043 s | 12.221 s |
+
+All 48 token IDs matched the reference in each run. In the profiled run, 11,558 weight and table transfers took 8.159 s of 26.125 s including prompt processing. Timers overlap with GPU waits. In the second resident-only run, the two-slot worker requested 21.55 GiB of logical weight reads compared with 11.13 GiB in its first run. File cache hits count as logical reads. This spread and the single sample of the combined change preclude a stable speed claim. The device probe separately compares two complete 2,048-element outputs byte for byte with the host activation path.
+
+### First coding trial, before the queue correction
+
+The M5 with 24 GiB and the RX 580 with 8 GiB on a 16 GiB Linux PC ran the same verified DeepSeek V2 Lite Chat Q4 profile through OpenCode 1.18.35. Each row represents two groups of four independent children with the same prompts. The second pass reversed the order within each pair. The Mac had two eligible slots and used both in every group. The two higher budgets included a docstring request. These are different tasks from the previous long-response benchmark.
+
+| Limit | First | M5 | Cluster | Time saved | PC replies | Same text | Solved M5 / cluster |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | M5 | 84.830 s | 68.245 s | 19.55% | 1/4 | 4/4 | 3 / 3 |
+| 256 | Cluster | 224.373 s | 240.435 s | -7.16% | 0/4 | 4/4 | 0 / 0 |
+| 512 | M5 | 358.641 s | 555.866 s | -54.99% | 2/4 | 2/4 | 0 / 0 |
+| 128 | Cluster | 67.376 s | 51.370 s | 23.76% | 1/4 | 4/4 | 3 / 3 |
+| 256 | M5 | 168.111 s | 146.425 s | 12.90% | 1/4 | 3/4 | 0 / 0 |
+| 512 | Cluster | 320.778 s | 289.190 s | 9.85% | 1/4 | 3/4 | 0 / 0 |
+
+Including the 256-token group that placed every job locally, total time rose from 1,224.109 s to 1,351.531 s, **10.41% longer**. Each side solved 6 of 24 tasks and truncated 14. The short responses were 39–65 tokens. One used a forbidden import. Each longer group at 256 had one complete response that passed only four of seven checks. Every 512-token answer reached the cap. Even identical output can be unusable.
+
+In the slower 512-token cluster group, both Mac tasks finished within 162 s. Two pending jobs joined the PC seven seconds into the run and finished after about 549 and 556 s. Both local copies started, but neither met the acceptance conditions. The remote texts for those two tasks differed from the local controls. In the opposite order, a single PC job and three Mac jobs finished within 12 s of one another.
+
+A [virtual-clock regression](../../agent/dispatch/long_overflow_test.go) reproduced the queue decision when a solo timing expired seven seconds into a batch. For requests of 128 tokens or more, the live queue now limits an unmeasured continuous peer to one stream when a local alternative exists. Measured pairs, short calibration jobs and peer-only choices remain eligible for two streams. A local copy now stops at the first discrepancy with its initial prefix. A completed answer still needs an exact match against the updated peer prefix and a natural stop. A losing copy's teardown time stays in the client measurement and is excluded from the peer's cost estimate.
+
+### Follow-up with the revised scheduler
+
+A new session ran the same four tasks per budget with the [concise instruction](QUALITY.md) at 256 and 512. The 128-token group used the original prompts. Each row used one order. The PC completed one task at each higher limit. No local recovery was needed. Both sides had two eligible local slots. The elapsed times below include automatic local-only decisions.
+
+| Limit | First | M5 | Cluster | Time saved | Actual output range, M5 / cluster | Same text | Solved M5 / cluster |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| 256 | M5 | 123.020 s | 105.773 s | 14.02% | 46–123 / 46–132 | 3/4 | 0 / 0 |
+| 512 | Cluster | 141.744 s | 128.631 s | 9.25% | 61–172 / 84–172 | 3/4 | 0 / 0 |
+| 128 | M5 | 55.996 s | 55.261 s | 1.31% | 39–65 / 39–65 | 4/4 | 3 / 3 |
+
+Total elapsed time was 320.760 s locally and 289.665 s with clustering enabled, a 9.69% reduction. The last row used the Mac for all eight replies. Neither higher-budget comparison matched all output lengths. Only two answers per setup at 512 reached 128 tokens. None of the eight longer tasks passed all cases on either side. The cluster answer for `streak` passed two cases compared with three on the Mac. There were no truncations. This run cannot establish equivalent quality, stable acceleration or the effect of scheduling in isolation. The concise instruction remains an optional benchmark variation.
+
+### Full responses to the original 256-token tasks
+
+The revised build ran the four unmodified 256-token prompts with a 512-token ceiling in a new OpenCode session. To reproduce, add `--workload 256 --max-tokens 512 --cluster-first` to the [quality command](QUALITY.md). Each configuration produced eight complete answers without hitting the cap. This tests one set of tasks with a larger budget. It does not replace the standard three-budget trial.
+
+| First | M5 | Cluster | Time saved | PC replies | Same text | Passed cases per side |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cluster | 276.416 s | 195.867 s | 29.14% | 1/4 | 3/4 | 13/28 |
+| M5 | 239.355 s | 243.034 s | −1.54% | 0/4 | 4/4 | 13/28 |
+
+The first cluster group returned 1,450 tokens instead of the local control's 1,525. The PC completed one answer in 195.234 s and the last of three Mac jobs finished in 186.630 s. The local control started with a solo calibration. In the reverse order, both groups ran entirely on the M5. Across the two orders the elapsed time fell by 14.90%. This includes automatic placement and does not isolate a hardware speedup.
+
+All answers were 250–443 tokens long. In every group, `unite` passed 6/7 cases, `streak` 1/7, `leaderboard` 4/7 and `missing` 2/7. None of the four functions passed all cases. Giving the model more space eliminated truncation on these tasks. The results do not demonstrate stable savings above 40% or sufficient answer quality.
+
 ## Mixed precision on an M5 and a Radeon RX 580
 
 One physical run of the OpenCode test above used an M5 with 24 GiB and a Linux PC with 16 GiB and an 8 GiB RX 580. Both had DeepSeek V2 Lite Chat BF16. The PC stored a separate 8.38 GiB file for the routed expert weights, which take 26.81 GiB in the original checkpoint. The PC expanded 4-bit values on the GPU. The Mac used BF16 throughout.

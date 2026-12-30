@@ -15,28 +15,41 @@ import sys
 import parallel
 
 
-def measure(port, password, prompts, mode):
+def measure(port, password, prompts, mode, *, detailed=False):
     print(f"Enter {mode} in the requester, then paste its MODE line here.", file=sys.stderr)
     header = re.fullmatch(rf"MODE {mode} pair=(true|false) available=\d+", input().strip())
     if not header:
         raise ValueError(f"Expected confirmation of {mode}.")
     group = parallel.run(port, prompts, password=password, q4=True)
     rows = group["results"]
-    print(f"Paste the {len(rows)} WORKER lines for this group.", file=sys.stderr)
+    lines = "PLACEMENT and WORKER pairs" if detailed else "WORKER lines"
+    print(f"Paste the {len(rows)} {lines} for this group.", file=sys.stderr)
     inputs = []
+    placements = []
     remote = 0
     for _ in rows:
+        if detailed:
+            detail = re.fullmatch(r"PLACEMENT prompt=\d+ remote=(?:true|false) slots=[12] "
+                                  r"parallel=(?:true|false) calibration=(?:true|false) wait_ms=\d+ "
+                                  r"run_ms=\d+ reused=(?:true|false) hedge=(?:true|false) recovered=(?:true|false)",
+                                  input().strip())
+            if not detail:
+                raise ValueError("Expected PLACEMENT. Start the requester with RAMO_TEST_LAN_METRICS=1.")
+            placements.append(dict(field.split("=") for field in detail[0].split()[1:]))
         match = re.fullmatch(r"WORKER remote=(true|false) prompt=(\d+) ms=\d+ q4=true bytes=\d+ read_ms=\d+",
                              input().strip())
         if not match:
             raise ValueError("Expected a Q4 worker measurement.")
+        if detailed and (placements[-1]["remote"], placements[-1]["prompt"]) != match.groups():
+            raise ValueError("Placement and worker lines disagree.")
         remote += int(match[1] == "true")
         inputs.append(int(match[2]))
     if sorted(inputs) != sorted(r["prompt_tokens"] for r in rows) or (mode == "LOCAL" and remote):
         raise ValueError("Worker placements or input lengths do not match this group.")
     if group["elapsed_ms"] <= 0 or len(rows) != len(prompts):
         raise ValueError("Incomplete group timing.")
-    return dict(elapsed_ms=group["elapsed_ms"], local_pair_available=header[1] == "true", remote_jobs=remote,
+    details = dict(placements=placements) if detailed else {}
+    return dict(**details, elapsed_ms=group["elapsed_ms"], local_pair_available=header[1] == "true", remote_jobs=remote,
                 prompt_tokens=[r["prompt_tokens"] for r in rows],
                 completion_tokens=[r["completion_tokens"] for r in rows],
                 finish=[r["finish"] for r in rows]), [r["text"] for r in rows]

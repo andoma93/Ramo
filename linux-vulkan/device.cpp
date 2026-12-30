@@ -21,9 +21,18 @@ constexpr size_t chunkBytes = 64 * MiB;
 constexpr size_t stagingBytes = 16 * MiB;
 constexpr int maxRows = 102400, maxColumns = 16384;
 struct DispatchShape {
-    uint32_t pairs, rows, first, q4, inputPair;
+    uint32_t pairs, rows, first, q4, inputPair, resident;
 };
-static_assert(sizeof(DispatchShape) == 5 * sizeof(uint32_t));
+static_assert(sizeof(DispatchShape) == 6 * sizeof(uint32_t));
+// Offsets in floats, shared with routed.comp. The last 256 KiB are a
+// read-only lookup indexed by the exact bits of the rounded gate.
+constexpr uint32_t experts = 6, width = 2048, hidden = 1408;
+constexpr uint32_t activated = experts * 2 * hidden;
+constexpr uint32_t down = activated + experts * hidden;
+constexpr uint32_t sigmoid = down + experts * width;
+constexpr uint32_t scratchFloats = sigmoid + 65536;
+static_assert(scratchFloats * sizeof(float) <= 512 * 1024);
+static_assert(width + experts + width <= maxColumns);
 // At 1.75 MiB reserved per packed expert projection a 5 GiB cache can
 // hold up to 2,925 of them, in addition to smaller router buffers.
 constexpr uint32_t maxChunks = 3072;
@@ -57,8 +66,8 @@ struct Context {
     VkDescriptorSetLayout layout{};
     VkDescriptorPool descriptors{};
     VkPipelineLayout pipelineLayout{};
-    VkPipeline pipeline{};
-    VkShaderModule shader{};
+    VkPipeline pipeline{}, pointwise{};
+    VkShaderModule shader{}, routed{};
     uint32_t family{}, heap{};
     bool software = false;
     size_t granule = 0;
@@ -69,6 +78,8 @@ struct Context {
 
     ~Context() {
         if (device) {
+            vkDestroyPipeline(device, pointwise, nullptr);
+            vkDestroyShaderModule(device, routed, nullptr);
             vkDestroyPipeline(device, pipeline, nullptr);
             vkDestroyShaderModule(device, shader, nullptr);
             vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -91,7 +102,7 @@ struct Context {
             return false;
         if (props.apiVersion < VK_API_VERSION_1_1 ||
             props.limits.maxStorageBufferRange < chunkBytes ||
-            props.limits.maxMemoryAllocationCount < maxChunks + 3) return false;
+            props.limits.maxMemoryAllocationCount < maxChunks + 4) return false;
         if (!testCPU) {
             uint32_t n = 0;
             check(vkEnumerateDeviceExtensionProperties(candidate, nullptr, &n, nullptr));
@@ -204,16 +215,16 @@ struct Context {
         require((256 * 1024) % granule == 0, "Unsupported device allocation alignment");
     }
 
-    void buildPipeline() {
-        VkDescriptorSetLayoutBinding bindings[3]{};
-        for (uint32_t i = 0; i < 3; ++i) {
+    void buildPipeline(bool residentQ4) {
+        VkDescriptorSetLayoutBinding bindings[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
         auto li = info<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-        li.bindingCount = 3;
+        li.bindingCount = 4;
         li.pBindings = bindings;
         check(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout));
-        VkDescriptorPoolSize slots{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * maxChunks};
+        VkDescriptorPoolSize slots{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * maxChunks};
         auto dpi = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         dpi.maxSets = maxChunks;
@@ -246,6 +257,12 @@ struct Context {
         cp.stage.module = shader;
         cp.stage.pName = "main";
         check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &pipeline));
+        if (!residentQ4) return;
+        module.codeSize = sizeof(ramoRouted);
+        module.pCode = ramoRouted;
+        check(vkCreateShaderModule(device, &module, nullptr, &routed));
+        cp.stage.module = routed;
+        check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &pointwise));
     }
 
     void begin() const {
@@ -253,6 +270,14 @@ struct Context {
         auto bi = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(cmd, &bi));
+    }
+
+    void nextCompute() const {
+        auto barrier = info<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
     }
 
     void complete(VkPipelineStageFlags src, VkAccessFlags writes,
@@ -347,17 +372,18 @@ struct Buffer {
         if (host) check(vkMapMemory(d, memory, 0, bytes, 0, &mapped));
     }
 
-    void bind(const Buffer& input, const Buffer& output) {
+    void bind(const Buffer& input, const Buffer& output, const Buffer& scratch) {
         auto allocate = info<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         allocate.descriptorPool = context.descriptors;
         allocate.descriptorSetCount = 1;
         allocate.pSetLayouts = &context.layout;
         check(vkAllocateDescriptorSets(context.device, &allocate, &set));
-        VkDescriptorBufferInfo buffers[3] = {
-            {buffer, 0, bytes}, {input.buffer, 0, input.bytes}, {output.buffer, 0, output.bytes}
+        VkDescriptorBufferInfo buffers[4] = {
+            {buffer, 0, bytes}, {input.buffer, 0, input.bytes}, {output.buffer, 0, output.bytes},
+            {scratch.buffer, 0, scratch.bytes}
         };
-        VkWriteDescriptorSet writes[3]{};
-        for (uint32_t i = 0; i < 3; ++i) {
+        VkWriteDescriptorSet writes[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
             auto& w = writes[i];
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = set;
@@ -366,7 +392,7 @@ struct Buffer {
             w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             w.pBufferInfo = &buffers[i];
         }
-        vkUpdateDescriptorSets(context.device, 3, writes, 0, nullptr);
+        vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
     }
 };
 
@@ -379,16 +405,55 @@ struct Matrix {
 
 class Vulkan final : public Device {
     Context context;
-    Buffer staging{context}, input{context}, output{context};
+    Buffer staging{context}, input{context}, output{context}, scratch{context};
+    bool scratchDirty = false;
     std::unordered_map<int, Matrix> matrices;
     size_t capacity = 0, used = 0, chunks = 0;
 
+    // At most nine whole projections fit in the existing coherent staging
+    // buffer. Keep the final partial batch for the next compute submission.
+    static constexpr size_t projectionBytes = width * hidden / 32 * 20;
+    std::array<VkBuffer, stagingBytes / projectionBytes> pending{};
+    size_t staged = 0;
+
+    void forget(VkBuffer buffer) {
+        for (size_t i = 0; i < staged; ++i)
+            if (pending[i] == buffer) pending[i] = VK_NULL_HANDLE;
+    }
+
+    void recordCopies() {
+        for (size_t i = 0; i < staged; ++i) {
+            if (!pending[i]) continue;
+            VkBufferCopy region{i * projectionBytes, 0, projectionBytes};
+            vkCmdCopyBuffer(context.cmd, staging.buffer, pending[i], 1, &region);
+        }
+        staged = 0;
+    }
+
+    void flushCopies() {
+        if (!staged) return;
+        context.begin();
+        recordCopies();
+        context.complete(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+
+    void stageProjection(Buffer& target, const void* data) {
+        // Never enqueue two overlapping writes or keep a dropped descriptor.
+        forget(target.buffer);
+        if (staged == pending.size()) flushCopies();
+        std::memcpy(static_cast<uint8_t*>(staging.mapped) + staged * projectionBytes,
+                    data, projectionBytes);
+        pending[staged++] = target.buffer;
+    }
+
     // Transfer only a cache miss. The source can be released at method exit.
     // Submission makes coherent host writes visible to the transfer queue.
-    void transfer(Buffer& target, const uint16_t* data) {
+    void transfer(Buffer& target, const void* data) {
+        flushCopies();
         for (size_t offset = 0; offset < target.bytes; offset += stagingBytes) {
             size_t bytes = std::min(stagingBytes, target.bytes - offset);
-            std::memcpy(staging.mapped, data + offset / 2, bytes);
+            std::memcpy(staging.mapped, static_cast<const uint8_t*>(data) + offset, bytes);
             context.begin();
             VkBufferCopy region{0, offset, bytes};
             vkCmdCopyBuffer(context.cmd, staging.buffer, target.buffer, 1, &region);
@@ -398,12 +463,32 @@ class Vulkan final : public Device {
     }
 
 public:
-    explicit Vulkan(bool allowSoftware) {
+    Vulkan(bool allowSoftware, bool residentQ4) {
+#ifdef RAMO_Q4_HOST
+        residentQ4 = false;
+#endif
         context.open(allowSoftware);
-        context.buildPipeline();
+        context.buildPipeline(residentQ4);
         staging.create(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Placement::Staging);
         input.create(maxColumns * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Placement::Input);
         output.create(maxRows * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Placement::Output);
+        // Allocate before computing the weight ceiling. This memory stays
+        // device-local, even on discrete cards with a tiny CPU-visible BAR.
+        // The common matvec layout needs a valid binding 3 even when the
+        // nonresident path never accesses it. A single word suffices.
+        const size_t words = residentQ4 ? scratchFloats : 1;
+        scratch.create(words * sizeof(float), weightUsage, Placement::Weight, context.available());
+        if (residentQ4) {
+            Vec table(scratchFloats);
+            for (uint32_t i = 0; i < 65536; ++i) {
+                float gate = std::bit_cast<float>(i << 16);
+                if (!std::isfinite(gate)) continue;
+                uint32_t bits = std::bit_cast<uint32_t>(1.f / (1.f + std::exp(-gate)));
+                bits += 0x7fffU + ((bits >> 16) & 1U);
+                table[sigmoid + i] = std::bit_cast<float>(bits & 0xffff0000U);
+            }
+            transfer(scratch, table.data());
+        }
         capacity = std::min<size_t>(5 * 1024 * MiB, context.available());
         capacity -= capacity % context.granule;
         require(capacity >= (context.software ? 512 : 1024) * MiB, "Insufficient device memory");
@@ -423,16 +508,25 @@ public:
     void drop(int slot) override {
         auto it = matrices.find(slot);
         if (it == matrices.end()) return;
+        for (const auto& part : it->second.chunks) forget(part->buffer);
         chunks -= it->second.chunks.size();
         used -= it->second.allocated;
         matrices.erase(it);
     }
 
     void clearActivations() override {
+        flushCopies();
         // Every transfer and dispatch waits for its fence. Both mappings are
-        // host coherent. The staging buffer only ever holds model weights.
+        // host coherent. Staging holds only weights or the static table.
         std::memset(input.mapped, 0, input.bytes);
         std::memset(output.mapped, 0, output.bytes);
+        if (scratchDirty) {
+            context.begin();
+            vkCmdFillBuffer(context.cmd, scratch.buffer, 0, sigmoid * sizeof(float), 0);
+            context.complete(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            scratchDirty = false;
+        }
     }
 
     void upload(int slot, const uint16_t* bf16, size_t count) override {
@@ -448,13 +542,16 @@ public:
 
     void uploadStorage(int slot, const uint16_t* data, size_t count, bool packed) {
         require(slot >= 0 && data && count && !(count % 2) && count <= capacity / 2, "Invalid weight buffer");
-        // All previous dispatches and transfers have completed. Expert
+        const bool batch = packed && count * 2 == projectionBytes && supportsResidentQ4();
+        // All previous compute dispatches have completed. Expert
         // projections have identical storage lengths even when transposed.
         // Overwrite their whole buffer, keeping its allocation and binding.
         auto it = matrices.find(slot);
         if (it != matrices.end() && it->second.length == count * 2 &&
             it->second.packed == packed && it->second.chunks.size() == 1 && used <= budget()) {
-            transfer(*it->second.chunks.front(), data);
+            auto& target = *it->second.chunks.front();
+            if (batch) stageProjection(target, data);
+            else transfer(target, data);
             return;
         }
         drop(slot);
@@ -469,14 +566,16 @@ public:
             auto part = std::make_unique<Buffer>(context);
             const size_t limit = std::min(capacity - used - matrix.allocated, context.available());
             part->create(std::min(chunkBytes, matrix.length - offset), weightUsage, Placement::Weight, limit);
-            part->bind(input, output);
-            transfer(*part, data + offset / 2);
+            part->bind(input, output, scratch);
+            if (!batch) transfer(*part, data + offset / 2);
             matrix.allocated += part->reserved;
             matrix.chunks.emplace_back(std::move(part));
         }
         const auto& active = matrices.emplace(slot, std::move(matrix)).first->second;
         used += active.allocated;
         chunks += active.chunks.size();
+        // Only stage once the cache owns the allocation, including on errors.
+        if (batch) stageProjection(*active.chunks.front(), data);
     }
 
 private:
@@ -491,26 +590,56 @@ private:
         return matrix;
     }
 
-    void beginProducts(const Vec& x) {
-        require(std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); }),
-                "Invalid input activation");
-        std::memcpy(input.mapped, x.data(), x.size() * sizeof(float));
+    void beginProducts(std::span<const float> x, std::span<const float> scores = {},
+                       std::span<const float> shared = {}) {
+        // Pack the router's six scores and the shared row immediately after
+        // the input. All writes go straight to the coherent mapping.
+        auto* dest = static_cast<float*>(input.mapped);
+        size_t remaining = maxColumns;
+        for (auto part : {x, scores, shared}) {
+            if (part.empty()) continue;
+            require(part.size() <= remaining &&
+                    std::all_of(part.begin(), part.end(), [](float v) { return std::isfinite(v); }),
+                    "Invalid input activation");
+            std::memcpy(dest, part.data(), part.size_bytes());
+            dest += part.size();
+            remaining -= part.size();
+        }
         context.begin();
+        if (staged) {
+            recordCopies();
+            auto barrier = info<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(context.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                                 0, nullptr, 0, nullptr);
+        }
         vkCmdBindPipeline(context.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context.pipeline);
     }
 
-    void recordProduct(const Matrix& matrix, int rows, int cols, uint32_t first, uint32_t inputPair) {
+    void recordProduct(const Matrix& matrix, int rows, int cols, uint32_t first, uint32_t inputPair, uint32_t resident = 0) {
         const size_t rowBytes = matrix.length / rows;
         auto cmd = context.cmd;
         auto layout = context.pipelineLayout;
         for (const auto& part : matrix.chunks) {
             uint32_t count = uint32_t(part->bytes / rowBytes);
-            DispatchShape shape{uint32_t(cols / 2), count, first, uint32_t(matrix.packed), inputPair};
+            DispatchShape shape{uint32_t(cols / 2), count, first, uint32_t(matrix.packed), inputPair, resident};
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shape), &shape);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &part->set, 0, nullptr);
             vkCmdDispatch(cmd, std::min(count, 4096u), (count + 4095) / 4096, 1);
             first += count;
         }
+    }
+
+    void recordPointwise(uint32_t pass, uint32_t count) {
+        context.nextCompute();
+        vkCmdBindPipeline(context.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context.pointwise);
+        // All weight descriptor sets share input, output and scratch. The
+        // pointwise shader needs only those bindings from the previous product.
+        vkCmdPushConstants(context.cmd, context.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(pass), &pass);
+        vkCmdDispatch(context.cmd, (count + 63) / 64, 1, 1);
     }
 
     Vec finishProducts(int rows) {
@@ -535,6 +664,33 @@ public:
 
     bool supportsGroupedQ4() const override { return true; }
 
+    bool supportsResidentQ4() const override { return context.pointwise != VK_NULL_HANDLE; }
+
+    Vec mixQ4(std::span<const int> slots, const Vec& x, std::span<const float> scores,
+              const Vec& shared) override {
+        require(supportsResidentQ4() && slots.size() == experts * 3 && x.size() == width &&
+                scores.size() == experts && shared.size() == width, "Invalid resident expert inputs");
+        std::array<const Matrix*, experts * 3> group{};
+        for (size_t i = 0; i < group.size(); ++i) {
+            auto shape = routedShape(i % 3 == 2 ? RoutedPass::Down : RoutedPass::GateUp);
+            group[i] = &matrixFor(slots[i], shape.rows, shape.cols);
+            require(group[i]->packed, "Expected packed expert matrix");
+        }
+        beginProducts(x, scores, shared);
+        scratchDirty = true;
+        for (uint32_t e = 0; e < experts; ++e) {
+            recordProduct(*group[3*e], hidden, width, 2*e*hidden, 0, 1);
+            recordProduct(*group[3*e+1], hidden, width, (2*e+1)*hidden, 0, 1);
+        }
+        recordPointwise(0, experts * hidden);
+        context.nextCompute();
+        vkCmdBindPipeline(context.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context.pipeline);
+        for (uint32_t e = 0; e < experts; ++e)
+            recordProduct(*group[3*e+2], width, hidden, down + e*width, (activated + e*hidden)/2, 2);
+        recordPointwise(1, width);
+        return finishProducts(width);
+    }
+
     Vec projectQ4(RoutedPass pass, std::span<const int> slots, const Vec& x) override {
         require(pass == RoutedPass::GateUp || pass == RoutedPass::Down, "Invalid expert pass");
         const auto [count, rows, cols, inputs] = routedShape(pass);
@@ -558,7 +714,7 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Device> openDevice(bool allowSoftware) {
-    return std::make_unique<Vulkan>(allowSoftware);
+std::unique_ptr<Device> openDevice(bool allowSoftware, bool residentQ4) {
+    return std::make_unique<Vulkan>(allowSoftware, residentQ4);
 }
 } // namespace ramo

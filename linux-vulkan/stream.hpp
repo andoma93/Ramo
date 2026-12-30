@@ -48,6 +48,8 @@ public:
     void prepare(int layer, const std::vector<int>& ids) override;
     bool groupedQ4() const override;
     Vec projectQ4(RoutedPass pass, const Vec& x) override;
+    bool residentQ4() const override;
+    Vec mixQ4(const Vec& x, std::span<const float> scores, const Vec& shared) override;
     void resetSequence() override;
     // Called on the Vulkan owner thread between frames, after replying.
     // Stop scheduling work as soon as the next input or EOF is available.

@@ -71,6 +71,19 @@ struct GroupedDevice : NativeDevice {
     }
 };
 
+struct ResidentDevice : GroupedDevice {
+    bool supportsResidentQ4() const override { return true; }
+    Vec mixQ4(std::span<const int> ids, const Vec& x,
+              std::span<const float> scores, const Vec& shared) override {
+        check(ids.size() == 18 && x.size() == 2048 && scores.size() == 6 && shared.size() == 2048);
+        // Expert zero is third in router order. Only its gate carries a marker.
+        for (size_t i = 0; i < ids.size(); ++i)
+            check(slots.at(ids[i]) == (i == 6 ? 0x3f80 : 0));
+        ++launches;
+        return shared;
+    }
+};
+
 std::string prefix(int id) {
     return "model.layers.23.mlp.experts." + std::to_string(id) + ".";
 }
@@ -178,7 +191,7 @@ void packedStream() {
         check(!s.groupedQ4());
         for (int round = 0; round < 2; ++round) {
             s.prepare(1, {2, 5, 0, 4, 1, 3});
-            check(s.groupedQ4());
+            check(s.groupedQ4() && !s.residentQ4());
             reject([&]{ s.projectQ4(down, Vec(6 * 1408)); });
             reject([&]{ s.projectQ4(gate, Vec(2047)); });
             auto pairs = s.projectQ4(gate, Vec(2048));
@@ -200,6 +213,28 @@ void packedStream() {
         ++grouped.limit;
         s.resetSequence();
         check(!s.groupedQ4());
+    }
+    {
+        ResidentDevice resident;
+        Stream s(resident, planes, 0);
+        Vec x(2048), scores(6), shared(2048, 2.f);
+        check(!s.residentQ4());
+        for (int round = 0; round < 2; ++round) {
+            s.prepare(1, {2, 5, 0, 4, 1, 3});
+            check(s.residentQ4());
+            reject([&]{ s.mixQ4(Vec(2047), scores, shared); });
+            reject([&]{ s.mixQ4(x, Vec(5), shared); });
+            reject([&]{ s.mixQ4(x, scores, Vec(2049)); });
+            check(s.mixQ4(x, scores, shared) == shared);
+            check(!s.residentQ4() && !s.groupedQ4());
+            reject([&]{ s.mixQ4(x, scores, shared); });
+        }
+        check(resident.launches == 2 && resident.packedUploads == 18);
+        check(s.stats().hits == 18 && s.stats().readBytes == 18 * packedBytes);
+        s.prepare(1, {2, 5, 0, 4, 1, 3});
+        --resident.limit;
+        reject([&]{ s.mixQ4(x, scores, shared); });
+        check(resident.launches == 2 && s.stats().evictions == 0);
     }
     {
         // Idle planning must account for both formats and the unused last

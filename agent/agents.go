@@ -48,25 +48,27 @@ type agentTask struct {
 	MaxTokens  int    `json:"max_tokens"`
 	transcript string
 	localOnly  bool
+	allowHedge bool
 }
 type agentResult struct {
-	ReadBytes        uint64 `json:"weight_read_bytes,omitempty"`
-	ReadWaitMS       int64  `json:"weight_wait_ms,omitempty"`
-	RoutedQ4         bool   `json:"routed_q4,omitempty"`
-	ID               string `json:"id"`
-	Model            string `json:"model"`
-	Worker           string `json:"worker"`
-	Text             string `json:"text"`
-	PromptTokens     int    `json:"prompt_tokens"`
-	CompletionTokens int    `json:"completion_tokens"`
-	WaitMS           int64  `json:"wait_ms"`
-	RunMS            int64  `json:"run_ms"`
-	Attempts         int    `json:"attempts"`
-	Slots            int    `json:"slots"`
-	Parallel         bool   `json:"parallel"`
-	Calibration      bool   `json:"calibration,omitempty"`
-	Reused           bool   `json:"reused,omitempty"`
-	pin              string
+	hedgeStarted, hedgeWon bool
+	ReadBytes              uint64 `json:"weight_read_bytes,omitempty"`
+	ReadWaitMS             int64  `json:"weight_wait_ms,omitempty"`
+	RoutedQ4               bool   `json:"routed_q4,omitempty"`
+	ID                     string `json:"id"`
+	Model                  string `json:"model"`
+	Worker                 string `json:"worker"`
+	Text                   string `json:"text"`
+	PromptTokens           int    `json:"prompt_tokens"`
+	CompletionTokens       int    `json:"completion_tokens"`
+	WaitMS                 int64  `json:"wait_ms"`
+	RunMS                  int64  `json:"run_ms"`
+	Attempts               int    `json:"attempts"`
+	Slots                  int    `json:"slots"`
+	Parallel               bool   `json:"parallel"`
+	Calibration            bool   `json:"calibration,omitempty"`
+	Reused                 bool   `json:"reused,omitempty"`
+	pin                    string
 }
 
 var taskID = regexp.MustCompile("^[A-Za-z0-9_-]{1,32}$")
@@ -377,7 +379,10 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 			return empty, reply.err
 		}
 		result.Worker, result.pin = reply.label, w.ID
-		elapsed := time.Since(started)
+		result.hedgeStarted, result.hedgeWon = reply.hedgeStarted, reply.hedgeWon
+		// Price the complete peer run without charging local copy teardown
+		// to peer startup. The client still measures the whole wait.
+		elapsed := time.Since(started) - reply.localCleanup
 		if reply.pairedTotal < 0 || reply.pairedTotal > elapsed {
 			return empty, errProtocol
 		}
@@ -387,6 +392,10 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 			result.ReadBytes = reply.reads[0].Bytes + reply.reads[1].Bytes
 			result.ReadWaitMS = (reply.reads[0].Wait + reply.reads[1].Wait).Milliseconds()
 			result.RoutedQ4 = t.Model == mixedDeepSeek || t.Model == q4DeepSeek
+		}
+		if reply.hedgeWon {
+			// A local result does not measure a complete peer run.
+			return dispatch.Sample{}, err
 		}
 		if reply.pairedTotal > 0 {
 			sample.Setup = elapsed - reply.pairedTotal
@@ -399,7 +408,7 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 		}
 		return agentResult{}, err
 	}
-	if placement.Worker == "local" || result.ReadBytes > 0 {
+	if !result.hedgeWon && (placement.Worker == "local" || result.ReadBytes > 0) {
 		a.team.queue.RecordReply(placement, t.MaxTokens, result.CompletionTokens)
 	}
 	result.Slots, result.Parallel = placement.Slots, placement.Parallel

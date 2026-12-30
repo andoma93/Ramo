@@ -23,6 +23,7 @@ type continuousGrant struct {
 }
 
 type generationSlot struct {
+	hedge *localHedge
 	ctx   context.Context
 	task  preparedTask
 	done  chan peerAnswer
@@ -77,6 +78,13 @@ func (b *agentBatch) continuousTask(ctx context.Context, pin string, t preparedT
 		a.mu.Unlock()
 		stop := context.AfterFunc(ctx, g.cancelIfEmpty)
 		answer := <-job.done
+		// Join here, outside the shared pump. A slow local teardown must
+		// not hold another child's next Vulkan frame.
+		if job.hedge != nil {
+			joined := time.Now()
+			answer.hedgeStarted = job.finishHedge()
+			answer.localCleanup = time.Since(joined)
+		}
 		stop()
 		return answer
 	}
@@ -177,11 +185,18 @@ func (g *continuousGrant) serve(m largeModel) {
 				ready[i].err = err
 			} else if complete {
 				ready[i] = peerAnswer{data: j.row, label: label, reads: j.reads}
+			} else if local := j.speculate(b, g.pin, now); local != nil {
+				// Retire only this slot. An active sibling keeps its lease.
+				ready[i] = peerAnswer{data: local, label: label, reads: j.reads, hedgeWon: true}
 			}
 		}
 		a.mu.Lock()
 		for i, r := range ready {
 			if r.err != nil || r.data != nil {
+				if h := current[i].hedge; h != nil {
+					// Stop the loser before waiting for a final peer ACK.
+					h.reservation.Cancel()
+				}
 				g.slots[i] = nil
 			}
 		}

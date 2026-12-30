@@ -1,5 +1,5 @@
 #include "batch.hpp"
-#include "q4.hpp"
+#include "resident_probe.hpp"
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -53,9 +53,9 @@ bool pendingInput(int timeout) {
 
 std::unique_ptr<ramo::Device> testedDevice(bool checkPacked) {
 #ifdef RAMO_SOFTWARE_TEST
-    auto gpu = ramo::openDevice(true);
+    auto gpu = ramo::openDevice(true, checkPacked);
 #else
-    auto gpu = ramo::openDevice();
+    auto gpu = ramo::openDevice(false, checkPacked);
 #endif
     // Exercise packed BF16 inputs, signed values, the reduction and readback
     // on the selected driver before allowing it to process a request.
@@ -179,8 +179,11 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2) return 2;
         const bool probePacked = !std::strcmp(argv[1], "--probe-q4");
-        if (probePacked || !std::strcmp(argv[1], "--probe")) {
-            auto device = testedDevice(probePacked);
+        const bool probeResident = !std::strcmp(argv[1], "--probe-resident");
+        if (probeResident || probePacked || !std::strcmp(argv[1], "--probe")) {
+            auto device = testedDevice(probePacked || probeResident);
+            if (probeResident || (probePacked && device->supportsResidentQ4()))
+                require(ramo::checkResidentQ4(*device));
 #ifdef RAMO_SOFTWARE_TEST
             std::puts("RAMO_SOFTWARE_TEST");
 #else

@@ -36,6 +36,12 @@ public:
     virtual Vec projectQ4(RoutedPass, std::span<const int>, const Vec&) {
         throw std::runtime_error("Grouped Q4 projections unavailable");
     }
+    // A complete routed Q4 branch, including its shared-row addition.
+    // Each consecutive slot triple is gate, up, down in router order.
+    virtual bool supportsResidentQ4() const { return false; }
+    virtual Vec mixQ4(std::span<const int>, const Vec&, std::span<const float>, const Vec&) {
+        throw std::runtime_error("Resident Q4 experts unavailable");
+    }
     // Packed 20-byte blocks, with the length expressed in 16-bit words.
     virtual void uploadQ4(int, const uint16_t*, size_t) {
         throw std::runtime_error("Q4 storage unavailable");
@@ -44,6 +50,7 @@ public:
     virtual void clearActivations() = 0;
     virtual Vec matvec(int slot, int rows, int cols, const Vec &x) = 0;
 };
-// On production paths only allow a dedicated AMD device.
-std::unique_ptr<Device> openDevice(bool allowSoftware = false);
+// On production paths only allow a dedicated AMD device. The optional
+// routed shader is needed only for a packed worker or its numeric probes.
+std::unique_ptr<Device> openDevice(bool allowSoftware = false, bool residentQ4 = false);
 }

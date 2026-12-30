@@ -85,7 +85,7 @@ func (b *openCodeBridge) startWorker(ctx context.Context, model, prompt string, 
 		}
 		return batch.allowed(m, "")
 	}
-	call := &workerCall{batch: batch, task: agentTask{Model: model, transcript: transcript, MaxTokens: j.limit}, job: j, done: make(chan struct{})}
+	call := &workerCall{batch: batch, task: agentTask{Model: model, transcript: transcript, MaxTokens: j.limit, allowHedge: model == q4DeepSeek && j.limit >= 128}, job: j, done: make(chan struct{})}
 	key := workerScope{batch.group, model}
 	b.owner.mu.Lock()
 	if b.waves == nil {
@@ -113,8 +113,12 @@ func (c *workerCall) complete(r agentResult, err error) {
 		return
 	}
 	c.job.setPeer(r.pin)
+	c.job.hedgeStarted, c.job.hedgeWon = r.hedgeStarted, r.hedgeWon
 	c.job.weightReadBytes, c.job.weightWaitMS, c.job.routedQ4 = r.ReadBytes, r.ReadWaitMS, r.RoutedQ4
 	c.job.promptTokens = r.PromptTokens
+	if c.job.observeWorker != nil {
+		c.job.observeWorker(r)
+	}
 	c.job.publish(&clusterGeneration{Text: r.Text, Tokens: r.CompletionTokens, Status: "Complete"})
 }
 

@@ -418,6 +418,31 @@ bool Stream::groupedQ4() const {
     return impl->ordered.size() == 18;
 }
 
+bool Stream::residentQ4() const {
+    return groupedQ4() && !impl->expectDown && impl->gpu.supportsResidentQ4();
+}
+
+Vec Stream::mixQ4(const Vec& x, std::span<const float> scores, const Vec& shared) {
+    auto& s = *impl;
+    require(residentQ4() && x.size() == 2048 && scores.size() == 6 && shared.size() == 2048);
+    s.makeRoom(0, s.gpu.budget());
+    std::array<int, 18> slots{};
+    // Match the old two-pass upload order and keep all 18 active slots
+    // protected from eviction until the whole dispatch completes.
+    for (auto pass : {RoutedPass::GateUp, RoutedPass::Down}) {
+        auto shape = routedShape(pass);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if ((i % 3 == 2) != (pass == RoutedPass::Down)) continue;
+            const auto& name = s.ordered[i];
+            require(s.active.contains(name));
+            slots[i] = s.bind(name, s.plane(name, shape.rows, shape.cols));
+        }
+    }
+    auto result = s.gpu.mixQ4(slots, x, scores, shared);
+    s.ordered.clear();
+    return result;
+}
+
 Vec Stream::projectQ4(RoutedPass pass, const Vec& x) {
     auto& s = *impl;
     const auto [count, rows, cols, inputs] = routedShape(pass);
