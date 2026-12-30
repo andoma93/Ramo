@@ -18,10 +18,14 @@ func workerTranscript(model, prompt string) (string, bool) {
 	if json.Unmarshal([]byte(prompt), &turns) != nil || len(turns) < 2 || turns[0].Role != "system" {
 		return "", false
 	}
-	if turns[0].Text != workerInstruction {
+	instruction := workerInstruction
+	if model == q4DeepSeek {
+		instruction = "Complete the task in full."
+	}
+	if turns[0].Text != instruction {
 		lines := strings.Split(turns[0].Text, "\n")
 		id := workerPrefix + model
-		if len(lines) != 10 || lines[0] != workerInstruction ||
+		if len(lines) != 10 || lines[0] != instruction ||
 			lines[1] != "You are powered by the model named "+id+". The exact model ID is ramo/"+id ||
 			lines[2] != "Here is some useful information about the environment you are running in:" ||
 			lines[3] != "<env>" || lines[9] != "</env>" {
@@ -32,7 +36,7 @@ func workerTranscript(model, prompt string) (string, bool) {
 				return "", false
 			}
 		}
-		turns[0].Text = workerInstruction
+		turns[0].Text = instruction
 	}
 	for _, turn := range turns[1:] {
 		if turn.Role == "system" {

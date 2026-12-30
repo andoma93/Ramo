@@ -19,7 +19,7 @@ type clusterAdvert struct {
 	Ready  byte   `json:"ready"`
 }
 type clusterRoute struct {
-	continuous, q4 bool
+	continuous, q4, longQ4 bool
 	clusterAdvert
 	pin, peer     string
 	legacy        bool
@@ -33,6 +33,16 @@ type clusterRoute struct {
 func (p clusterAdvert) valid() bool {
 	return validLabel(p.Name) && (p.OS == "Linux" || p.OS == "macOS" || p.OS == "Windows") && p.MiB >= 0 && p.MiB <= maxGrantMiB && p.Models&^byte(24) == 0 && p.Ready&^p.Models == 0 && (p.Models == 0 || p.GPU)
 }
+
+// The long profile is additive and requires the original Q4 transport.
+func (device *clusterRoute) readAgentCapabilities(answer packet) {
+	device.agents = answer.Id == agentCapability
+	device.paired = device.agents && answer.Revision == agentPairCapability
+	device.continuous = device.agents && device.OS == "Linux" && (answer.Revision == continuousCapability || answer.Revision == q4Capability)
+	device.q4 = device.continuous && answer.Revision == q4Capability
+	device.longQ4 = device.q4 && answer.Workload == longQ4Capability
+}
+
 func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	if p != (packet{Op: "nodeStatus", Run: a.run}) || a.cluster == nil || a.cluster.invalid || !a.offer || !a.trustsLocked(pin) {
 		return nil
@@ -63,7 +73,9 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 		if a.vulkanReadyLocked() && info.Ready&(1<<vulkanModelCode) != 0 {
 			out.Revision = continuousCapability
 			if a.q4 != nil {
-				out.Revision = q4Capability
+				// Keep the original capability for mixed-precision clients.
+				// Strict older decoders already know the Workload field.
+				out.Revision, out.Workload = q4Capability, longQ4Capability
 			}
 		} else if info.MiB >= agentPairBudgetMiB && a.dualMetalLocked() {
 			out.Revision = agentPairCapability
@@ -157,10 +169,7 @@ func (a *agent) inspectNode(probe *agent, source *candidate, p peerView, routes 
 				continue
 			}
 			device.clusterAdvert = *answer.Node
-			device.agents = answer.Id == agentCapability
-			device.paired = device.agents && answer.Revision == agentPairCapability
-			device.continuous = device.agents && device.OS == "Linux" && (answer.Revision == continuousCapability || answer.Revision == q4Capability)
-			device.q4 = device.continuous && answer.Revision == q4Capability
+			device.readAgentCapabilities(answer)
 		}
 		found = device
 		break

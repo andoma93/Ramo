@@ -207,6 +207,13 @@ func (c *clusterCache) verifyInstalled(ctx context.Context, id string, allowIdle
 	dir, err := c.store.Prepare(ctx, id, false, nil)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Background preparation and a first request may both have seen the
+	// same idle revision. Accept a matching verified result only while
+	// the original model and its permission are still present.
+	if ctx.Err() == nil && err == nil && s.Enabled && c.slots[id] == s &&
+		state == "idle" && s.State == "ready" && dir != "" && dir == s.path {
+		return dir, nil
+	}
 	if ctx.Err() != nil || !s.Enabled || s.State != state || s.path != expected {
 		return "", errUnavailable
 	}

@@ -51,7 +51,7 @@ python3 integrations/opencode/parallel.py --isolated \
 
 This starts a private OpenCode server on loopback with temporary settings and session storage. It only configures the Ramo provider. The client creates one parent session and sends each question to a separate `ramo-worker` child session concurrently. The parent groups the results without making an extra model call. The launcher stops the temporary server and removes its session storage on normal exit. Command arguments may appear in shell history. Keep private data out of the examples.
 
-To keep the sessions, start your own local OpenCode server with the [dedicated profile](opencode.json) and use `--port` with that server's port instead of `--isolated`. The client checks the local profile, parent and child IDs, agent, model, permissions and token counts. It returns answers in argument order. The total time includes profile checks, creating the parent and children, generation and collecting the replies. It excludes starting the server. Check `finish` for `length` before using an answer. The worker profile allows up to 64 output tokens per child. Use `--isolated --max-tokens 24` for a shorter budget.
+To keep the sessions, start your own local OpenCode server with the [dedicated profile](opencode.json) and use `--port` with that server's port instead of `--isolated`. The client checks the local profile, parent and child IDs, agent, model, permissions and token counts. It returns answers in argument order. The total time includes profile checks, creating the parent and children, generation and collecting the replies. It excludes starting the server. Check `finish` for `length` before using an answer. The default worker profile allows up to 64 output tokens per child. Use `--isolated --max-tokens 24` for a shorter budget or [the Q4 profile](#longer-answers-with-q4) for up to 512.
 
 The client uses DeepSeek. The two `worker-` model aliases in the profile also accept text-only chat requests with a fixed first system message, `Answer briefly.`. These aliases omit OpenCode 1.18.35's automatically appended model, directory, platform and date block before tokenization. A different system format or extra system instructions fail closed. Ramo preserves all user and assistant messages, including any paths or code you type. The ordinary and team profiles keep their original system prompts.
 
@@ -74,6 +74,41 @@ python3 integrations/opencode/parallel.py --isolated --mixed-q4 --max-tokens 24 
 ```
 
 This changes the model for those child sessions only. To inspect placement directly, use `agents.py --model deepseek-v2-lite-chat-mixed-q4 --json` with the same prompts. In the batch response, `routed_q4` is true only on an actual compressed run. `weight_read_bytes` is the task's share of logical weight requests, including OS cache hits. `weight_wait_ms` is elapsed time blocked on those reads. Two jobs may wait on the same read. Do not add their wait times. Optional counters can be absent or zero.
+
+### Longer answers with Q4
+
+Use `--isolated --q4` to run a task with the same compressed DeepSeek routed experts on each eligible worker. Each worker needs the verified base checkpoint and the [8.38 GiB Q4 file](../../linux-vulkan/README.md#optional-q4-routed-experts). Ramo can place all tasks on one machine. If no Q4 worker is eligible, the request fails. The temporary profile leaves your usual OpenCode settings unchanged.
+
+On the Mac, set `RAMO_TEST_DEEPSEEK` to the directory containing the DeepSeek model shards. Use Python 3.13 and the build tools from [the Mac setup](../../GUIDE.md#build-on-a-mac). The following creates an additional private file while preserving the original checkpoint. Skip conversion if you already have the verified file.
+
+```sh
+export RAMO_DEEPSEEK_Q4_DIR="$HOME/.ramo-deepseek-q4"
+sh macOS/pack-q4.sh dist
+python3.13 -IB linux-vulkan/verify-agent.py --checkpoint "$RAMO_TEST_DEEPSEEK" \
+  --pack-q4 dist/ramo-pack-q4
+```
+
+Set `RAMO_DEEPSEEK_Q4_DIR` in the environment of the Ramo process on each computer before startup. Ramo checks the approved local files in the background. The Vulkan worker uses idle time between requests to prepare weights for the first four layers. It does not predict the contents of a prompt or fetch a model. Each new task starts with empty attention history.
+
+When the Mac has one slot or has already measured its two-slot throughput, Ramo sends one overflow job to a new two-slot Linux worker first. Once both machines have timings, it estimates how long the group will take. A slow peer can stay idle. If the Mac loses its second slot, Ramo keeps the jobs that would also have stayed local with a single slot. Timings expire after 15 minutes. Each job still needs live capacity and trust.
+
+The parallel client uses a temporary OpenCode profile. See [the long workload comparison](LAN_BENCHMARK.md#compare-longer-q4-replies) to use temporary Ramo agents as well.
+
+| Parallel client option | Mac | Linux worker | Reply tokens per child |
+| --- | --- | --- | --- |
+| Default | BF16 | BF16 | 1–64, default 64 |
+| `--mixed-q4` | BF16 | Q4 experts | 1–64, default 64 |
+| `--q4` | Q4 experts | Q4 experts | 1–512, default 128 |
+
+```sh
+python3 integrations/opencode/parallel.py --isolated --q4 --max-tokens 256 \
+  "Implement a Python function to merge closed intervals. Add three tests." \
+  "Implement a Python function to find gaps in a sequence. Add three tests."
+```
+
+The `worker-deepseek-v2-lite-chat-q4` profile uses the fixed instruction `Complete the task in full.` and a 1,024-token context. The input limit stays at 448 formatted tokens. The reply limit is a ceiling. Check each child's `completion_tokens` and `finish`. A `length` finish can leave code incomplete. Review generated code before use. The provider timeout for this profile is 30 minutes.
+
+The direct client accepts `agents.py --q4 --max-tokens 256 --json` with the same prompts. That command sends a batch directly to Ramo and checks `routed_q4` on every result. Use `parallel.py` to measure the full OpenCode session.
 
 ## Ask for one combined answer
 
@@ -113,7 +148,7 @@ Send JSON to `POST http://127.0.0.1:19427/v1/agents` from a local non-browser cl
 }
 ```
 
-- Send 1–8 tasks with unique IDs matching `[A-Za-z0-9_-]{1,32}`. Each prompt must fit both 4096 UTF-8 bytes and 448 formatted tokens. Set `max_tokens` to 1–64. The request body limit is 64 KiB.
+- Send 1–8 tasks with unique IDs matching `[A-Za-z0-9_-]{1,32}`. Each prompt must fit both 4096 UTF-8 bytes and 448 formatted tokens. Set `max_tokens` to 1–512 for `deepseek-v2-lite-chat-q4` or 1–64 for the other models. The request body limit is 64 KiB.
 - The response contains `results` in input order. Each result includes `id`, `model`, `worker`, `text`, `prompt_tokens`, `completion_tokens`, `wait_ms`, `run_ms` and `attempts`. The `slots` field gives the selected limit on the final attempt. The `parallel` flag records actual overlap with another task on that same computer. Two different computers working at once can both report `false`. A solo measurement includes `calibration: true`.
 - Up to 16 outstanding tasks share the queue. Ramo may join or wait for a busy computer when recent measurements predict at least a 15% saving over an idle alternative, including any wait. A setup failure can move a task to another eligible worker. Once the prompt starts, Ramo does not replay it. A failed task cancels the batch without returning partial results.
 - For HTTP 400, check input sizes and IDs. For 429, let the queue drain. For 503, check model readiness, active sharing sessions and memory. For 422, check access and cluster membership before resubmitting.

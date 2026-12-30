@@ -123,7 +123,11 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 }
 
 func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte, skip uint16, provider *session, mode byte) (*modelUse, error) {
-	if mode != 0 && (a.vulkan == "" || provider == nil || !provider.vulkan || first != 0 || skip != 0 || mode != batchBF16 && mode != batchQ4) {
+	if mode == localQ4 {
+		if provider != nil || a.vulkan != "" || m != largeModels[vulkanModelCode] || first != 0 || end != m.layers {
+			return nil, errWorkload
+		}
+	} else if mode != 0 && (a.vulkan == "" || provider == nil || !provider.vulkan || first != 0 || skip != 0 || mode != batchBF16 && mode != batchQ4 && mode != batchQ4Long) {
 		return nil, errWorkload
 	}
 	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && end != m.layers && skip != 0 {
@@ -167,7 +171,7 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 			command = "--agent-model"
 			if mode == batchBF16 {
 				command = "--agent-batch"
-			} else if mode == batchQ4 {
+			} else if mode == batchQ4 || mode == batchQ4Long {
 				command = "--agent-batch-q4"
 			}
 		}
@@ -177,7 +181,11 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 		pressureOK = func() bool { return !hardware.Pressure() }
 		footprintOf = func(child *os.Process) uint64 { return uint64(max(0, workerRSS(child))) }
 	} else {
-		cmd = exec.CommandContext(process, a.expert, "--large-stage")
+		command := "--large-stage"
+		if mode == localQ4 {
+			command = "--large-stage-q4"
+		}
+		cmd = exec.CommandContext(process, a.expert, command)
 		cmd.Dir, cmd.Env = "/", []string{}
 	}
 	for _, asset := range (modelShape{id: m.id}).asset().Files {
@@ -192,7 +200,7 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 		defer f.Close()
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
-	if mode == batchQ4 {
+	if mode == batchQ4 || mode == batchQ4Long || mode == localQ4 {
 		a.mu.Lock()
 		store := a.q4
 		a.mu.Unlock()
@@ -213,7 +221,7 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
 	reserve := wholeReserveMiB(a.hardware.TotalMiB)
-	if ctx.Err() != nil || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
+	if ctx.Err() != nil || !pressureOK() || mode != localQ4 && hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
 		stop()
 		return nil, errWholeCapacity
 	}
@@ -230,12 +238,19 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 		files = append(files, info)
 	}
 	if idle := a.takeIdle(key, files); idle != nil {
+		if free := hardware.AvailableMiB(); mode == localQ4 && free < reserve+largeBudgetMiB && !fitsLocalQ4(free, reserve, idle.modelProcess) {
+			idle.close()
+			return nil, errWholeCapacity
+		}
 		if use := idle.resume(ctx, skip); use != nil {
 			return use, nil
 		}
 		if ctx.Err() != nil || !a.catalog.allowed(m.id) || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve {
 			return nil, errWholeCapacity
 		}
+	}
+	if mode == localQ4 && hardware.AvailableMiB() < reserve+largeBudgetMiB {
+		return nil, errWholeCapacity
 	}
 	var release func()
 	if vulkan {
@@ -275,7 +290,11 @@ func (a *agent) openLargeMode(ctx context.Context, m largeModel, first, end byte
 			}
 		}
 	}()
-	init := binary.LittleEndian.AppendUint16([]byte{m.code, first, end}, largeContext)
+	capacity := uint16(largeContext)
+	if mode == batchQ4Long || mode == localQ4 {
+		capacity = longContext
+	}
+	init := binary.LittleEndian.AppendUint16([]byte{m.code, first, end}, capacity)
 	if skip > 0 {
 		init = binary.LittleEndian.AppendUint16(init, skip)
 	}

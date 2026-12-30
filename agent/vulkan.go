@@ -157,14 +157,18 @@ func (s *session) validVulkanOperation(body []byte) bool {
 	return false
 }
 
+func (a *agent) routedEnabledLocked() bool {
+	if a.vulkan != "" {
+		return a.vulkanReadyLocked()
+	}
+	return a.caller == "desktop" && validExpertHelper(a.expert) && a.catalog.allowed(largeModels[vulkanModelCode].id)
+}
+
 // Verify once in the background when the operator opts in to both the
 // local conversion and DeepSeek. A missing or invalid file never blocks
 // BF16 inference and cannot trigger repeated verification from the network.
 func (a *agent) prepareRoutedLocked() {
-	if a.vulkan == "" {
-		return
-	}
-	if !a.vulkanReadyLocked() {
+	if !a.routedEnabledLocked() {
 		if a.q4Cancel != nil {
 			a.q4Cancel()
 		}
@@ -182,11 +186,21 @@ func (a *agent) prepareRoutedLocked() {
 		defer stop()
 		// Check the optional packed shader independently. A BF16-only driver
 		// must stay eligible for the original model and skip the file scan.
-		release, err := a.claimVulkan(ctx)
-		ready := false
-		if err == nil {
-			ready = probeVulkan(ctx, a.vulkan, true)
-			release()
+		ready := a.vulkan == ""
+		if !ready {
+			if release, err := a.claimVulkan(ctx); err == nil {
+				ready = probeVulkan(ctx, a.vulkan, true)
+				release()
+			}
+		}
+		// On an opted-in host, check existing files before a first task arrives.
+		// Keep the derived weights last so their pages are most recently used.
+		if ready {
+			for _, slot := range a.catalog.view() {
+				if slot.ID == largeModels[vulkanModelCode].id && slot.Enabled && slot.FilesPresent && slot.State == "idle" {
+					_, _ = a.catalog.verifyInstalled(ctx, slot.ID, true)
+				}
+			}
 		}
 		if ready {
 			f, err := store.OpenRoutedQ4(ctx)
@@ -201,7 +215,7 @@ func (a *agent) prepareRoutedLocked() {
 			return
 		}
 		a.q4Loading, a.q4Cancel = nil, nil
-		if ready && ctx.Err() == nil && a.vulkanReadyLocked() {
+		if ready && ctx.Err() == nil && a.routedEnabledLocked() {
 			a.q4 = store
 			a.changed()
 		}

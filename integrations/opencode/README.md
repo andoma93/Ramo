@@ -4,6 +4,8 @@ The default **ramo** profile answers short questions on one or two Apple silicon
 
 The [Ramo Agents source preview](AGENT_TASKS.md) adds [parallel OpenCode child sessions](AGENT_TASKS.md#run-independent-opencode-subagents), **ramo-team** for two perspectives on one question and a batch client for separate tasks. **A selected worker can read the entire prompt**, including conversation history or explicitly shared file contents. Use these modes only with a cluster you trust with that text. The default profile remains **ramo**.
 
+For code tasks with longer replies, the [isolated DeepSeek Q4 profile](AGENT_TASKS.md#longer-answers-with-q4) supports up to 512 reply tokens per child. It requires a source build and verified Q4 experts.
+
 ## Connect
 
 1. Ramo 0.39.0 supports the default profile. For a cluster, install Ramo on both computers and set up mutual trust. In **Cluster models** enable and prepare the same model on each Mac. On Linux use **Settings → DeepSeek V2 Lite · AMD GPU**. Select a [cluster](../../RESOURCES.md#create-a-cluster) on the requesting Mac. Ramo can run locally or select one eligible member with at least 2 GiB of capacity. See [automatic routing](../../CLUSTER_MODELS.md#automatic-routing).

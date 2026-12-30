@@ -651,13 +651,16 @@ func main() {
 	}
 	a.catalog = newDesktopCache(a.me, a.changed, runtime.GOOS == "linux")
 	a.cluster = loadClusters(a.me)
-	a.initVulkan(path)
 	a.sdkEnabled = a.sdkAllowed()
 	a.diagnosticsEnabled = a.diagnosticsAllowed()
 	a.remoteUpdateCapable = runtime.GOOS == "darwin"
 	a.remoteUpdatesEnabled = a.remoteUpdatesAllowed()
 	a.expert = bundledExpert(path)
 	a.openCodeEnabled = a.openCodeAllowed()
+	a.initVulkan(path)
+	if a.expert != "" && a.vulkan == "" {
+		a.prepareRoutedLocked()
+	}
 	a.runDesktop(os.Stdin, os.Stdout)
 }
 

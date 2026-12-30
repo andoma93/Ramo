@@ -45,6 +45,11 @@ void reply(int channel, uint32_t token, bool init = false) {
     std::memcpy(body.data()+1, &token, 4);
     writeFrame(channel, body);
 }
+bool pendingInput(int timeout) {
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    // HUP, invalid descriptors and errors also end warm-up.
+    return poll(&input, 1, timeout) != 0;
+}
 
 std::unique_ptr<ramo::Device> testedDevice(bool checkPacked) {
 #ifdef RAMO_SOFTWARE_TEST
@@ -93,7 +98,8 @@ void run(int first, bool batch = false, bool packed = false) {
     require(readExact(&n, 4) && (n == 5 || n == 7) && readExact(config.data(), n));
     const int limit = config[3] + 256*config[4];
     int skip = config[5] + 256*config[6];
-    require(config[0] == 4 && config[1] == first && config[2] == 27 && limit == 512 &&
+    require(config[0] == 4 && config[1] == first && config[2] == 27 &&
+            ramo::validStageCapacity(batch, packed, limit) &&
             (n == 5 || (!batch && skip > 0 && skip < 448)));
     // Validate inherited descriptors before the Vulkan loader opens anything.
     auto planes = ramo::checkpoint();
@@ -115,10 +121,13 @@ void run(int first, bool batch = false, bool packed = false) {
     auto gpu = testedDevice(packed);
     ramo::Stream weights(*gpu, std::move(planes), first);
     if (batch) {
-        ramo::BatchPipe pipe(weights);
+        ramo::BatchPipe pipe(weights, limit);
         ramo::BatchPipe<ramo::Stream>::Request frame;
         reply(channel, 0, true);
-        while (readExact(&n, 4)) {
+        for (;;) {
+            if (pipe.canWarm())
+                weights.warmIdle(0, []{ return pendingInput(0); }, []{ return pendingInput(1); });
+            if (!readExact(&n, 4)) break;
             require(n == frame.size() && readExact(frame.data(), n));
             writeFrame(channel, pipe.step(frame));
         }
@@ -130,11 +139,7 @@ void run(int first, bool batch = false, bool packed = false) {
     int position = 0;
     for (;;) {
         if (first == 23 && position < skip + 64) {
-            weights.warmIdle(23, []{
-                pollfd input{STDIN_FILENO, POLLIN, 0};
-                // HUP, invalid descriptors and errors also end warm-up.
-                return poll(&input, 1, 0) != 0;
-            });
+            weights.warmIdle(23, []{ return pendingInput(0); });
         }
         if (!readExact(&n, 4)) break;
         if (first == 0 && n == 3) {

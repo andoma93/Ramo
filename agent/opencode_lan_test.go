@@ -17,7 +17,7 @@ import (
 type lanWorkerBackend struct{ *openCodeBridge }
 
 func (b lanWorkerBackend) start(ctx context.Context, model, prompt string, j *openCodeJob) (func(), int, string) {
-	if model != workerPrefix+largeModels[vulkanModelCode].id && model != workerPrefix+mixedDeepSeek {
+	if model != workerPrefix+largeModels[vulkanModelCode].id && model != workerPrefix+mixedDeepSeek && model != workerPrefix+q4DeepSeek {
 		return nil, 404, "Choose the DeepSeek worker."
 	}
 	start := time.Now()
@@ -52,7 +52,7 @@ func runOpenCodeLAN(t *testing.T, ctx context.Context, bridge *openCodeBridge, g
 		if _, err := fmt.Fscan(os.Stdin, &command); err != nil || command == "STOP" {
 			return
 		}
-		if command != "LOCAL" && command != "CLUSTER" || ctx.Err() != nil {
+		if command != "LOCAL" && (command != "CLUSTER" || group == "") || ctx.Err() != nil {
 			t.Fatal("invalid command or expired test")
 		}
 		a.mu.Lock()
@@ -64,7 +64,11 @@ func runOpenCodeLAN(t *testing.T, ctx context.Context, bridge *openCodeBridge, g
 		if command == "CLUSTER" {
 			a.cluster.ActiveID = group
 		}
-		pair := a.metalPairForLocked(largeModels[vulkanModelCode], false)
+		var mode byte
+		if a.q4 != nil {
+			mode = localQ4
+		}
+		pair := a.metalPairModeLocked(largeModels[vulkanModelCode], false, mode)
 		a.mu.Unlock()
 		fmt.Printf("MODE %s pair=%t available=%d\n", command, pair, hardware.AvailableMiB())
 	}

@@ -124,10 +124,14 @@ struct Stream::Impl {
     std::map<std::string, Vec> norms;
     std::map<std::string, std::future<Data>> pending;
     std::set<std::string> active;
+    // The set protects live projections during eviction. Keep router order
+    // separately so each grouped result still belongs to the right expert.
+    std::vector<std::string> ordered;
+    bool expectDown = false;
     std::deque<std::string> ahead;
     std::deque<Warm> warm;
     size_t footprint = 0;
-    int warmFirst = 0;
+    int warmFirst = -1;
     Readers readers;
     StreamStats counters;
     std::chrono::steady_clock::duration readWait{};
@@ -159,7 +163,9 @@ struct Stream::Impl {
         return data;
     }
 
-    void makeRoom(size_t bytes, size_t limit) {
+    // A replacement of exactly the same size can overwrite the victim's
+    // GPU slot. Shrinking the budget (bytes == 0) always releases storage.
+    int makeRoom(size_t bytes, size_t limit) {
         require(bytes <= limit);
         // Each reuse protects a projection for half a cache scan. Cap and
         // age credits so an old hot set cannot crowd out a changing prompt.
@@ -168,9 +174,16 @@ struct Stream::Impl {
             // Keep the head, shared experts, attention and the current six
             // routed experts. Evict old routed projections before new ones.
             auto victim = resident.end();
+            uint64_t best = 0;
             for (auto it = resident.begin(); it != resident.end(); ++it) {
-                if (!it->second.routed || active.contains(it->first)) continue;
-                if (victim == resident.end() || priority(it->second) < priority(victim->second)) victim = it;
+                if (!it->second.routed) continue;
+                auto rank = priority(it->second);
+                // Checking long names on every cached matrix can dominate
+                // the selection. Compare only potential victims by name.
+                if (victim != resident.end() && rank >= best) continue;
+                if (active.contains(it->first)) continue;
+                victim = it;
+                best = rank;
             }
             // The full model's dense projections and head alone use 2,101.5
             // MiB. On smaller budgets stream those too, after routed misses.
@@ -181,11 +194,15 @@ struct Stream::Impl {
                 }
             }
             require(victim != resident.end());
-            gpu.drop(victim->second.id);
+            int id = victim->second.id;
+            bool recycle = bytes == victim->second.bytes && used <= limit;
             used -= victim->second.bytes;
             resident.erase(victim);
             ++counters.evictions;
+            if (recycle) return id;
+            gpu.drop(id);
         }
+        return 0;
     }
 
     auto warming(const std::string& name) {
@@ -197,11 +214,17 @@ struct Stream::Impl {
         require(data.size() * sizeof(uint16_t) == p.uploadBytes(nativeQ4));
         const size_t bytes = p.residentBytes(nativeQ4);
         require(serial < std::numeric_limits<int>::max());
-        int id = ++serial;
-        if (nativeQ4 && p.packed) gpu.uploadQ4(id, data.data(), data.size());
-        else gpu.upload(id, data.data(), data.size());
-        bool routed = name.find(".experts.") != std::string::npos;
-        resident.emplace(name, Slot{id, bytes, speculative ? 0 : ++clock, 0, routed});
+        int id = speculative ? 0 : makeRoom(bytes, gpu.budget());
+        if (!id) id = ++serial;
+        try {
+            if (nativeQ4 && p.packed) gpu.uploadQ4(id, data.data(), data.size());
+            else gpu.upload(id, data.data(), data.size());
+            bool routed = name.find(".experts.") != std::string::npos;
+            resident.emplace(name, Slot{id, bytes, speculative ? 0 : ++clock, 0, routed});
+        } catch (...) {
+            gpu.drop(id);
+            throw;
+        }
         used += bytes;
         ++counters.uploads;
         if (speculative) ++counters.warmUploads;
@@ -217,11 +240,12 @@ struct Stream::Impl {
             ++counters.hits;
             return slot->second.id;
         }
-        makeRoom(p.residentBytes(nativeQ4), gpu.budget());
         // A prompt can arrive while a reader is still in flight. Consume
         // that exact read instead of dispatching it twice.
         if (auto it = warming(name); it != warm.end()) {
-            auto data = wait([&]{ return it->data.get(); });
+            const bool ready = it->data.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            auto data = ready ? it->data.get() : wait([&]{ return it->data.get(); });
+            if (!ready) counters.warmStallBytes += p.readBytes();
             warm.erase(it);
             return upload(name, data, false);
         }
@@ -233,6 +257,23 @@ struct Stream::Impl {
 
     void plan(int first) {
         warmFirst = first;
+        if (first == 0) {
+            // Both slots always need these early projections. Queue in
+            // execution order. No token IDs, routed experts or 400 MiB head.
+            for (int layer = 0; layer < 4; ++layer) {
+                auto prefix = "model.layers." + std::to_string(layer) + ".";
+                auto add = [&](const std::string& path) {
+                    auto name = prefix + path + ".weight";
+                    if (planes.contains(name)) ahead.push_back(std::move(name));
+                };
+                for (auto part : {"kv_a_proj_with_mqa", "kv_b_proj", "q_proj", "o_proj"})
+                    add(std::string("self_attn.") + part);
+                if (layer) add("mlp.gate");
+                for (auto part : {"gate_proj", "up_proj", "down_proj"})
+                    add(std::string(layer ? "mlp.shared_experts." : "mlp.") + part);
+            }
+            return;
+        }
         std::deque<std::string> routed;
         // Only the approved stage. Never read an embedding or upstream
         // layer speculatively, even if its descriptor is present.
@@ -252,11 +293,12 @@ struct Stream::Impl {
         ahead.insert(ahead.end(), routed.begin(), routed.end());
     }
 
-    void idle(int first, const std::function<bool()>& ready) {
-        require(pending.empty() && (!warmFirst || warmFirst == first));
+    void idle(int first, const std::function<bool()>& ready, const std::function<bool()>& waitInput) {
+        require(pending.empty() && (warmFirst == -1 || warmFirst == first));
+        if (first == 0 && warmFirst == 0 && ahead.empty() && warm.empty()) return;
         active.clear();
         if (ready()) return;
-        if (!warmFirst) plan(first);
+        if (warmFirst == -1) plan(first);
         while (!ready()) {
             auto limit = gpu.budget();
             makeRoom(0, limit);
@@ -273,13 +315,23 @@ struct Stream::Impl {
                 if (!warm.empty() && (warm.front().name == "lm_head.weight" || name == "lm_head.weight"))
                     break;
                 auto p = planes.at(name);
+                if (first == 0) {
+                    // Skip speculative reads on a full cache. Keep at most
+                    // one large layer-zero matrix or three small ones.
+                    if (used > limit || p.residentBytes(nativeQ4) > limit - used) break;
+                    if (!warm.empty() && (p.bytes() > 16 * MiB ||
+                        planes.at(warm.front().name).bytes() > 16 * MiB)) break;
+                }
                 warm.push_back({name, readers.submit(p, nativeQ4)});
                 counters.readBytes += p.readBytes();
                 ahead.pop_front();
             }
             if (warm.empty()) return;
             auto& w = warm.front();
-            if (w.data.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) continue;
+            if (w.data.wait_for(std::chrono::milliseconds(waitInput ? 0 : 1)) != std::future_status::ready) {
+                if (waitInput && waitInput()) return;
+                continue;
+            }
             if (ready()) return;
             auto data = w.data.get();
             // No speculative upload may displace a useful weight. Shrink
@@ -303,9 +355,13 @@ StreamStats Stream::stats() const {
 void Stream::resetSequence() {
     // All routed reads must have been consumed by the previous forward pass.
     auto& s = *impl;
-    require(s.firstLayer == 0 && s.pending.empty() && s.warm.empty());
+    // Outstanding deterministic reads contain only verified weights and
+    // survive slot changes just like resident projections.
+    require(s.firstLayer == 0 && s.pending.empty());
     s.gpu.clearActivations();
     s.active.clear();
+    s.ordered.clear();
+    s.expectDown = false;
     s.groups = 0;
     s.clock = 1;
     for (auto& [name, slot] : s.resident) {
@@ -318,9 +374,10 @@ void Stream::resetSequence() {
     s.counters.peakBytes = s.used;
 }
 
-void Stream::warmIdle(int firstLayer, const std::function<bool()>& inputReady) {
-    require(firstLayer == 23 && impl->firstLayer == 23);
-    impl->idle(firstLayer, inputReady);
+void Stream::warmIdle(int firstLayer, const std::function<bool()>& inputReady,
+                      const std::function<bool()>& waitForInput) {
+    require(firstLayer == impl->firstLayer);
+    impl->idle(firstLayer, inputReady, waitForInput);
 }
 
 Vec Stream::embedding(uint32_t token) {
@@ -357,9 +414,38 @@ Vec Stream::linear(const std::string& name, int rows, const Vec& x) {
     return impl->gpu.matvec(impl->bind(name, p), rows, p.cols, x);
 }
 
+bool Stream::groupedQ4() const {
+    return impl->ordered.size() == 18;
+}
+
+Vec Stream::projectQ4(RoutedPass pass, const Vec& x) {
+    auto& s = *impl;
+    const auto [count, rows, cols, inputs] = routedShape(pass);
+    require(groupedQ4() && x.size() == size_t(inputs) &&
+            pass == (s.expectDown ? RoutedPass::Down : RoutedPass::GateUp));
+    s.makeRoom(0, s.gpu.budget());
+    std::array<int, 12> slots{};
+    int n = 0;
+    for (size_t i = 0; i < s.ordered.size(); ++i) {
+        // prepare() stores the gate, up and down projections of each expert.
+        if ((i % 3 == 2) != s.expectDown) continue;
+        const auto& name = s.ordered[i];
+        require(s.active.contains(name));
+        slots[n++] = s.bind(name, s.plane(name, rows, cols));
+    }
+    require(n == count);
+    auto result = s.gpu.projectQ4(pass, std::span(slots).first(n), x);
+    if (s.expectDown) s.ordered.clear();
+    s.expectDown = !s.expectDown;
+    return result;
+}
+
 void Stream::prepare(int layer, const std::vector<int>& ids) {
     require(impl->pending.empty() && layer > 0 && layer >= impl->firstLayer && layer <= 26 && ids.size() == 6);
     impl->active.clear();
+    impl->ordered.clear();
+    impl->expectDown = false;
+    const bool group = impl->firstLayer == 0 && impl->nativeQ4 && impl->gpu.supportsGroupedQ4();
     std::vector<std::pair<std::string, Plane>> requests;
     for (int id : ids) {
         require(id >= 0 && id < 64);
@@ -369,6 +455,7 @@ void Stream::prepare(int layer, const std::vector<int>& ids) {
             require(impl->active.insert(name).second);
             bool down = part[0] == 'd';
             auto p = impl->plane(name, down ? 2048 : 1408, down ? 1408 : 2048);
+            if (group && p.packed) impl->ordered.push_back(name);
             if (!impl->resident.contains(name) && impl->warming(name) == impl->warm.end())
                 requests.emplace_back(name, p);
         }

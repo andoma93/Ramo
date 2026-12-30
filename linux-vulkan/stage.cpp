@@ -33,13 +33,19 @@ void roundRow(Vec& x, int length) {
     for (float& value : x) value = bf16(value);
 }
 
-template<int count>
-float dot(const float* a, const float* b) {
+// Both projections and the rotated key are already rounded to BF16.
+// Store their high words so a longer context uses the same host budget.
+uint16_t highWord(float value) { return uint16_t(std::bit_cast<uint32_t>(value) >> 16); }
+float expand(uint16_t word) { return std::bit_cast<float>(uint32_t(word) << 16); }
+float expand(float value) { return value; }
+
+template<int count, class Right>
+float dot(const float* a, const Right* b) {
     // Independent partial sums keep long attention rows vectorizable.
     static_assert(count % 8 == 0);
     float lanes[8]{};
     for (int i = 0; i < count; i += 8) {
-        for (int j = 0; j < 8; ++j) lanes[j] += a[i+j] * b[i+j];
+        for (int j = 0; j < 8; ++j) lanes[j] += a[i+j] * expand(b[i+j]);
     }
     return std::accumulate(lanes, lanes + 8, 0.f);
 }
@@ -79,9 +85,10 @@ struct Rotation {
 };
 
 struct KV {
-    std::array<float, rotary> rotated;
-    std::array<float, width> keys, values;
+    std::array<uint16_t, rotary> rotated;
+    std::array<uint16_t, width> keys, values;
 };
+static_assert(sizeof(KV) * 2 * layers * 1024 <= 439 * 1024 * 1024);
 } // namespace
 
 struct Stage::Impl {
@@ -98,7 +105,8 @@ struct Stage::Impl {
 
     Impl(Weights& w, int firstLayer, int limit, int skipped)
         : weights(w), first(firstLayer), capacity(limit), skip(skipped) {
-        check(first >= 0 && first < layers && capacity >= 1 && capacity <= 512 &&
+        check(first >= 0 && first < layers && capacity >= 1 &&
+              (capacity <= 512 || (first == 0 && capacity == 1024)) &&
               skip >= 0 && skip < capacity);
         for (int i = first; i < layers; ++i) history[i].reserve(capacity);
     }
@@ -142,13 +150,14 @@ struct Stage::Impl {
         auto& cache = history[layer];
         auto& row = cache.emplace_back();
         auto a = linear(base + "kv_a_proj_with_mqa", latent + rotary, x);
-        std::copy_n(a.data() + latent, rotary, row.rotated.data());
-        rotation.apply(row.rotated.data());
+        rotation.apply(a.data() + latent);
+        std::transform(a.begin() + latent, a.end(), row.rotated.begin(), highWord);
         a.resize(latent);
         auto b = linear(base + "kv_b_proj", 2*width, norm(std::move(a), base + "kv_a_layernorm"));
         for (int h = 0; h < heads; ++h) {
-            std::copy_n(b.data() + 2*h*head, head, row.keys.data() + h*head);
-            std::copy_n(b.data() + (2*h+1)*head, head, row.values.data() + h*head);
+            auto* key = b.data() + 2*h*head;
+            std::transform(key, key + head, row.keys.data() + h*head, highWord);
+            std::transform(key + head, key + 2*head, row.values.data() + h*head, highWord);
         }
         // Earlier prompt positions only need the last layer's keys and values.
         if (cacheOnly) return {};
@@ -171,21 +180,37 @@ struct Stage::Impl {
             auto* output = attended.data() + h*head;
             for (size_t t = 0; t < cache.size(); ++t) {
                 const auto* values = cache[t].values.data() + h*head;
-                for (int j = 0; j < head; ++j) output[j] += scores[t] * values[j];
+                for (int j = 0; j < head; ++j) output[j] += scores[t] * expand(values[j]);
             }
         }
         roundRow(attended, width);
         return linear(base + "o_proj", width, attended);
     }
 
+    static float activate(float gate, float up) {
+        float sigmoid = bf16(1.f / (1.f + std::exp(-gate)));
+        return bf16(bf16(gate * sigmoid) * up);
+    }
+
     Vec glu(const Vec& x, const std::string& base, int size) {
         auto gate = linear(base + "gate_proj", size, x);
         auto up = linear(base + "up_proj", size, x);
-        for (int i = 0; i < size; ++i) {
-            float sigmoid = bf16(1.f / (1.f + std::exp(-gate[i])));
-            gate[i] = bf16(bf16(gate[i] * sigmoid) * up[i]);
-        }
+        for (int i = 0; i < size; ++i) gate[i] = activate(gate[i], up[i]);
         return linear(base + "down_proj", width, gate);
+    }
+
+    Vec groupedExperts(const Vec& x) {
+        auto pairs = weights.projectQ4(RoutedPass::GateUp, x);
+        roundRow(pairs, 2 * top * inner);
+        Vec activated(top * inner);
+        for (int e = 0; e < top; ++e) {
+            const auto* gate = pairs.data() + 2 * e * inner;
+            for (int i = 0; i < inner; ++i)
+                activated[e * inner + i] = activate(gate[i], gate[i + inner]);
+        }
+        auto projected = weights.projectQ4(RoutedPass::Down, activated);
+        roundRow(projected, top * width);
+        return projected;
     }
 
     Vec mixture(const Vec& x, int layer, const std::string& base) {
@@ -202,10 +227,18 @@ struct Stage::Impl {
         weights.prepare(layer, ids);
         auto shared = glu(x, base + "shared_experts.", 2*inner);
         Vec mixed(width);
-        for (const int id : ids) {
-            auto out = glu(x, base + "experts." + std::to_string(id) + ".", inner);
-            // DeepSeek V2 Lite preserves the original top-six probabilities.
+        // Preserve the router's accumulation order and every BF16 boundary.
+        auto accumulate = [&](int id, const float* out) {
             for (int i = 0; i < width; ++i) mixed[i] = bf16(mixed[i] + bf16(out[i] * p[id]));
+        };
+        if (weights.groupedQ4()) {
+            auto outputs = groupedExperts(x);
+            for (int e = 0; e < top; ++e) accumulate(ids[e], outputs.data() + e * width);
+        } else {
+            for (const int id : ids) {
+                auto out = glu(x, base + "experts." + std::to_string(id) + ".", inner);
+                accumulate(id, out.data());
+            }
         }
         for (int i = 0; i < width; ++i) mixed[i] = bf16(mixed[i] + shared[i]);
         return mixed;

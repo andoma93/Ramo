@@ -38,6 +38,12 @@ if [ "${RAMO_TEST_PREFILL:-0}" = 1 ]; then
         -L"$stage/mlx/lib" -lmlx -Wl,-rpath,@executable_path/mlx/lib -o "$stage/test-prefill"
     "$stage/test-prefill"
 fi
+if [ "${RAMO_TEST_DEEPSEEK_Q4:-0}" = 1 ]; then
+    xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -arch arm64 \
+        -mmacosx-version-min=15.0 -isystem "$stage/mlx/include" macOS/Tests/DeepSeekQ4Tests.cpp \
+        -L"$stage/mlx/lib" -lmlx -Wl,-rpath,@executable_path/mlx/lib -o "$stage/test-q4"
+    "$stage/test-q4"
+fi
 
 helper="$app/Contents/Helpers/RamoExpert.app"
 contents="$helper/Contents"

@@ -146,6 +146,9 @@ func (b *openCodeBridge) models() ([]string, bool) {
 	for _, m := range largeModels {
 		if a.catalog.allowed(m.id) {
 			ids = append(ids, m.id, agentPrefix+m.id, workerPrefix+m.id)
+			if m.code == vulkanModelCode && (a.q4 != nil || slices.ContainsFunc(a.targetsLocked(m.code, reserved), func(r clusterRoute) bool { return r.longQ4 && r.Ready&(1<<m.code) != 0 })) {
+				ids = append(ids, workerPrefix+q4DeepSeek)
+			}
 			if m.code == vulkanModelCode && slices.ContainsFunc(a.targetsLocked(m.code, reserved), func(r clusterRoute) bool { return r.q4 && r.Ready&(1<<m.code) != 0 }) {
 				ids = append(ids, workerPrefix+mixedDeepSeek)
 			}

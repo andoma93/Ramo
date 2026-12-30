@@ -40,9 +40,13 @@ The full-model helper groups up to eight prompt positions whose predictions are 
 
 The development worker supports two independent slots in `--agent-batch` (BF16) and `--agent-batch-q4` (mixed precision). These modes need matching source builds on both computers. Each slot has a separate prompt buffer, position and attention history. A new task can replace a finished one while the other continues. Both slots visit the same layer before advancing to the next, reusing resident projections when possible. The helper processes up to eight prompt rows in total per step. A slot that's ready to decode can advance while its neighbor is still processing the prompt.
 
-The requester controls stop tokens and refills over the authenticated session. A step takes one round trip with up to two active tokens. Measure network latency as well as the GPU's throughput. The same 448-token input and 64-token output limits apply per sequence. The two attention histories together reserve up to 439 MiB of the 2 GiB host budget. Device weights share the existing 5 GiB ceiling. Each slot reset clears its own attention and buffered rows, and clears shared activation scratch space. Both slots reset before the helper can be reused on a new grant.
+The requester controls stop tokens and refills over the authenticated session. A step takes one round trip with up to two active tokens. Measure network latency as well as the GPU's throughput. Each slot accepts up to 448 prompt tokens. The original profiles allow 64 output tokens. The extended Q4 profile allows up to 512 output tokens with a compatible requester and provider.
 
-The private supervisor pipe uses little-endian integers and a uint32 payload length. The initialization payload is `04 00 1b 00 02` in hex, with a one-byte success response of `01`. Each subsequent request holds two six-byte records in slot order.
+After initialization and between active frames, the Linux worker uses idle time to stage the dense projections both slots need in the first four layers. It checks for incoming frames before scheduling reads and again before each upload. A pending frame can use a read already in flight. The worker skips speculative reads of embeddings, routed experts and the 400 MiB output head. It stops warming when the supervisor parks the worker. Step counters exclude idle reads that finished before demand. When a frame waits for an unfinished prefetch, its counters include the projection's bytes once and only the foreground wait time.
+
+The worker stores the existing BF16-rounded keys and values in 16 bits and expands them to FP32 during attention. Both histories together reserve up to 220 MiB for the original context or 439 MiB for the extended context within the same 2 GiB host budget. Device weights share the existing 5 GiB ceiling. Each slot reset clears its own attention and buffered rows, and clears shared activation scratch space. Both slots reset before the helper can be reused on a new grant.
+
+The private supervisor pipe uses little-endian integers and a uint32 payload length. The initialization payload is `04 00 1b 00 02` in hex for 512 positions or `04 00 1b 00 04` for 1024 positions. Only `--agent-batch-q4` accepts the larger context. The success response is one byte, `01`. Each subsequent request holds two six-byte records in slot order.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -53,7 +57,11 @@ Each 25-byte response contains `01`, two uint32 predictions in slot order, uint6
 
 ### Optional Q4 routed experts
 
-The experimental OpenCode model `worker-deepseek-v2-lite-chat-mixed-q4` allows the Linux provider to use a locally converted copy of the routed experts. The Mac uses the original BF16 model. Precision can change predictions. Use the BF16 model for comparisons that require the original weights.
+The experimental OpenCode model `worker-deepseek-v2-lite-chat-mixed-q4` uses locally converted routed experts on Linux and the original BF16 weights on the Mac. The extended `worker-deepseek-v2-lite-chat-q4` profile uses the same Q4 format on both computers. Compare the cluster with the Mac running the same profile to isolate the benefit of distribution. Precision can change predictions. Use the BF16 model for comparisons that require the original weights.
+
+The full Q4 worker batches the six selected experts' gate and up projections in one Vulkan submission. The CPU applies the activation, then a second submission handles all six down projections. Separate regions of the existing buffers keep the results independent. Each block needs two waits for these products instead of eighteen. The order of the experts and the rounding steps are unchanged. Weight transfers still have their own waits. See the [RX 580 comparison](../integrations/opencode/LAN_BENCHMARK.md#grouped-projections-on-the-rx-580).
+
+When a new projection evicts one of the same size and format, the worker can upload it to the existing Vulkan buffer and reuse its descriptor. The entire previous projection is overwritten after pending GPU operations finish. When the live budget shrinks, the worker frees allocations until its cache fits.
 
 Only the routed expert projections use four-bit codes. Each 32-value group stores 16 bytes of codes and a BF16 base and scale, 20 bytes in total instead of 64. The Vulkan worker keeps this representation from disk through the PCIe transfer and in GPU memory. Each projection miss requires 68.75% fewer bytes to read and upload. A packed projection reserves 1.75 MiB of GPU memory after alignment, down from 5.5 MiB.
 

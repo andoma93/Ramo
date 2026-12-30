@@ -2,10 +2,12 @@
 
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <algorithm>
 #include <fcntl.h>
 #include <span>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <tuple>
 
 namespace {
 // Pin the exact safetensors JSON, including tensor names, shapes, types and
@@ -49,10 +51,40 @@ std::string digest(NSData* data) {
     }
     return hex;
 }
+
+// FD 7 is the verified, headerless Linux Q4 conversion. The pinned BF16
+// headers define the projection order, even where a layer spans two shards.
+void useRoutedQ4(std::map<std::string, Plane>& planes) {
+    constexpr int fd = 7;
+    constexpr std::size_t perMatrix = 1408 * 2048 / 32 * 20;
+    constexpr std::size_t count = 26 * 64 * 3;
+    struct stat st{};
+    verify(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == off_t(count * perMatrix));
+    verify((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    std::vector<Plane*> routed;
+    for (auto& [name, plane] : planes) {
+        if (name.find(".mlp.experts.") == std::string::npos) continue;
+        verify(!plane.packed && plane.shape.size() == 2 && plane.bytes == 1408 * 2048 * 2);
+        routed.push_back(&plane);
+    }
+    verify(routed.size() == count);
+    std::sort(routed.begin(), routed.end(), [](const Plane* a, const Plane* b) {
+        return std::tie(a->fd, a->offset) < std::tie(b->fd, b->offset);
+    });
+    std::uint64_t offset = 0;
+    for (auto* p : routed) {
+        p->fd = fd;
+        p->offset = offset;
+        p->bytes = perMatrix;
+        p->packed = true;
+        p->shape[1] = p->shape[1] / 32 * 5;
+        offset += perMatrix;
+    }
+}
 } // namespace
 
-std::map<std::string, Plane> largeCheckpoint(std::uint8_t model) {
-    verify(model == 3 || model == 4);
+std::map<std::string, Plane> largeCheckpoint(std::uint8_t model, bool routedQ4) {
+    verify((model == 3 && !routedQ4) || model == 4);
     std::span<const Shard> shards = model == 3 ? std::span<const Shard>(qwen8)
                                                : std::span<const Shard>(deepseek);
     std::map<std::string, Plane> tensors;
@@ -90,5 +122,6 @@ std::map<std::string, Plane> largeCheckpoint(std::uint8_t model) {
         ++fd;
     }
     verify(tensors.size() == (model == 3 ? 1351 : 5291));
+    if (routedQ4) useRoutedQ4(tensors);
     return tensors;
 }

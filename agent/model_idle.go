@@ -59,7 +59,7 @@ func (p *modelProcess) close() {
 func (p *modelProcess) reset(skip uint16) bool {
 	timer := time.AfterFunc(2*time.Second, p.cancel)
 	request, size := binary.LittleEndian.AppendUint16([]byte{0x52}, skip), 1
-	if p.key.mode != 0 {
+	if p.key.mode != 0 && p.key.mode != localQ4 {
 		request, size = batchFrame(), stepReply
 		binary.LittleEndian.PutUint16(request, 0)
 		binary.LittleEndian.PutUint16(request[6:], 0)
@@ -146,6 +146,19 @@ func (a *agent) fitsWarmStagesLocked(m largeModel, available int, footprint func
 	return available >= needed
 }
 
+// Only a local full-model Q4 process can reclaim its own measured
+// allocation. A new process always requires the full budget up front.
+func fitsLocalQ4(available, reserve int, p *modelProcess) bool {
+	if p == nil || p.process == nil || p.key.mode != localQ4 || p.key.pin != "" || available < reserve || p.key.model != largeModels[vulkanModelCode] || p.key.first != 0 || p.key.end != p.key.model.layers {
+		return false
+	}
+	return fitsQ4Reuse(available, reserve, wholeFootprint(p.process))
+}
+
+func fitsQ4Reuse(available, reserve int, used uint64) bool {
+	return available >= reserve && used > 0 && used <= largeBudgetMiB*MiB && available+int(used/MiB) >= reserve+largeBudgetMiB
+}
+
 func (a *agent) checkIdleLocked(available int) {
 	warmPair := false
 	minimum := wholeReserveMiB(a.hardware.TotalMiB) + 2*largeBudgetMiB
@@ -153,7 +166,7 @@ func (a *agent) checkIdleLocked(available int) {
 		m := a.idle[0].key.model
 		warmPair = a.fitsWarmStagesLocked(m, available, wholeFootprint) ||
 			a.team != nil && a.team.metal[a.idle[0].modelProcess] && a.team.metal[a.idle[1].modelProcess] &&
-				available+a.residentAgentMiBLocked(m, available, wholeFootprint) >= minimum
+				available+a.residentModeMiBLocked(m, a.idle[0].key.mode, available, wholeFootprint) >= minimum
 	}
 	for _, idle := range slices.Clone(a.idle) {
 		key := idle.key
@@ -164,7 +177,8 @@ func (a *agent) checkIdleLocked(available int) {
 		default:
 		}
 		if !time.Now().Before(idle.expires) || !a.catalog.readyForReuse(key.model.id) ||
-			!warmPair && available < wholeReserveMiB(a.hardware.TotalMiB)+len(a.idle)*largeBudgetMiB ||
+			!warmPair && available < wholeReserveMiB(a.hardware.TotalMiB)+len(a.idle)*largeBudgetMiB &&
+				!(len(a.idle) == 1 && fitsLocalQ4(available, wholeReserveMiB(a.hardware.TotalMiB), idle.modelProcess)) ||
 			key.pin != "" && (!a.offer || !a.trustsLocked(key.pin)) ||
 			key.pin == "" && (!a.browse || !a.settingsReadyLocked()) {
 			a.evictLocked(idle)
@@ -213,9 +227,10 @@ func (idle *idleModel) resume(ctx context.Context, skip uint16) *modelUse {
 }
 
 func (a *agent) canParkLocked(s *session, u *modelUse) bool {
+	available, reserve := hardware.AvailableMiB(), wholeReserveMiB(a.hardware.TotalMiB)
 	if u.ctx.Err() != nil || a.caller != "desktop" || !a.catalog.readyForReuse(u.key.model.id) ||
 		a.remoteRestartReadyLocked() || a.pressureSamples != 0 || hardware.Pressure() ||
-		hardware.AvailableMiB() < wholeReserveMiB(a.hardware.TotalMiB)+largeBudgetMiB {
+		available < reserve+largeBudgetMiB && !(s == nil && fitsLocalQ4(available, reserve, u.modelProcess)) {
 		return false
 	}
 	if s == nil {

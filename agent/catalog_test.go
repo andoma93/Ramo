@@ -441,3 +441,75 @@ func TestCatalogSDKRevalidatesBeforeReturningLocalPath(t *testing.T) {
 		t.Fatal("SDK reused a stale path")
 	}
 }
+
+type overlappingVerification struct {
+	entered chan chan string
+}
+
+func (f overlappingVerification) Prepare(ctx context.Context, id string, download bool, _ func(int64, int64)) (string, error) {
+	if download {
+		return "", errWorkload
+	}
+	done := make(chan string, 1)
+	select {
+	case f.entered <- done:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	select {
+	case path := <-done:
+		return path, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+func (f overlappingVerification) Remove(string) error { return errWorkload }
+
+func TestOverlappingLocalVerification(t *testing.T) {
+	for _, test := range []string{"same", "moved", "revoked", "cancelled"} {
+		t.Run(test, func(t *testing.T) {
+			a, _ := catalogDesktop(t, policyOwner(t))
+			c := a.catalog
+			m := largeModels[vulkanModelCode]
+			if !c.change(catalogToggle(a.me, m.id, true)) {
+				t.Fatal("cannot enable model")
+			}
+			store := overlappingVerification{make(chan chan string, 2)}
+			c.store = store
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			check := func() (<-chan error, chan string) {
+				out := make(chan error, 1)
+				go func() { _, err := c.verifyInstalled(ctx, m.id, true); out <- err }()
+				select {
+				case gate := <-store.entered:
+					return out, gate
+				case <-ctx.Done():
+					t.Fatal("verification did not start")
+					return nil, nil
+				}
+			}
+			first, start := check()
+			second, finish := check()
+			start <- "verified"
+			if err := <-first; err != nil {
+				t.Fatal(err)
+			}
+			path := "verified"
+			switch test {
+			case "moved":
+				path = "other"
+			case "revoked":
+				if !c.change(catalogToggle(a.me, m.id, false)) {
+					t.Fatal("could not revoke")
+				}
+			case "cancelled":
+				stop()
+			}
+			finish <- path
+			if err := <-second; (err == nil) != (test == "same") {
+				t.Fatal("wrong verification result", err)
+			}
+		})
+	}
+}

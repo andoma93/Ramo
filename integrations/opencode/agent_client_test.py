@@ -41,6 +41,10 @@ class ClientTests(unittest.TestCase):
     def test_invalid_cli_never_connects(self):
         for args in [[], [" "], ["--review"], ["--review", "one", "two"], ["a"] * 9, ["é" * 2049],
                      ["one", "--max-tokens", "0"], ["one", "--max-tokens", "65"],
+                     ["one", "--q4", "--max-tokens", "513"], ["one", "--q4", "--max-tokens", "0"],
+                     ["one", "--model", agents.MIXED_MODEL, "--max-tokens", "128"],
+                     ["one", "--model", agents.MODELS[1], "--max-tokens", "128"],
+                     ["one", "--model", agents.MIXED_MODEL, "--q4"],
                      ["one", "--model", "unknown"], ["one", "--share", "file.txt"]]:
             with self.subTest(args=args[:1]), patch.object(agents, "submit") as submit, \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -91,6 +95,27 @@ class ClientTests(unittest.TestCase):
             response.read.return_value = json.dumps({"results": [receipt]}).encode()
             with self.assertRaises(ValueError):
                 agents.submit(jobs)
+
+    def test_require_compressed_experts_for_long_replies(self):
+        jobs, _ = self.invoke("--q4", "One")
+        self.assertEqual(jobs, [dict(id="task-1", model="deepseek-v2-lite-chat-q4", max_tokens=128, prompt="One")])
+        for cap in (1, 128, 256, 512):
+            with self.subTest(cap=cap):
+                jobs, _ = self.invoke("--q4", "--max-tokens", str(cap), "One")
+                explicit, _ = self.invoke("--model", agents.Q4_MODEL, "--max-tokens", str(cap), "One")
+                self.assertEqual(jobs, explicit)
+                self.assertEqual(jobs[0]["max_tokens"], cap)
+                expected = dict(answer(jobs[0]), routed_q4=True, prompt_tokens=448, completion_tokens=cap)
+                with patch.object(agents.http.client, "HTTPConnection") as ctor:
+                    response = ctor.return_value.getresponse.return_value
+                    response.status = 200
+                    response.read.return_value = json.dumps({"results": [expected]}).encode()
+                    self.assertEqual(agents.submit(jobs)["results"], [expected])
+                    for invalid in [answer(jobs[0]), dict(expected, routed_q4=False), dict(expected, prompt_tokens=449),
+                                    dict(expected, completion_tokens=cap + 1), dict(expected, completion_tokens=0)]:
+                        response.read.return_value = json.dumps({"results": [invalid]}).encode()
+                        with self.assertRaises(ValueError):
+                            agents.submit(jobs)
 
     def test_parallel_indicator_uses_observed_overlap(self):
         jobs, _ = self.invoke("One", "Two")

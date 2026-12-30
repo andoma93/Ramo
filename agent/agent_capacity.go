@@ -42,10 +42,14 @@ func (a *agent) trackAgent(p *modelProcess) {
 // Only an existing local full-model worker can offset its own allocation.
 // Keep room for one complete helper above the host reserve at all times.
 func (a *agent) residentAgentMiBLocked(m largeModel, available int, read func(*os.Process) uint64) int {
+	return a.residentModeMiBLocked(m, 0, available, read)
+}
+
+func (a *agent) residentModeMiBLocked(m largeModel, mode byte, available int, read func(*os.Process) uint64) int {
 	if m.code == 0 || a.team == nil || available < wholeReserveMiB(a.hardware.TotalMiB)+largeBudgetMiB {
 		return 0
 	}
-	want := modelKey{model: m, end: m.layers, helper: a.expert}
+	want := modelKey{mode: mode, model: m, end: m.layers, helper: a.expert}
 	credit, workers := 0, 0
 	for p := range a.team.metal {
 		if p.key != want || p.process == nil {
@@ -74,6 +78,10 @@ func (a *agent) metalPairLocked(incoming bool) bool {
 // Fixed sharing limits govern incoming work only. Local inference still
 // respects host headroom and the selected risk level.
 func (a *agent) metalPairForLocked(m largeModel, incoming bool) bool {
+	return a.metalPairModeLocked(m, incoming, 0)
+}
+
+func (a *agent) metalPairModeLocked(m largeModel, incoming bool, mode byte) bool {
 	if a.cluster == nil || a.cluster.invalid || a.vulkan != "" || !validExpertHelper(a.expert) || a.pressureSamples > 0 {
 		return false
 	}
@@ -85,7 +93,7 @@ func (a *agent) metalPairForLocked(m largeModel, incoming bool) bool {
 	}
 	available := hardware.AvailableMiB()
 	if !incoming {
-		available += a.residentAgentMiBLocked(m, available, wholeFootprint)
+		available += a.residentModeMiBLocked(m, mode, available, wholeFootprint)
 	}
 	return fitsMetalPair(a.hardware.TotalMiB, available, metalWorkingSetMiB(),
 		percent, limit, !wholeNormalPressure())
@@ -109,7 +117,7 @@ func (b *agentBatch) acquireLocal(m largeModel, worker dispatch.Worker) error {
 	if a.team.local >= 2 {
 		return dispatch.ErrUnavailable
 	}
-	if a.team.local > 0 && (worker.Slots < 2 || !a.metalPairForLocked(m, false)) {
+	if a.team.local > 0 && (worker.Slots < 2 || !a.metalPairModeLocked(m, false, localAgentMode(worker.Model))) {
 		return dispatch.ErrSerial
 	}
 	a.team.local++

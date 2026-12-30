@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -19,6 +20,10 @@ constexpr size_t MiB = 1u << 20;
 constexpr size_t chunkBytes = 64 * MiB;
 constexpr size_t stagingBytes = 16 * MiB;
 constexpr int maxRows = 102400, maxColumns = 16384;
+struct DispatchShape {
+    uint32_t pairs, rows, first, q4, inputPair;
+};
+static_assert(sizeof(DispatchShape) == 5 * sizeof(uint32_t));
 // At 1.75 MiB reserved per packed expert projection a 5 GiB cache can
 // hold up to 2,925 of them, in addition to smaller router buffers.
 constexpr uint32_t maxChunks = 3072;
@@ -215,7 +220,7 @@ struct Context {
         dpi.poolSizeCount = 1;
         dpi.pPoolSizes = &slots;
         check(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptors));
-        VkPushConstantRange shape{VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * sizeof(uint32_t)};
+        VkPushConstantRange shape{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DispatchShape)};
         auto pl = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &layout;
@@ -443,6 +448,15 @@ public:
 
     void uploadStorage(int slot, const uint16_t* data, size_t count, bool packed) {
         require(slot >= 0 && data && count && !(count % 2) && count <= capacity / 2, "Invalid weight buffer");
+        // All previous dispatches and transfers have completed. Expert
+        // projections have identical storage lengths even when transposed.
+        // Overwrite their whole buffer, keeping its allocation and binding.
+        auto it = matrices.find(slot);
+        if (it != matrices.end() && it->second.length == count * 2 &&
+            it->second.packed == packed && it->second.chunks.size() == 1 && used <= budget()) {
+            transfer(*it->second.chunks.front(), data);
+            return;
+        }
         drop(slot);
         Matrix matrix;
         matrix.length = count * 2;
@@ -465,32 +479,41 @@ public:
         chunks += active.chunks.size();
     }
 
-    Vec matvec(int slot, int rows, int cols, const Vec& x) override {
-        require(rows > 0 && rows <= maxRows && cols > 0 && cols <= maxColumns &&
-                cols % 2 == 0 && x.size() == size_t(cols), "Unsupported matrix dimensions");
+private:
+    const Matrix& matrixFor(int slot, int rows, int cols) const {
         const auto it = matrices.find(slot);
         require(it != matrices.end(), "Invalid weight slot");
-        const bool packed = it->second.packed;
-        require(!packed || cols % 32 == 0, "Incomplete packed row");
-        const size_t rowBytes = packed ? size_t(cols / 32) * 20 : size_t(cols) * 2;
-        require(it->second.length == rows * rowBytes &&
-                (it->second.length <= chunkBytes || chunkBytes % rowBytes == 0), "Invalid weight slot or shape");
+        const auto& matrix = it->second;
+        require(!matrix.packed || cols % 32 == 0, "Incomplete packed row");
+        const size_t rowBytes = matrix.packed ? size_t(cols / 32) * 20 : size_t(cols) * 2;
+        require(matrix.length == rows * rowBytes &&
+                (matrix.length <= chunkBytes || chunkBytes % rowBytes == 0), "Invalid weight slot or shape");
+        return matrix;
+    }
+
+    void beginProducts(const Vec& x) {
         require(std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); }),
                 "Invalid input activation");
         std::memcpy(input.mapped, x.data(), x.size() * sizeof(float));
         context.begin();
+        vkCmdBindPipeline(context.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context.pipeline);
+    }
+
+    void recordProduct(const Matrix& matrix, int rows, int cols, uint32_t first, uint32_t inputPair) {
+        const size_t rowBytes = matrix.length / rows;
         auto cmd = context.cmd;
         auto layout = context.pipelineLayout;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context.pipeline);
-        uint32_t first = 0;
-        for (const auto& part : it->second.chunks) {
+        for (const auto& part : matrix.chunks) {
             uint32_t count = uint32_t(part->bytes / rowBytes);
-            uint32_t shape[4]{uint32_t(cols / 2), count, first, uint32_t(packed)};
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shape), shape);
+            DispatchShape shape{uint32_t(cols / 2), count, first, uint32_t(matrix.packed), inputPair};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shape), &shape);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &part->set, 0, nullptr);
             vkCmdDispatch(cmd, std::min(count, 4096u), (count + 4095) / 4096, 1);
             first += count;
         }
+    }
+
+    Vec finishProducts(int rows) {
         context.complete(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         Vec result(rows);
@@ -498,6 +521,39 @@ public:
         require(std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }),
                 "Invalid output activation");
         return result;
+    }
+
+public:
+    Vec matvec(int slot, int rows, int cols, const Vec& x) override {
+        require(rows > 0 && rows <= maxRows && cols > 0 && cols <= maxColumns &&
+                cols % 2 == 0 && x.size() == size_t(cols), "Unsupported matrix dimensions");
+        const Matrix& matrix = matrixFor(slot, rows, cols);
+        beginProducts(x);
+        recordProduct(matrix, rows, cols, 0, 0);
+        return finishProducts(rows);
+    }
+
+    bool supportsGroupedQ4() const override { return true; }
+
+    Vec projectQ4(RoutedPass pass, std::span<const int> slots, const Vec& x) override {
+        require(pass == RoutedPass::GateUp || pass == RoutedPass::Down, "Invalid expert pass");
+        const auto [count, rows, cols, inputs] = routedShape(pass);
+        std::array<const Matrix*, 12> group{};
+        require(slots.size() == size_t(count) && slots.size() <= group.size() &&
+                x.size() == size_t(inputs) && inputs <= maxColumns && rows * count <= maxRows,
+                "Invalid expert group dimensions");
+        // Resolve every slot before touching the mapped input or command buffer.
+        for (int i = 0; i < count; ++i) {
+            group[i] = &matrixFor(slots[i], rows, cols);
+            require(group[i]->packed, "Expected packed expert matrix");
+        }
+        beginProducts(x);
+        for (int i = 0; i < count; ++i) {
+            // All writes are disjoint. The existing fence covers this entire group.
+            uint32_t inputPair = pass == RoutedPass::Down ? uint32_t(i * cols / 2) : 0;
+            recordProduct(*group[i], rows, cols, uint32_t(i * rows), inputPair);
+        }
+        return finishProducts(rows * count);
     }
 };
 } // namespace

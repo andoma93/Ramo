@@ -10,7 +10,7 @@ layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer Matrix { uint weights[]; };
 layout(binding = 1, std430) readonly buffer Input { vec2 x[]; };
 layout(binding = 2, std430) writeonly buffer Output { float y[]; };
-layout(push_constant) uniform Shape { uint pairs; uint rows; uint first; uint q4; };
+layout(push_constant) uniform Shape { uint pairs; uint rows; uint first; uint q4; uint inputPair; };
 #ifndef WAVE64
 shared float partial[64];
 #endif
@@ -44,7 +44,7 @@ void main() {
     float sum = 0.0;
     for (uint j = lane; j < pairs; j += 64) {
         vec2 w = pairAt(row * pairs + j);
-        vec2 v = x[j];
+        vec2 v = x[inputPair + j];
         sum = fma(w.x, v.x, sum);
         sum = fma(w.y, v.y, sum);
     }

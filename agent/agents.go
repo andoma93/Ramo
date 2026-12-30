@@ -74,7 +74,7 @@ var errInput = errors.New("invalid or oversized task")
 var errAgent = errors.New("agent generation stopped")
 
 func agentModel(id string) largeModel {
-	if id == mixedDeepSeek {
+	if id == mixedDeepSeek || id == q4DeepSeek {
 		return largeModels[vulkanModelCode]
 	}
 	for _, m := range largeModels {
@@ -94,7 +94,7 @@ func parseTasks(raw []byte) ([]agentTask, error) {
 	}
 	seen := map[string]bool{}
 	for _, task := range request.Tasks {
-		if !taskID.MatchString(task.ID) || seen[task.ID] || agentModel(task.Model).code == 0 || len(task.Prompt) > 4096 || strings.TrimSpace(task.Prompt) == "" || task.MaxTokens < 1 || task.MaxTokens > maxAnswer {
+		if !taskID.MatchString(task.ID) || seen[task.ID] || agentModel(task.Model).code == 0 || len(task.Prompt) > 4096 || strings.TrimSpace(task.Prompt) == "" || task.MaxTokens < 1 || task.MaxTokens > answerBudget(task.Model) {
 			return nil, errInput
 		}
 		seen[task.ID] = true
@@ -224,9 +224,9 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 		return nil
 	}
 	var choices []dispatch.Worker
-	if a.localModelLocked(t.m.id) && a.pressureSamples == 0 {
+	if a.localModelLocked(t.m.id) && a.pressureSamples == 0 && (t.Model != q4DeepSeek || a.q4 != nil) {
 		slots := 1
-		if a.metalPairForLocked(t.m, false) {
+		if a.metalPairModeLocked(t.m, false, localAgentMode(t.Model)) {
 			slots = 2
 		}
 		choices = append(choices, dispatch.Worker{ID: "local", Model: t.Model, Slots: slots, TrackStart: true})
@@ -237,7 +237,7 @@ func (b *agentBatch) workers(t preparedTask) []dispatch.Worker {
 	for _, r := range a.targetsLocked(t.m.code, a.team.reserved) {
 		if r.agents && r.Ready&(1<<t.m.code) != 0 {
 			w := dispatch.Worker{ID: r.pin, Model: t.Model, Setup: r.latency, Slots: 1, Group: b.id, TrackStart: true}
-			if t.Model == mixedDeepSeek && !r.q4 {
+			if t.Model == mixedDeepSeek && !r.q4 || t.Model == q4DeepSeek && !r.longQ4 {
 				continue
 			}
 			if r.continuous && t.m.code == vulkanModelCode {
@@ -301,6 +301,7 @@ type taskPreference struct {
 	worker string
 	until  time.Time
 	queued chan struct{}
+	serial bool
 }
 
 func (p *taskPreference) registered() {
@@ -320,9 +321,21 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 		live := b.workers(t)
 		if pref.worker != "" && time.Now().Before(pref.until) {
 			for _, w := range live {
-				if w.ID == pref.worker && (w.ID != "local" && !w.Continuous || a.team.queue.PairStillFits(w, request)) {
-					return []dispatch.Worker{w}
+				if w.ID != pref.worker {
+					continue
 				}
+				if pref.serial {
+					// A plan that fit one local slot remains viable if a
+					// second slot opens. The queue checks live capacity at
+					// every admission. Dropping this preference can give a
+					// slow peer an extra task just as the Mac gets faster.
+					if w.ID != "local" && !w.Continuous {
+						break
+					}
+				} else if (w.ID == "local" || w.Continuous) && !a.team.queue.PairStillFits(w, request) {
+					break
+				}
+				return []dispatch.Worker{w}
 			}
 		}
 		pref.worker = ""
@@ -337,7 +350,9 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 				return empty, err
 			}
 			defer b.releaseLocal()
-			e, err := a.openLarge(ctx, t.m, 0, t.m.layers, uint16(len(t.input.ids)-1), nil)
+			mode := localAgentMode(t.Model)
+			result.RoutedQ4 = mode == localQ4
+			e, err := a.openLargeMode(ctx, t.m, 0, t.m.layers, uint16(len(t.input.ids)-1), nil, mode)
 			if err != nil {
 				if w.Slots == 2 {
 					return empty, dispatch.ErrSerial
@@ -371,7 +386,7 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 			dispatch.RecordReads(ctx, reply.reads[0], reply.reads[1])
 			result.ReadBytes = reply.reads[0].Bytes + reply.reads[1].Bytes
 			result.ReadWaitMS = (reply.reads[0].Wait + reply.reads[1].Wait).Milliseconds()
-			result.RoutedQ4 = t.Model == mixedDeepSeek
+			result.RoutedQ4 = t.Model == mixedDeepSeek || t.Model == q4DeepSeek
 		}
 		if reply.pairedTotal > 0 {
 			sample.Setup = elapsed - reply.pairedTotal
@@ -395,14 +410,15 @@ func (b *agentBatch) runOn(ctx context.Context, t preparedTask, pref taskPrefere
 
 func unpackAgent(t preparedTask, data []byte, elapsed time.Duration, result *agentResult) (dispatch.Sample, error) {
 	var sample dispatch.Sample
-	if len(data) != agentReplySize || data[0] != 1 || data[1] == 0 || int(data[1]) > t.MaxTokens || data[1] > maxAnswer {
+	count := answerCount(data)
+	if count < 1 || count > t.MaxTokens || count > answerBudget(t.Model) || (len(data) == longReplySize && t.Model != q4DeepSeek) {
 		return sample, errProtocol
 	}
 	first, total := time.Duration(binary.BigEndian.Uint64(data[2:])), time.Duration(binary.BigEndian.Uint64(data[10:]))
 	if first <= 0 || total < first || total > elapsed {
 		return sample, errProtocol
 	}
-	ids := make([]uint32, int(data[1]))
+	ids := make([]uint32, count)
 	for i := range ids {
 		id := binary.LittleEndian.Uint32(data[18+i*4:])
 		codec := t.input.codec
@@ -451,7 +467,9 @@ func (b *agentBatch) launchPrepared(jobs []preparedTask, launch func(int, taskPr
 		var pref taskPreference
 		if len(plan.Order) > 0 {
 			i = plan.Order[pos]
-			pref = taskPreference{plan.Workers[i], plan.Until, make(chan struct{})}
+			worker := plan.Workers[i]
+			serial := worker == "local" && plan.FitsSingleLocal(i) || worker != "local" && plan.SerialPeer
+			pref = taskPreference{worker, plan.Until, make(chan struct{}), serial}
 		}
 		launch(i, pref)
 		// Match the planned FIFO order. Only wait for

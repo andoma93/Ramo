@@ -17,7 +17,7 @@ const agentPrefix = "team-"
 func agentProblem(err error) (int, string) {
 	switch {
 	case errors.Is(err, errInput):
-		return 400, "Provide 1 to 8 distinct text tasks. Each formatted prompt must fit in 448 tokens and each reply in 1 to 64 tokens."
+		return 400, "Provide 1 to 8 distinct text tasks. Each formatted prompt must fit in 448 tokens and each reply in 1 to 64 tokens (up to 512 for the Q4 profile)."
 	case errors.Is(err, dispatch.ErrFull):
 		return 429, "The agent queue is full. Try again later."
 	case errors.Is(err, dispatch.ErrUnavailable):

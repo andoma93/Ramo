@@ -23,11 +23,12 @@ class TestDevice : public Device {
 public:
     std::map<int, uint16_t> slots;
     size_t maxSlots = 18;
-    int clears = 0;
+    int clears = 0, replacements = 0;
     void clearActivations() override { ++clears; }
     std::string name() const override { return "test"; }
     size_t budget() const override { return maxSlots * matrix; }
     void upload(int id, const uint16_t *data, size_t count) override {
+        replacements += slots.erase(id);
         check(slots.size() < maxSlots && count*2 == matrix && data[count-1] == data[0]);
         slots.emplace(id, data[0]);
     }
@@ -51,7 +52,22 @@ public:
         const auto* bytes = reinterpret_cast<const uint8_t*>(data);
         auto code = bytes[4] & 15;
         check(code == bytes[packedBytes-1] >> 4 && (code == 0 || code == 15));
+        replacements += slots.erase(id);
         slots.emplace(id, code == 15 ? 0x3f80 : 0);
+    }
+};
+
+struct GroupedDevice : NativeDevice {
+    int launches = 0;
+    bool supportsGroupedQ4() const override { return true; }
+    Vec projectQ4(RoutedPass pass, std::span<const int> ids, const Vec& x) override {
+        const auto [count, rows, cols, inputs] = routedShape(pass);
+        check(ids.size() == size_t(count) && x.size() == size_t(inputs));
+        check(cols == (pass == RoutedPass::GateUp ? 2048 : 1408));
+        ++launches;
+        Vec y;
+        for (int id : ids) y.insert(y.end(), rows, float(slots.at(id)));
+        return y;
     }
 };
 
@@ -147,6 +163,7 @@ void packedStream() {
         check(s.stats().hits == 1 && s.stats().readBytes == 0);
         check(s.linear(last, 2048, Vec(1408))[0] == 0);
         check(s.stats().evictions == 1 && s.stats().peakBytes == d.budget());
+        check(d.replacements == 1);
         check(s.stats().readBytes == packedBytes && d.slots.size() == 18);
     };
     TestDevice fallback;
@@ -154,6 +171,36 @@ void packedStream() {
     NativeDevice direct;
     verify(direct);
     check(direct.slots.empty() && direct.packedUploads == 19);
+    {
+        GroupedDevice grouped;
+        Stream s(grouped, planes, 0);
+        auto gate = RoutedPass::GateUp, down = RoutedPass::Down;
+        check(!s.groupedQ4());
+        for (int round = 0; round < 2; ++round) {
+            s.prepare(1, {2, 5, 0, 4, 1, 3});
+            check(s.groupedQ4());
+            reject([&]{ s.projectQ4(down, Vec(6 * 1408)); });
+            reject([&]{ s.projectQ4(gate, Vec(2047)); });
+            auto pairs = s.projectQ4(gate, Vec(2048));
+            // The marker is the gate of expert zero, third in router order.
+            check(pairs.size() == 12 * 1408 && pairs[4 * 1408] == 0x3f80 && pairs[5 * 1408] == 0);
+            reject([&]{ s.projectQ4(gate, Vec(2048)); });
+            check(s.projectQ4(down, Vec(6 * 1408)) == Vec(6 * 2048));
+            check(!s.groupedQ4());
+            reject([&]{ s.projectQ4(down, Vec(6 * 1408)); });
+        }
+        check(grouped.launches == 4 && grouped.packedUploads == 18);
+        check(s.stats().hits == 18 && s.stats().readBytes == 18 * packedBytes);
+        s.prepare(1, {0, 1, 2, 3, 4, 5});
+        s.projectQ4(gate, Vec(2048));
+        // No victim is eligible when all resident matrices belong to this group.
+        --grouped.limit;
+        reject([&]{ s.projectQ4(down, Vec(6 * 1408)); });
+        check(grouped.launches == 5 && s.stats().evictions == 0);
+        ++grouped.limit;
+        s.resetSequence();
+        check(!s.groupedQ4());
+    }
     {
         // Idle planning must account for both formats and the unused last
         // page of each routed projection, including during a budget change.
@@ -281,6 +328,36 @@ void fullModel(Planes planes, int fd) {
     }
     TestDevice d;
     reject([&]{ Stream bad(d, planes, 1); });
+    {
+        // A pending prompt or a parked helper should never trigger an
+        // eager full checkpoint read. Only known dense projections qualify.
+        auto warm = planes;
+        const auto first = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
+        const auto later = "model.layers.4.self_attn.o_proj.weight";
+        warm.emplace(first, planes.at(dense));
+        warm.emplace(later, planes.at(dense));
+        warm.emplace("lm_head.weight", planes.at(dense));
+        TestDevice gpu;
+        Stream s(gpu, warm, 0);
+        s.warmIdle(0, []{ return true; });
+        check(s.stats().readBytes == 0);
+        s.warmIdle(0, [&]{ return s.stats().readBytes != 0; });
+        check(s.stats().readBytes == matrix && s.stats().warmUploads == 0);
+        // A newly arriving slot can consume the pending read after reset.
+        s.resetSequence();
+        check(s.linear(first, 1408, Vec(2048)).at(0) == 1);
+        check(s.stats().readBytes == 0 && s.stats().uploads == 1);
+        // The reader may already have finished. A foreground stall must
+        // always have matching bytes, even after the slot reset.
+        auto stalled = s.stats().warmStallBytes;
+        check(stalled == matrix || (stalled == 0 && s.stats().readWaitMicros == 0));
+        s.warmIdle(0, []{ return false; });
+        check(s.stats().warmUploads == 1 && s.stats().readBytes == matrix);
+        check(s.linear(dense, 1408, Vec(2048)).at(0) == 1);
+        check(s.stats().warmHits == 1 && s.stats().warmStallBytes == stalled);
+        s.warmIdle(0, []{ return false; });
+        check(s.stats().readBytes == matrix && gpu.slots.size() == 2);
+    }
     {
         Stream suffix(d, planes);
         reject([&]{ suffix.embedding(0); });

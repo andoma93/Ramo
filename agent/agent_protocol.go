@@ -101,8 +101,11 @@ func (a *agent) agentReply(s *session, m largeModel, body []byte) ([]byte, error
 }
 
 func generateAgent(ctx context.Context, m largeModel, prompt []byte, limit int, allowed func() bool, step func([]byte, int) ([]byte, error)) []byte {
-	result := make([]byte, agentReplySize)
-	result[0] = 1
+	if limit < 1 || limit > longAnswer || limit > maxAnswer && m.code != vulkanModelCode {
+		return nil
+	}
+	result := newAnswer(limit)
+	count := 0
 	start := time.Now()
 	codec := largeTokenizer{code: m.code}
 	var token uint32
@@ -134,15 +137,16 @@ func generateAgent(ctx context.Context, m largeModel, prompt []byte, limit int, 
 		if codec.stop(token) {
 			break
 		}
-		if result[1] == 0 {
+		if count == 0 {
 			binary.BigEndian.PutUint64(result[2:], uint64(time.Since(start)))
 		}
-		binary.LittleEndian.PutUint32(result[18+int(result[1])*4:], token)
-		result[1]++
+		binary.LittleEndian.PutUint32(result[18+count*4:], token)
+		count++
 	}
-	if result[1] == 0 || ctx.Err() != nil || !allowed() {
+	if count == 0 || ctx.Err() != nil || !allowed() {
 		return nil
 	}
+	setAnswerCount(result, count)
 	binary.BigEndian.PutUint64(result[10:], uint64(time.Since(start)))
 	return result
 }

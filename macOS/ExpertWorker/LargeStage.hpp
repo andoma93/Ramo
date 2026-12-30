@@ -15,11 +15,12 @@ class LargeStage {
     };
     std::array<Bank, layerCount> recent{};
     int cachedLayers = 0;
+    Arrays packedScratch;
 
     static constexpr const char* quantParts[]{".weight", ".scales", ".biases"};
     static constexpr const char* projections[]{"gate_proj", "up_proj", "down_proj"};
 
-    const bool quantized;
+    const bool quantized, routedQ4;
     const int first, end, capacity, vocab, layers;
     int skipped;
     const std::map<std::string, Plane> planes;
@@ -110,7 +111,10 @@ class LargeStage {
         const int firstRouted = quantized ? first : std::max(first, 1);
         const bool cacheable = layer - firstRouted < cachedLayers;
         const bool reuse = !bank.tensors.empty();
-        auto batch = bank.tensors;
+        // A packed layer has to finish its Metal work before another layer
+        // can route. Refill one fixed staging bank across all layers.
+        auto batch = routedQ4 && !cacheable ? packedScratch : bank.tensors;
+        const bool allocated = !batch.empty();
         std::array<bool, qwen.top> hit{}, busy{};
         Tokens slots(count);
         if (reuse) {
@@ -151,7 +155,7 @@ class LargeStage {
                     require(shape.size() == 2);
                     shape.insert(shape.begin(), count);
                 }
-                if (!reuse) {
+                if (!allocated) {
                     batch.emplace_back(mx::allocator::malloc(bytes * count), shape,
                                        plane.packed ? mx::uint32 : mx::bfloat16);
                     if (cacheable) {
@@ -173,6 +177,7 @@ class LargeStage {
         }
         if (!jobs.empty()) dispatch_apply_f(jobs.size(), DISPATCH_APPLY_AUTO, jobs.data(), readSlot);
         for (const auto& job : jobs) require(job.done);
+        if (routedQ4 && !cacheable && !allocated) packedScratch = batch;
         if (cacheable && !reuse) bank.tensors = batch;
         return {std::move(batch), mx::array(slots.data(), {1, 1, count}, mx::uint32)};
     }
@@ -222,7 +227,7 @@ class LargeStage {
 
     mx::array append(std::optional<mx::array>& slot, const mx::array& update) const {
         int d = update.shape(3);
-        if (!slot) slot = mx::zeros({1, deepHeads, capacity, d}, mx::bfloat16);
+        growDeepSeekKV(slot, position, capacity, deepHeads, d, routedQ4);
         const mx::Shape endShape{1, deepHeads, position + 1, d};
         slot = mx::slice_update(*slot, update, {0, 0, position, 0}, endShape);
         return mx::slice(*slot, {0, 0, 0, 0}, endShape);
@@ -265,6 +270,7 @@ class LargeStage {
         auto scores = mx::expand_dims(mx::take_along_axis(probabilities, ids, -1), -1);
         auto [bank, slots] = selected(name, ids, layer);
         auto project = [&](const mx::array& input, int index) {
+            if (routedQ4) return deepseekQ4(input, bank[index], slots, index == 2);
             return mx::gather_mm(input, mx::matrix_transpose(bank[index]), std::nullopt, slots);
         };
         auto input = mx::reshape(hidden, {1, 1, 1, 1, width});
@@ -308,12 +314,13 @@ class LargeStage {
     }
 
 public:
-    LargeStage(Byte model, int begin, int stop, int limit, int skip)
-        : quantized(model == 3), first(begin), end(stop), capacity(limit),
+    LargeStage(Byte model, int begin, int stop, int limit, int skip, bool packed)
+        : quantized(model == 3), routedQ4(packed), first(begin), end(stop), capacity(limit),
           vocab(quantized ? vocabulary : 102400), layers(quantized ? layerCount : 27), skipped(skip),
-          planes(largeCheckpoint(model)) {
+          planes(largeCheckpoint(model, packed)) {
         require(first < end && end <= layers && (first == 0 || end == layers));
-        require(capacity >= 1 && capacity <= 512);
+        if (routedQ4) require(first == 0 && end == 27 && capacity == 1024 && skipped <= 447);
+        else require(capacity >= 1 && capacity <= 512);
         require(!skipped || (end == layers && skipped > 0 && skipped < capacity));
         if (end == layers) {
             dense("model.norm.weight");
@@ -332,7 +339,7 @@ public:
     // Keep the checkpoint, layer range, capacity and lifetime footprint
     // guard fixed. A new sequence must have room for a full reply.
     void reset(int skip) {
-        require(skip >= 0 && skip <= 447 && skip + 64 <= capacity && (skip == 0 || end == layers));
+        require(skip >= 0 && skip <= 447 && skip + (routedQ4 ? 512 : 64) <= capacity && (skip == 0 || end == layers));
         mx::synchronize();
         for (auto& state : cache) {
             for (auto* slot : {&state.keys, &state.values}) {
@@ -356,7 +363,7 @@ public:
     }
 
     Bytes advance(Input body) {
-        require(position < capacity && body.size() == requestSize());
+        require(position < capacity && (!routedQ4 || position < skipped + 512) && body.size() == requestSize());
         auto x = [&] {
             if (first) {
                 finite(body);
@@ -393,7 +400,7 @@ public:
     }
 };
 
-void runLargeStage(int channel) {
+void runLargeStage(int channel, bool routedQ4) {
     require(mx::metal::is_available());
     mx::set_default_device(mx::Device::gpu);
     mx::set_memory_limit(1536 * MiB);
@@ -418,7 +425,7 @@ void runLargeStage(int channel) {
         skip = config[5] | (int(config[6]) << 8);
         require(skip > 0);
     }
-    LargeStage stage(config[0], config[1], config[2], config[3] | (int(config[4]) << 8), skip);
+    LargeStage stage(config[0], config[1], config[2], config[3] | (int(config[4]) << 8), skip, routedQ4);
     reply({&ok, 1});
     Bytes input(stage.requestSize());
     while (readExact(header)) {

@@ -2,12 +2,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ramo {
 using Vec = std::vector<float>;
+
+// Gate and up matrices alternate in router order and share one input.
+// Down matrices use one distinct, contiguous activation per expert.
+enum class RoutedPass { GateUp, Down };
+struct RoutedShape {
+    int count, rows, cols, inputFloats;
+};
+constexpr RoutedShape routedShape(RoutedPass pass) {
+    return pass == RoutedPass::GateUp ? RoutedShape{12, 1408, 2048, 2048}
+                                      : RoutedShape{6, 2048, 1408, 6 * 1408};
+}
 
 // A single stage owns the device. Upload removes the previous contents of
 // the same slot. Resident slots must never exceed the configured budget.
@@ -20,6 +32,10 @@ public:
     virtual size_t budget() const = 0;
     virtual void upload(int slot, const uint16_t *bf16, size_t count) = 0;
     virtual bool supportsQ4() const { return false; }
+    virtual bool supportsGroupedQ4() const { return false; }
+    virtual Vec projectQ4(RoutedPass, std::span<const int>, const Vec&) {
+        throw std::runtime_error("Grouped Q4 projections unavailable");
+    }
     // Packed 20-byte blocks, with the length expressed in 16-bit words.
     virtual void uploadQ4(int, const uint16_t*, size_t) {
         throw std::runtime_error("Q4 storage unavailable");

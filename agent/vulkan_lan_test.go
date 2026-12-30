@@ -96,7 +96,7 @@ func TestWarmLANProvider(t *testing.T) {
 		t.Fatal("cannot start temporary listener")
 	}
 	defer ln.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Minute)
 	defer cancel()
 	go func() {
 		for {

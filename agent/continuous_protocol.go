@@ -8,6 +8,13 @@ import "encoding/binary"
 const (
 	continuousCapability      = "vulkan-batch-v1"
 	q4Capability              = "vulkan-batch-q4-v1"
+	longQ4Capability          = "vulkan-batch-q4-v2"
+	q4DeepSeek                = "deepseek-v2-lite-chat-q4"
+	longAnswer                = 512
+	longContext               = 1024
+	longReplySize             = 18 + 4*longAnswer
+	batchQ4Long          byte = 4
+	localQ4              byte = 5 // Local process only. Never accepted on a peer grant.
 	mixedDeepSeek             = "deepseek-v2-lite-chat-mixed-q4"
 	batchInit            byte = 9
 	batchStep            byte = 10
@@ -32,7 +39,7 @@ func (bank expertBank) planContinuous(m largeModel, body []byte) (expertBank, in
 		return bank, 0, errProtocol
 	}
 	if phase == batchInit {
-		if bank != (expertBank{}) || len(body) != largeHeader || mode != batchBF16 && mode != batchQ4 {
+		if bank != (expertBank{}) || len(body) != largeHeader || mode != batchBF16 && mode != batchQ4 && mode != batchQ4Long {
 			return bank, 0, errProtocol
 		}
 		return expertBank{largeCode: m.code, size: largeBudgetMiB * MiB, continuous: batchBudget{mode: mode}}, 1, nil
@@ -67,6 +74,9 @@ func (bank expertBank) planContinuous(m largeModel, body []byte) (expertBank, in
 			}
 			next.continuous.starts++
 			*left = skip + maxAnswer
+			if bank.continuous.mode == batchQ4Long {
+				*left = skip + longAnswer
+			}
 		}
 		if *left == 0 {
 			return bank, 0, errProtocol

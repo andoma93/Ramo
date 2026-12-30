@@ -45,7 +45,9 @@ inline Block encode(const uint16_t* src) {
 
 // Keep a portable x86-64 path. The hot loops reconstruct contiguous
 // half-blocks so AVX2 machines can process eight weights at a time.
+#if defined(__linux__) && defined(__x86_64__)
 __attribute__((target_clones("avx2", "default")))
+#endif
 inline void expand(const Block* __restrict__ blocks, size_t count, uint16_t* __restrict__ dest) {
     for (size_t j = 0; j < count; ++j) {
         const auto& b = blocks[j];

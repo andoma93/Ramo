@@ -138,6 +138,50 @@ void routing() {
     reject([&] { stage.step(Vec(2048)); });
 }
 
+struct Grouped : Fixture {
+    using Pass = ramo::RoutedPass;
+    int passes = 0;
+    bool shortGate = false, nanDown = false;
+    bool groupedQ4() const override { return true; }
+    Vec projectQ4(Pass pass, const Vec& x) override {
+        expect(shared == 1 && scheduled.size() == 1 && routed == 0);
+        if (pass == Pass::GateUp) {
+            expect(passes++ == 0 && x.size() == 2048);
+            Vec pairs(12 * 1408);
+            for (int i = 0; i < 6; ++i) {
+                pairs[2 * i * 1408] = 1.003f; // Rounds to BF16 one before SiLU.
+                pairs[(2 * i + 1) * 1408] = float(2 << i);
+            }
+            if (shortGate) pairs.pop_back();
+            return pairs;
+        }
+        expect(passes++ == 1 && x.size() == 6 * 1408);
+        Vec outputs(6 * 2048);
+        // Accumulating 512 + 1 - 512 must round the first sum to 512.
+        const float delta[] = {32768, 64, -32768, 64, 64, 256};
+        for (int i = 0; i < 6; ++i) {
+            expect(x[i * 1408] == 1.4609375f * (1 << i));
+            outputs[i * 2048 + 4] = delta[i];
+        }
+        if (nanDown) outputs.back() = std::numeric_limits<float>::quiet_NaN();
+        return outputs;
+    }
+};
+
+void groupedRouting() {
+    Grouped grouped;
+    Stage stage(grouped, 26, 1, 0);
+    // The existing fixture checks the final values, including the shared branch.
+    expect(stage.step(Vec(2048, 1.f)) == 42 && grouped.passes == 2);
+    for (bool shortGate : {false, true}) {
+        Grouped broken;
+        broken.shortGate = shortGate;
+        broken.nanDown = !shortGate;
+        Stage bad(broken, 26, 1, 0);
+        reject([&]{ bad.step(Vec(2048, 1.f)); });
+    }
+}
+
 void fullModel() {
     Fixture weights;
     Stage model(weights, 0, 2, 1);
@@ -225,7 +269,8 @@ void promptBlocks() {
 }
 
 struct BatchFixture : Fixture {
-    struct Stats { uint64_t readBytes = 0, readWaitMicros = 0; } io;
+    struct Stats { uint64_t readBytes = 0, warmStallBytes = 0, readWaitMicros = 0; } io;
+    bool pendingPrefetch = false;
     Stats stats() const { return io; }
     Vec contexts;
     BatchFixture() { mode = Mode::Attention; }
@@ -234,6 +279,11 @@ struct BatchFixture : Fixture {
         io = {};
     }
     Vec embedding(uint32_t token) {
+        if (pendingPrefetch) {
+            io.warmStallBytes += 8192;
+            io.readWaitMicros += 11;
+            pendingPrefetch = false;
+        }
         io.readBytes += 4096;
         io.readWaitMicros += 7;
         Vec row(2048);
@@ -250,6 +300,7 @@ void batch() {
     BatchFixture weights;
     using Pipe = ramo::BatchPipe<BatchFixture>;
     Pipe pipe(weights);
+    expect(pipe.canWarm());
     constexpr uint16_t carry = UINT16_MAX;
     constexpr uint32_t none = UINT32_MAX;
     auto step = [&](uint16_t skip0, uint32_t token0, uint16_t skip1, uint32_t token1,
@@ -260,6 +311,7 @@ void batch() {
         std::memcpy(frame.data()+6, &skip1, 2);
         std::memcpy(frame.data()+8, &token1, 4);
         weights.contexts.clear();
+        const bool waited = weights.pendingPrefetch;
         auto out = pipe.step(frame);
         uint32_t tokens[2];
         uint64_t bytes, wait;
@@ -268,7 +320,7 @@ void batch() {
         std::memcpy(&wait, out.data()+17, 8);
         const uint64_t active = (token0 != none) + (token1 != none);
         expect(out[0] == 1 && tokens[0] == expected0 && tokens[1] == expected1);
-        expect(bytes == 4096*active && wait == 7*active);
+        expect(bytes == 4096*active + 8192*waited && wait == 7*active + 11*waited);
     };
     reject([&] { step(carry, 0, carry, none, none, none); }); // No init yet.
     reject([&] { step(448, 1, carry, none, none, none); });
@@ -276,10 +328,14 @@ void batch() {
 
     // Slot 0 has a longer prompt. Its nonzero first value must never
     // appear in slot 1, even though the same weights serve both rows.
+    // Both slots reset, then one frame consumes the unfinished read.
+    // A second frame must exclude completed idle work and the past stall.
+    weights.pendingPrefetch = true;
     step(2, 1, 0, 0, none, 42);
     expect(weights.contexts == Vec({1.f, 0.f}));
     expect(weights.scheduled.size() == 51 && weights.scheduled.back() == 26);
     for (int i = 0; i < 50; ++i) expect(weights.scheduled.at(i) == i/2 + 1);
+    weights.io.readBytes += 16384;
     step(carry, 0, carry, 0, none, 42);
     expect(weights.contexts == Vec({.5f, 0.f}));
     // Refill slot 1 while slot 0 starts decoding. Pause and resume 0.
@@ -300,7 +356,9 @@ void batch() {
     step(carry, 1, carry, 1, none, none);
     expect(weights.contexts.empty());
     step(0, none, carry, none, none, none);
+    expect(!pipe.canWarm());
     step(carry, 0, carry, 0, 42, none);
+    expect(pipe.canWarm());
     expect(weights.contexts == Vec({0.f, .2001953125f, .1669921875f}));
     for (int i = 1; i < 64; ++i) step(carry, 0, carry, none, 42, none);
     reject([&] { step(carry, 0, carry, none, none, none); });
@@ -309,6 +367,43 @@ void batch() {
     reject([&] { step(0, 0, 0, 0, 42, 42); });
     weights.mode = Fixture::Mode::Attention;
     reject([&] { step(0, 0, 0, 0, 42, 42); });
+}
+
+void longBatch() {
+    static_assert(ramo::validStageCapacity(false, false, 512));
+    static_assert(ramo::validStageCapacity(true, false, 512));
+    static_assert(ramo::validStageCapacity(true, true, 512));
+    static_assert(ramo::validStageCapacity(true, true, 1024));
+    static_assert(!ramo::validStageCapacity(true, false, 1024));
+    static_assert(!ramo::validStageCapacity(false, true, 1024));
+    static_assert(!ramo::validStageCapacity(true, true, 1025));
+    BatchFixture weights;
+    using Pipe = ramo::BatchPipe<BatchFixture>;
+    reject([&] { Pipe invalid(weights, 511); });
+    reject([&] { Pipe invalid(weights, 513); });
+    reject([&] { Pipe invalid(weights, 1025); });
+    Pipe pipe(weights, 1024);
+    auto step = [&](uint16_t skip, uint32_t token) {
+        Pipe::Request frame;
+        frame.fill(0xff); // Leave the second slot idle.
+        std::memcpy(frame.data(), &skip, 2);
+        std::memcpy(frame.data()+2, &token, 4);
+        auto out = pipe.step(frame);
+        uint32_t tokens[2];
+        std::memcpy(tokens, out.data()+1, 8);
+        expect(out[0] == 1 && tokens[1] == UINT32_MAX);
+        return tokens[0];
+    };
+    reject([&] { step(448, 1); });
+    // The final prompt row predicts the first answer token. Keep the
+    // first key alive across both the old 512-position and 64-token bounds.
+    expect(step(447, 1) == UINT32_MAX);
+    for (int i = 1; i < 447; ++i) expect(step(UINT16_MAX, 0) == UINT32_MAX);
+    for (int i = 0; i < 512; ++i) expect(step(UINT16_MAX, 0) == 42);
+    expect(weights.predictions == 512 && weights.contexts.size() == 959);
+    expect(weights.contexts.back() > 0.001f && weights.contexts.back() < 0.0011f);
+    reject([&] { step(UINT16_MAX, 0); });
+    expect(step(0, 0) == 42 && weights.contexts.back() == 0.f);
 }
 
 void attention(int count, float first, float second, float last) {
@@ -333,6 +428,7 @@ void guards() {
     reject([&] { Stage stage(weights, 27, 1, 0); });
     reject([&] { Stage stage(weights, 1, 0, 0); });
     reject([&] { Stage stage(weights, 1, 513, 0); });
+    reject([&] { Stage stage(weights, 23, 1024, 0); });
     reject([&] { Stage stage(weights, 1, 1, -1); });
     reject([&] { Stage stage(weights, 1, 2, 2); });
     Stage stage(weights, 26, 1, 0);
@@ -352,10 +448,12 @@ void guards() {
 
 int main() {
     routing();
+    groupedRouting();
     fullModel();
     resetModel();
     promptBlocks();
     batch();
+    longBatch();
     // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
     attention(4, 1.f, 0.94921875f, -0.65234375f);
     attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);

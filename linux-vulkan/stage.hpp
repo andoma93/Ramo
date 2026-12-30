@@ -11,6 +11,11 @@ public:
     virtual Vec linear(const std::string& name, int rows, const Vec& x) = 0;
     // Schedule reads for the six active experts as soon as the router returns.
     virtual void prepare(int layer, const std::vector<int>& ids) = 0;
+    // Only the active routed experts from prepare() are eligible.
+    virtual bool groupedQ4() const { return false; }
+    virtual Vec projectQ4(RoutedPass, const Vec&) {
+        throw std::runtime_error("Grouped Q4 projections unavailable");
+    }
     virtual void resetSequence() = 0;
 };
 

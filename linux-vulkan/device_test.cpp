@@ -69,8 +69,54 @@ void compareQ4(Device& device, int rows, int cols) {
         check(device.matvec(1, rows, cols, x) == device.matvec(2, rows, cols, x));
         std::reverse(x.begin(), x.end());
     }
+    // Both BF16 and Q4 uploads can replace an evicted projection without
+    // releasing the allocation. A stale descriptor would return old data.
+    std::fill(packed.begin(), packed.end(), 0);
+    std::fill(expanded.begin(), expanded.end(), 0);
+    device.uploadQ4(2, packed.data(), packed.size());
+    device.upload(1, expanded.data(), expanded.size());
+    check(device.matvec(2, rows, cols, x) == Vec(rows));
+    check(device.matvec(1, rows, cols, x) == Vec(rows));
     reject([&] { device.matvec(2, rows+1, cols, x); });
     device.drop(2);
+}
+
+// The grouped path must be bit-identical to independent products on
+// this device, including distinct down inputs and the last output row.
+void compareGroups(Device& device, RoutedPass pass) {
+    const auto [count, rows, cols, inputs] = routedShape(pass);
+    std::vector<int> slots;
+    Vec x(inputs), reference;
+    for (int j = 0; j < inputs; ++j) x[j] = float((j * 17) % 103 - 51) / 89;
+    std::vector<q4::Block> blocks(size_t(rows) * cols / 32);
+    std::vector<uint16_t> packed(blocks.size() * 10);
+    for (int i = 0; i < count; ++i) {
+        slots.push_back(30 - i);
+        for (size_t j = 0; j < blocks.size(); ++j) {
+            blocks[j].base = pack(float(int((i * 13 + j) % 191) - 135) / 257);
+            blocks[j].scale = pack(float((103 * j) % 161) / 4096);
+            for (int k = 0; k < 16; ++k)
+                blocks[j].codes[k] = uint8_t(i * 193 + j * 71 + k);
+        }
+        std::memcpy(packed.data(), blocks.data(), packed.size() * 2);
+        device.uploadQ4(slots.back(), packed.data(), packed.size());
+        auto first = x.begin() + (pass == RoutedPass::GateUp ? 0 : i * cols);
+        auto single = device.matvec(slots.back(), rows, cols, Vec(first, first + cols));
+        reference.insert(reference.end(), single.begin(), single.end());
+    }
+    check(device.projectQ4(pass, slots, x) == reference);
+    auto invalid = slots;
+    invalid.back() = 0; // A BF16 matrix.
+    reject([&]{ device.projectQ4(pass, invalid, x); });
+    invalid.pop_back();
+    reject([&]{ device.projectQ4(pass, invalid, x); });
+    reject([&]{ device.projectQ4(pass, slots, Vec(inputs - 1)); });
+    reject([&]{ device.projectQ4(pass, slots, Vec(inputs + 1)); });
+    reject([&]{ device.projectQ4(pass, slots, Vec(inputs, std::numeric_limits<float>::quiet_NaN())); });
+    device.clearActivations();
+    check(device.projectQ4(pass, slots, x) == reference);
+    for (auto slot : slots) device.drop(slot);
+    reject([&]{ device.projectQ4(pass, slots, x); });
 }
 
 void head(Device& device) {
@@ -105,7 +151,9 @@ int main(int argc, char** argv) try {
     compare(*device, 1408, 2048);
     compare(*device, 2048, 1408);
     compare(*device, 3072, 2048);
-    check(device->supportsQ4());
+    check(device->supportsQ4() && device->supportsGroupedQ4());
+    compareGroups(*device, RoutedPass::GateUp);
+    compareGroups(*device, RoutedPass::Down);
     compareQ4(*device, 65, 32);
     compareQ4(*device, 1408, 2048);
     compareQ4(*device, 2048, 1408);

@@ -29,7 +29,9 @@ struct StreamStats {
     uint64_t readBytes = 0, uploads = 0, hits = 0, evictions = 0;
     uint64_t scheduled = 0, peakBytes = 0;
     uint64_t warmUploads = 0, warmHits = 0;
-    uint64_t readWaitMicros = 0;
+    // Bytes issued by idle prefetch and still in flight at demand time.
+    // These are already included in readBytes at submission.
+    uint64_t warmStallBytes = 0, readWaitMicros = 0;
 };
 
 // Per-grant state. The only paths to disk are pread calls on the verified
@@ -44,10 +46,13 @@ public:
     Vec vector(const std::string& name, int length) override;
     Vec linear(const std::string& name, int rows, const Vec& x) override;
     void prepare(int layer, const std::vector<int>& ids) override;
+    bool groupedQ4() const override;
+    Vec projectQ4(RoutedPass pass, const Vec& x) override;
     void resetSequence() override;
     // Called on the Vulkan owner thread between frames, after replying.
     // Stop scheduling work as soon as the next input or EOF is available.
-    void warmIdle(int firstLayer, const std::function<bool()>& inputReady);
+    void warmIdle(int firstLayer, const std::function<bool()>& inputReady,
+                  const std::function<bool()>& waitForInput = {});
     StreamStats stats() const;
 };
 }

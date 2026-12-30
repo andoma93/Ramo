@@ -57,7 +57,7 @@ class ParallelTests(unittest.TestCase):
         self.assertNotEqual(password, "stale")
         self.assertNotIn(password, " ".join(cmd))
         self.assertNotIn(password, output.getvalue())
-        run.assert_called_once_with(4141, ["One", "Two"], password=password, mixed_q4=False)
+        run.assert_called_once_with(4141, ["One", "Two"], password=password, mixed_q4=False, q4=False)
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(parallel.check_profile(config), 24)
         self.assertEqual(config["provider"]["ramo"]["options"]["baseURL"], "http://127.0.0.1:19428/v1")
@@ -85,6 +85,59 @@ class ParallelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parallel.answer(doc, "ses_a", 8)
 
+    def test_long_profile_limits_and_receipts(self):
+        for cap in (None, 1, 128, 256, 512):
+            with self.subTest(cap=cap), patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                    patch.object(parallel.subprocess, "Popen") as launch, \
+                    patch.object(parallel, "server_port", return_value=4141):
+                with parallel.isolated(q4=True, max_tokens=cap):
+                    config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+                limit = cap or 128
+                self.assertEqual(parallel.check_profile(config, q4=True), limit)
+                self.assertEqual(config["agent"]["ramo-worker"]["prompt"], "Complete the task in full.")
+                provider = config["provider"]["ramo"]
+                self.assertEqual(provider["options"]["timeout"], 1_800_000)
+                self.assertEqual(provider["options"]["chunkTimeout"], 1_800_000)
+                worker = provider["models"]["worker-deepseek-v2-lite-chat-q4"]
+                self.assertEqual(worker["limit"], {"context": 1024, "output": limit})
+                self.assertEqual(provider["models"]["deepseek-v2-lite-chat-bf16"]["limit"]["output"], 64)
+                with self.assertRaises(ValueError):
+                    parallel.check_profile(config, mixed_q4=True)
+                with self.assertRaises(ValueError):
+                    parallel.check_profile(config)
+                doc = reply("ses_a")
+                doc["info"].update(parallel.Q4_MODEL, finish="length", tokens=dict(input=448, output=limit))
+                parent = dict(id="ses_parent", permission=parallel.DENY)
+                child = dict(parent, id="ses_a", parentID=parent["id"])
+                with patch.object(parallel, "request", side_effect=[config, parent, child, doc]) as req:
+                    result = parallel.run(4141, ["One"], q4=True)
+                self.assertEqual(req.call_args.args[2]["model"], parallel.Q4_MODEL)
+                self.assertEqual(result["results"][0]["completion_tokens"], limit)
+                for bad in [dict(tokens=dict(input=448, output=limit + 1)), dict(tokens=dict(input=449, output=1)),
+                            parallel.MODEL, parallel.MIXED_MODEL]:
+                    with self.assertRaises(ValueError):
+                        parallel.answer(dict(doc, info=dict(doc["info"], **bad)), "ses_a", limit, q4=True)
+                for change in [dict(context=512), dict(output=513), dict(output=True)]:
+                    worker["limit"] = dict({"context": 1024, "output": limit}, **change)
+                    with self.assertRaises(ValueError):
+                        parallel.check_profile(config, q4=True)
+
+    def test_long_workloads_and_mismatched_profiles(self):
+        tasks = json.loads(Path(__file__).with_name("long_workloads.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(tasks), {"128", "256", "512"})
+        for prompts in tasks.values():
+            parallel.validate(prompts)
+            self.assertEqual(len(prompts), 4)
+            self.assertEqual(len(set(prompts)), 4)
+        with patch.object(parallel, "request") as req:
+            with self.assertRaises(ValueError):
+                parallel.run(4141, tasks["128"], mixed_q4=True, q4=True)
+            req.assert_not_called()
+        with patch.object(parallel, "request", return_value=PROFILE) as req:
+            with self.assertRaises(ValueError):
+                parallel.run(4141, tasks["128"], q4=True)
+            req.assert_called_once_with(4141, "/config")
+
     def test_cleanup_on_launch_error_timeout_or_interrupt(self):
         for error in (ValueError, KeyboardInterrupt, TimeoutError):
             with patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
@@ -104,7 +157,10 @@ class ParallelTests(unittest.TestCase):
 
     def test_isolated_options_and_default_port(self):
         with patch.object(parallel.subprocess, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()):
-            for args in [["--mixed-q4"], ["--isolated", "--port", "4096"], ["--ramo-port", "19427"],
+            for args in [["--mixed-q4"], ["--q4"], ["--isolated", "--q4", "--mixed-q4"],
+                         ["--isolated", "--q4", "--max-tokens", "0"], ["--isolated", "--q4", "--max-tokens", "513"],
+                         ["--isolated", "--mixed-q4", "--max-tokens", "65"], ["--isolated", "--max-tokens", "65"],
+                         ["--isolated", "--port", "4096"], ["--ramo-port", "19427"],
                          ["--isolated", "--ramo-port", "0"], ["--isolated", "--ramo-port", "65536"]]:
                 with self.assertRaises(SystemExit):
                     parallel.main(args + ["One"])

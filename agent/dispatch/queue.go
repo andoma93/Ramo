@@ -287,6 +287,20 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 	var earliest, recheck time.Duration
 	idleFresh := lifetime
 	now := time.Now()
+	// Learn a new continuous peer's solo speed before allowing two jobs
+	// to block each other when the local device has a single lane or
+	// already has measured pair throughput. Use actual overflow only.
+	probePeer := len(choices) == 2 && slices.ContainsFunc(choices, func(w Worker) bool {
+		if w.Group != "" || w.ID == "" || w.Model != r.Model || tried[w.ID] == exhausted {
+			return false
+		}
+		if w.Slots == 1 {
+			return true
+		}
+		h := q.history[key{w.ID, w.Model}]
+		_, valid := h.parallel.predict(now, w, r)
+		return w.Slots == 2 && h.parallel.count >= 2 && valid > 0
+	})
 	for _, w := range choices {
 		if w.ID == "" || w.Model != r.Model || tried[w.ID] == exhausted {
 			continue
@@ -298,7 +312,11 @@ func (q *Queue) claim(t *ticket, r Request, choices []Worker, tried map[string]a
 		h := q.history[key{w.ID, w.Model}]
 		cost, fresh := h.predict(now, w, r)
 		sharedCost, sharedFresh := h.parallel.predict(now, w, r)
-		calibrate := false
+		calibrate := probePeer && w.Slots == 2 && w.Group != "" && w.Continuous &&
+			fresh <= 0 && sharedFresh <= 0 && now.Sub(h.lastProbe) >= lifetime
+		if calibrate {
+			w.Slots = 1
+		}
 		if w.Slots == 2 && h.parallel.count >= 2 && sharedFresh > 0 {
 			// A stream of pairs might never yield a solo baseline. Use one
 			// real request to measure it, at most once per history lifetime.

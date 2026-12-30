@@ -543,19 +543,21 @@ void run(int channel) {
     }
 }
 #include "Whole.hpp"
+#include "DeepSeekQ4.hpp"
 #include "LargeStage.hpp"
 } // namespace
 
 int main(int argc, char** argv) {
     const bool whole = argc == 2 && std::strcmp(argv[1], "--whole-qwen") == 0;
     const bool large = argc == 2 && std::strcmp(argv[1], "--large-stage") == 0;
-    if (!whole && !large && argc != 1) return 1;
+    const bool routedQ4 = argc == 2 && std::strcmp(argv[1], "--large-stage-q4") == 0;
+    if (!whole && !large && !routedQ4 && argc != 1) return 1;
     // Keep diagnostics from native libraries out of the protocol stream.
     const int channel = ::dup(STDOUT_FILENO);
     if (channel < 0 || ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
     try {
         if (whole) runWhole(channel);
-        else if (large) runLargeStage(channel);
+        else if (large || routedQ4) runLargeStage(channel, routedQ4);
         else run(channel);
         return 0;
     } catch (...) {

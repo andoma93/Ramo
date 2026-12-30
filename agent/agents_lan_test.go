@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/andoma93/Ramo/agent/hardware"
-	"github.com/andoma93/Ramo/agent/modelstore"
 )
 
 // The temporary provider and this client exchange only public information
@@ -45,38 +44,17 @@ func TestWarmLANClient(t *testing.T) {
 		t.Fatal("failed to set isolated trust")
 	}
 	m := largeModels[vulkanModelCode]
-	a := newAgent(owner, "")
-	a.caller, a.expert = "desktop", helper
-	a.catalog = newClusterCache(owner, a.changed)
-	a.catalog.store = offlineCatalogStore{modelstore.New(root)}
-	a.action(catalogToggle(owner, m.id, true))
-	ctx, cancel := context.WithTimeout(t.Context(), 19*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 89*time.Minute)
 	defer cancel()
-	if _, err := a.catalog.verifyInstalled(ctx, m.id, true); err != nil {
-		t.Fatal("checkpoint unavailable")
-	}
-	a.cluster = loadClusters(owner)
+	bridge := testOpenCodeMac(t, ctx, owner, root, helper)
+	a := bridge.owner
 	group := randomID()
 	a.cluster.ActiveID = group
 	a.cluster.Groups = []clusterGroup{{ID: group, Name: "test", Members: []string{pin}}}
 	r := route{ctx, "test", 0, src, dst, run}
 	a.browse, a.enabled[r.link] = true, true
 	a.links[r.link] = &network{listening: src.String()}
-	a.candidates[run] = &candidate{peerView: peerView{Id: run, Compatible: true, AppVersion: appVersion}, routes: map[route]time.Time{r: time.Now().Add(20 * time.Minute)}, last: time.Now()}
-	if !replacePrivate(a.me.path+".opencode", []byte("opencode-local-v1 "+a.me.fingerprint)) {
-		t.Fatal("test approval failed")
-	}
-	a.openCodeEnabled = true
-	bridge := &openCodeBridge{owner: a}
-	a.openCode = bridge
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		a.openCode = nil
-		a.openCodeEnabled = false
-		a.mu.Unlock()
-		a.action(command{Op: "reset"})
-	}()
+	a.candidates[run] = &candidate{peerView: peerView{Id: run, Compatible: true, AppVersion: appVersion}, routes: map[route]time.Time{r: time.Now().Add(90 * time.Minute)}, last: time.Now()}
 	a.mu.Lock()
 	a.refreshClusterLocked()
 	a.mu.Unlock()

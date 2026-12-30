@@ -9,6 +9,10 @@ Pass one or both local checkpoint directories. Only config.json and the
 safetensors headers are read. The exact JSON header bytes saved separately
 as <shard>.head (without the length field) also work. Test tensors are
 generated in temporary sparse files. No downloads or checkpoint code.
+
+For the sandboxed Q4 worker only, add --packed-only to the DeepSeek
+invocation. It needs only the Python standard library. Use --packed-window
+to also run 448 prompt and 512 reply tokens through the entire model.
 """
 
 import argparse
@@ -20,13 +24,6 @@ import struct
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-
-import mlx.core as mx
-import mlx.nn as nn
-import numpy as np
-from mlx.utils import tree_flatten
-from mlx_lm.models import deepseek_v2, qwen3_moe
-from mlx_lm.models.cache import KVCache
 
 
 def check(ok, message):
@@ -93,7 +90,7 @@ class Fixture:
 
 
 @contextmanager
-def worker(helper, paths, reject=False):
+def worker(helper, paths, reject=False, *, packed=False):
     """Match the agent's read-only ExtraFiles ordering even if MLX holds FDs."""
     with ExitStack() as stack:
         def pipe():
@@ -105,7 +102,8 @@ def worker(helper, paths, reject=False):
         sources = [incoming, outgoing] + [stack.enter_context(path.open("rb")) for path in paths]
         destinations = [0, 1, *range(3, 3 + len(paths))]
         actions = [(os.POSIX_SPAWN_DUP2, src.fileno(), dst) for src, dst in zip(sources, destinations)]
-        child = os.posix_spawn(helper, [helper, "--large-stage"], {}, file_actions=actions)
+        mode = "--large-stage-q4" if packed else "--large-stage"
+        child = os.posix_spawn(helper, [helper, mode], {}, file_actions=actions)
         incoming.close()
         outgoing.close()
         try:
@@ -133,13 +131,46 @@ def worker(helper, paths, reject=False):
                 os.waitpid(child, 0)
 
 
-def exercise(helper, fixture, model):
-    layers = fixture.config["num_hidden_layers"]
-    split = (layers * 3 + 2) // 5
+def packed_deepseek(helper, fixture, full_window=False):
+    # Keep the original file order and all sizes. The synthetic zero blocks
+    # must leave the same residual as the zero BF16 experts.
+    sidecar = fixture.shards[0].parent / "deepseek.q4"
+    with sidecar.open("xb") as stream:
+        stream.truncate(26 * 64 * 3 * 1408 * 2048 // 32 * 20)
+    paths = fixture.shards + [sidecar]
+    ready = struct.pack("<BBBH", 4, 0, 27, 1024)
+    token = struct.pack("<I", 42)
+    if full_window:
+        with worker(helper, paths, True, packed=True) as child:
+            child(ready + struct.pack("<H", 447), 1)
+            for position in range(447 + 512):
+                expected = bytes([255]) * 4 if position < 447 else token
+                check(child(bytes(4), 5) == expected, f"Wrong Q4 result at {position}")
+            child(bytes(4), 0)  # Reject a 513th prediction even with unused KV rows.
+    with worker(helper, paths, packed=True) as child:
+        child(ready, 1)
+        child(reset(447), 1)
+        child(reset(1), 1)
+        check(child(bytes(4), 5) == bytes([255]) * 4, "Q4 ignored skip")
+        check(child(bytes(4), 5) == token, "Wrong Q4 token")
+        child(reset(), 1)
+        check(child(bytes(4), 5) == token, "Wrong Q4 token after reset")
+    for config in [struct.pack("<BBBH", 4, 0, 27, 512), struct.pack("<BBBH", 4, 1, 27, 1024),
+                   struct.pack("<BBBH", 4, 0, 26, 1024), ready + struct.pack("<H", 448)]:
+        with worker(helper, paths, True, packed=True) as child:
+            child(config, 0)
+    with worker(helper, paths, True, packed=True) as child:
+        child(ready, 1)
+        child(reset(448), 0)
+    with worker(helper, fixture.shards, True, packed=True) as child:
+        child(ready, 0)
+    with sidecar.open("wb") as stream:
+        stream.truncate(64)
+    with worker(helper, paths, True, packed=True) as child:
+        child(ready, 0)
 
-    def request(begin, end, count=2):
-        return struct.pack("<BBBH", model, begin, end, count)
 
+def identity_fixture(fixture, model):
     # All zero layers preserve the residual. Only logit 42 is positive.
     part = ".biases" if model == 3 else ".weight"
     ones = b"\x80\x3f" * 2048
@@ -147,6 +178,19 @@ def exercise(helper, fixture, model):
     fixture.write("model.embed_tokens" + part, row, 0)
     fixture.write("model.norm.weight", ones)
     fixture.write("lm_head" + part, row, 42)
+    return ones
+
+
+def exercise(helper, fixture, model):
+    layers = fixture.config["num_hidden_layers"]
+    split = (layers * 3 + 2) // 5
+
+    def request(begin, end, count=2):
+        return struct.pack("<BBBH", model, begin, end, count)
+
+    ones = identity_fixture(fixture, model)
+    if model == 4:
+        packed_deepseek(helper, fixture)
     token = struct.pack("<I", 42)
     with worker(helper, fixture.shards) as whole:
         whole(request(0, layers, 511), 1)
@@ -311,15 +355,38 @@ def parity(helper, fixture, model, steps):
 
 
 def main():
+    global mx, nn, np, tree_flatten, deepseek_v2, qwen3_moe, KVCache
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--qwen", type=Path)
     parser.add_argument("--deepseek", type=Path)
     parser.add_argument("--steps", type=int, default=512)
+    packed = parser.add_mutually_exclusive_group()
+    packed.add_argument("--packed-only", action="store_true", help="Run the DeepSeek Q4 frame checks only.")
+    packed.add_argument("--packed-window", action="store_true", help="Include the complete 959-step Q4 window.")
     args = parser.parse_args()
     if not (args.qwen or args.deepseek) or not 1 <= args.steps <= 512:
         parser.error("Choose at least one checkpoint and 1 to 512 positions")
     helper = str(args.helper.resolve(strict=True))
+    if args.packed_only or args.packed_window:
+        if not args.deepseek or args.qwen:
+            parser.error("Choose only the DeepSeek checkpoint for Q4 checks")
+        if args.packed_window:
+            signal.alarm(1200)
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = Fixture(args.deepseek, Path(scratch), "deepseek-v2-lite-chat-bf16")
+            identity_fixture(fixture, 4)
+            packed_deepseek(helper, fixture, args.packed_window)
+        print("DeepSeek Q4 passed full-stage frames, reset and input limits")
+        return
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx.utils import tree_flatten
+    from mlx_lm.models import deepseek_v2, qwen3_moe
+    from mlx_lm.models.cache import KVCache
+
     mx.set_cache_limit(32 << 20)
     for model, source, name in [(3, args.qwen, "qwen3-30b-a3b-instruct-2507-8bit"),
                                 (4, args.deepseek, "deepseek-v2-lite-chat-bf16")]:

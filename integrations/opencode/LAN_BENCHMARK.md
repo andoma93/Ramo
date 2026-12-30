@@ -16,7 +16,7 @@ cp dist/ramo-vulkan "$RAMO_TEST_VULKAN_DIR/"
 cd agent
 go test -c -o "$RAMO_TEST_VULKAN_DIR/ramo-agent" .
 RAMO_TEST_LAN=provider "$RAMO_TEST_VULKAN_DIR/ramo-agent" \
-  -test.v -test.timeout 25m -test.run '^TestWarmLANProvider$'
+  -test.v -test.timeout 100m -test.run '^TestWarmLANProvider$'
 ```
 
 Wait for `PROVIDER` and the temporary public fingerprint. Only the Mac's source address from this SSH connection can reach the test handler. The provider enables a temporary trusted identity with a 2 GiB grant ceiling. The listener stops on `STOP`, end of input or timeout.
@@ -32,7 +32,7 @@ client="$(mktemp -d)"
 cd agent
 go test -c -o "$client/requester" .
 RAMO_TEST_LAN=client "$client/requester" \
-  -test.v -test.timeout 22m -test.run '^TestWarmLANClient$'
+  -test.v -test.timeout 100m -test.run '^TestWarmLANClient$'
 ```
 
 1. Copy only the Mac's public fingerprint after `CLIENT` into the provider terminal and press Return.
@@ -90,6 +90,83 @@ To test slot replacement independently, set `RAMO_TEST_LAN_REFILL=1` on the Mac 
 End the requester and then the provider with `STOP`. The test has a time limit. If it expires, start a fresh test on **both** machines. Each `WORKER` record indicates actual placement and handler time. The Python client's `elapsed_ms` is the wall time to the last answer, including session creation. Use this duration for comparisons. Never sum child times. The initial pair and single task measure startup and supply timing samples. A warm local repeat does not control for a cold server. For a cold-to-cold comparison, also run the same pair first on the Mac in a fresh test.
 
 Compare matching tasks and output budgets, vary the order and inspect every answer for truncation and accuracy. Record where work actually ran. A lower total time does not imply a higher single-stream token rate. Calculate the reduction for each pair as `100 * (local_ms - cluster_ms) / local_ms`. A stable target requires repeated gains across workloads, including runs where there is no remote placement.
+
+## Compare longer Q4 replies
+
+Prepare [the same Q4 experts](AGENT_TASKS.md#longer-answers-with-q4) on the Mac and PC. Before launching **either** test agent above, export `RAMO_DEEPSEEK_Q4_DIR="$HOME/.ramo-deepseek-q4"` in each computer's terminal. Export `RAMO_TEST_LAN_OPENCODE=1` on the Mac. Start the agents and complete the temporary pairing. The Mac baseline and the cluster then use the same precision, instruction and answer budget.
+
+In a separate Mac terminal, run the following from the repository root. Replace the port with the one from the requester's `BRIDGE` line.
+
+```sh
+python3 integrations/opencode/long_trials.py --ramo-port 12345 --max-tokens 128
+```
+
+1. Follow the prompts in the comparison terminal. Enter the requested `LOCAL` or `CLUSTER` command in the requester terminal, then paste its `MODE` line into the comparison terminal.
+2. After each group finishes, paste just its `WORKER` lines. The client checks the reported input lengths, Q4 use and local placement. The provider's `GRANT` lines stay in its terminal.
+3. Repeat with `--max-tokens 256` and `--max-tokens 512`. Each command uses a new isolated OpenCode process. Finish by entering `STOP` on the requester and then the provider.
+
+The [public programming prompts](long_workloads.json) include four tasks per limit. Use `--children 2` to run only the first two. By default the command runs two matched comparisons, reversing order for the second. Use `--cluster-first` to reverse the starting order or `--rounds 1` for one comparison. Initial verification and manual control time are outside each group's wall time. Human delays may let a warm worker expire. Start a fresh pair of test agents if the requester's 89-minute or provider's 95-minute time limit is near.
+
+Each comparison prints one JSON record with timings, worker counts, token counts, finish reasons and the number of identical answers. It omits text and session identifiers. A result with zero remote jobs is a local scheduling decision. `over_40_percent` compares the raw elapsed times before rounding. It measures latency alone. Inspect `completion_tokens` and `finish` for each child. A 512-token budget can yield fewer than 128 tokens or cut off a longer answer. Use [the parallel client](AGENT_TASKS.md#longer-answers-with-q4) to inspect generated code separately.
+
+The final message on standard error checks the time target for this one budget. Both orders must run, every comparison must save strictly more than 40%, and every cluster group must use both machines. The check also requires the same initial local slot count and matching per-task output lengths of at least 128 tokens. A passing timing check says nothing about completeness or correctness.
+
+## Long Q4 replies on an M5 and a Radeon RX 580
+
+These measurements used OpenCode 1.18.35, four text-only children per parent, and the same public Python tasks on each side. Both computers had the identical Q4 conversion of the pinned DeepSeek V2 Lite Chat checkpoint. The requester ran Metal and the Debian provider ran Vulkan. The hosts communicated directly over the LAN using temporary Ramo identities. No other node participated. Times include child session creation, queueing, any worker startup and all four replies. They exclude one-time conversion, file verification and starting OpenCode. We kept normal memory protections, without forcing a fixed slot count or flushing caches.
+
+### First measurements
+
+This series preceded the final scheduling and Vulkan changes. The first 128-token group went to the cluster, the first 256-token group ran locally and the first 512-token group went to the cluster. Each row represents one pair.
+
+| Token limit | M5 | Cluster | Time saved | Initial M5 slots, local / cluster | Jobs on PC | Identical texts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 102.456 s | 126.270 s | −23.24% | 2 / 1 | 1/4 | 3/4 |
+| 256 | 188.843 s | 402.875 s | −113.34% | 2 / 1 | 2/4 | 2/4 |
+| 512 | 317.023 s | 528.759 s | −66.79% | 2 / 2 | 1/4 | 3/4 |
+
+All 24 replies hit the selected limit. Identical replies can still contain incomplete code. Slot counts reflect eligibility when selecting the mode and can change before or during a request. In a separate initial 128-token run with one eligible local slot on both sides, an even split took 229.823 s versus 168.049 s on the M5 alone. Giving the unmeasured peer one task reduced the cluster time in the next run. Local capacity also changed, so the two cluster timings cannot establish a controlled speedup.
+
+At 256 tokens, the Mac finished both tasks within 94.1 s while the last remote task took 402.8 s including queueing. The two remote tasks together requested about 245 GiB of logical reads. They reported at most 1.1 s of foreground read wait each. That counter excludes GPU uploads, computation and networking. At 512 tokens, the peer joined after the local work had already started. This motivated retaining local placements when capacity improves, using measured solo costs until the peer has concurrent timings, and rechecking the remaining placements when a timing expires.
+
+### Grouped projections on the RX 580
+
+A separate hardware test compared the original Q4 worker (A) to grouped projections (B) in A-B-B-A order. Each run started a fresh helper after verification, advanced one slot and then reused the worker with two slots. Each slot received eight input tokens and generated 16 greedy predictions. The sequence of predictions matched across all runs. Times cover all 23 steps per request, excluding process initialization.
+
+| Active slots | A, two runs | B, two runs | Total time saved |
+| --- | ---: | ---: | ---: |
+| One | 9.958 + 10.383 s | 9.920 + 9.383 s | 5.10% |
+| Two | 14.482 + 17.934 s | 14.466 + 15.836 s | 6.52% |
+
+These small samples measure the worker alone. Both configurations were close on the first two-slot comparison. An end-to-end gain also requires a suitable mix of tasks and workers.
+
+### Repeat with grouped Vulkan projections
+
+The second series reversed the order within each pair. The M5 was eligible for two slots when selecting each mode. The PC reused its previous helper at 256 tokens. The other two cluster groups started new helpers.
+
+| Token limit | M5 | Cluster | Time saved | Jobs on PC | Identical texts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 | 116.026 s | 189.712 s | −63.51% | 2/4 | 2/4 |
+| 256 | 160.747 s | 191.583 s | −19.18% | 1/4 | 3/4 |
+| 512 | 315.966 s | 694.003 s | −119.64% | 2/4 | 2/4 |
+
+All 24 replies again reached the limit. The faster isolated Vulkan path did not produce faster OpenCode sessions than the Mac alone. Placement and memory headroom varied between runs. The 512-token pair illustrates the cost of a late second assignment. Both local replies finished in under 159 seconds. The two remote replies finished together at nearly 694 seconds, including queueing.
+
+After this series, the scheduler was changed to probe an unmeasured continuous peer with a single task even when local pair throughput is known, and to retain assignments that fit either local slot count. The tests in [serial_local_test.go](../../agent/dispatch/serial_local_test.go) cover these decisions with a virtual clock. A scheduling test does not measure inference performance.
+
+### Final placement check
+
+The final build ran the 128-token comparison in a fresh session. Another session ran 256 and 512 tokens, in that order. The Mac went first at 128 and 256 tokens. The cluster went first at 512 tokens, reusing the PC worker from the 256-token group. Each cluster group assigned three tasks to Metal and one to Vulkan.
+
+| Token limit | M5 | Cluster | Time saved | Initial M5 slots, local / cluster | Identical texts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 | 119.966 s | 112.907 s | 5.88% | 2 / 2 | 3/4 |
+| 256 | 309.690 s | 191.575 s | 38.14% | 1 / 2 | 3/4 |
+| 512 | 434.767 s | 422.422 s | 2.84% | 1 / 2 | 3/4 |
+
+The 40% target remains unproven. At 256 tokens the last two cluster times differ by just 8 ms while the controls differ by almost 149 seconds. The final control started with a single eligible slot. The 512-token control also started with a different slot count from the cluster. These pairs do not isolate the effect of the Radeon. The 128-token result has matching initial capacity and is a single comparison.
+
+Every child reached the token cap. Equal token counts do not guarantee usable answers. The benchmark checked transport and compared outputs without executing generated code. Increasing throughput alone cannot establish that the programming tasks were solved.
 
 ## Mixed precision on an M5 and a Radeon RX 580
 

@@ -41,11 +41,15 @@ type openCodeTurn struct {
 }
 
 func (r openCodeRequest) limit() int {
+	maximum := maxAnswer
+	if r.Model == workerPrefix+q4DeepSeek {
+		maximum = longAnswer
+	}
 	if r.MaxTokens != nil {
-		return min(maxAnswer, *r.MaxTokens)
+		return min(maximum, *r.MaxTokens)
 	}
 	if r.MaxCompletion != nil {
-		return min(maxAnswer, *r.MaxCompletion)
+		return min(maximum, *r.MaxCompletion)
 	}
 	return maxAnswer
 }

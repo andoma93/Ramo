@@ -30,7 +30,8 @@ type generationSlot struct {
 	pos   int
 	token uint32
 	reads [2]dispatch.ReadSample
-	row   [agentReplySize]byte
+	row   []byte
+	count int
 }
 
 func (b *agentBatch) continuousTask(ctx context.Context, pin string, t preparedTask) peerAnswer {
@@ -129,6 +130,8 @@ func (g *continuousGrant) serve(m largeModel) {
 	mode := batchBF16
 	if g.model == mixedDeepSeek {
 		mode = batchQ4
+	} else if g.model == q4DeepSeek {
+		mode = batchQ4Long
 	}
 	if _, err := child.expertCall(s, m.header(batchInit, mode, 0)); err != nil {
 		return
@@ -173,7 +176,7 @@ func (g *continuousGrant) serve(m largeModel) {
 			if err != nil {
 				ready[i].err = err
 			} else if complete {
-				ready[i] = peerAnswer{data: j.row[:], label: label, reads: j.reads}
+				ready[i] = peerAnswer{data: j.row, label: label, reads: j.reads}
 			}
 		}
 		a.mu.Lock()
@@ -240,6 +243,9 @@ func (s *generationSlot) input(data []byte) {
 }
 
 func (s *generationSlot) advance(token uint32, now time.Time, bytes uint64, wait time.Duration) (bool, error) {
+	if s.task.MaxTokens < 1 || s.task.MaxTokens > answerBudget(s.task.Model) || s.count >= s.task.MaxTokens {
+		return false, errProtocol
+	}
 	n := len(s.task.input.ids)
 	phase := 0
 	if s.pos >= n {
@@ -260,18 +266,19 @@ func (s *generationSlot) advance(token uint32, now time.Time, bytes uint64, wait
 	}
 	elapsed := now.Sub(s.start)
 	if !s.task.input.codec.stop(token) {
-		if s.row[1] == 0 {
-			s.row[0] = 1
+		if s.count == 0 {
+			s.row = newAnswer(s.task.MaxTokens)
 			binary.BigEndian.PutUint64(s.row[2:], uint64(elapsed))
 		}
 		s.token = token
-		binary.LittleEndian.PutUint32(s.row[18+4*int(s.row[1]):], token)
-		s.row[1]++
-		if int(s.row[1]) < s.task.MaxTokens {
+		binary.LittleEndian.PutUint32(s.row[18+4*s.count:], token)
+		s.count++
+		setAnswerCount(s.row, s.count)
+		if s.count < s.task.MaxTokens {
 			return false, nil
 		}
 	}
-	if s.row[1] == 0 {
+	if s.count == 0 {
 		return false, errAgent
 	}
 	binary.BigEndian.PutUint64(s.row[10:], uint64(elapsed))

@@ -5,6 +5,18 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include "../macOS/ExpertWorker/LargeCheckpoint.hpp"
+ramo::Planes ramo::checkpoint() {
+    Planes planes;
+    for (const auto& [name, p] : largeCheckpoint(4)) {
+        if (p.shape.size() == 2)
+            planes.emplace(name, Plane{p.fd, p.offset, p.shape[0], p.shape[1]});
+    }
+    return planes;
+}
+#endif
+
 namespace {
 void require(bool ok) {
     if (!ok) throw std::runtime_error("Could not write Q4 weights");
@@ -12,7 +24,12 @@ void require(bool ok) {
 
 void convert(int out, ramo::Planes& planes) {
     using namespace ramo::q4;
+#ifdef __APPLE__
+    fstore_t space{F_ALLOCATEALL, F_PEOFPOSMODE, 0, off_t(fileBytes), 0};
+    require(fcntl(out, F_PREALLOCATE, &space) == 0);
+#else
     require(posix_fallocate(out, 0, fileBytes) == 0);
+#endif
     uint64_t offset = 0;
     for (const auto* p : routed(planes)) {
         std::vector<uint16_t> source(p->bytes() / 2);
