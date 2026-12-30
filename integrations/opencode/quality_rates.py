@@ -27,7 +27,7 @@ def _count(n, minimum, maximum):
     return type(n) is int and minimum <= n <= maximum
 
 
-def _side(group, suite, cap):
+def _side(group, suite, cap, *, coder=False):
     cases = quality_trials.CASES[suite]
     size = len(cases)
     elapsed = group["elapsed_ms"]
@@ -40,7 +40,8 @@ def _side(group, suite, cap):
              and _count(recovered, 0, group["hedges"]) and _count(group["remote_completions"], 0, remote)
              and group["remote_completions"] == remote - recovered
              and type(group["local_pair_available"]) is bool
-             and _count(group["local_max_slots"], 0 if remote == size else 1, 2),
+             and (_count(group["local_max_slots"], 0 if remote == size else 1, 2)
+                  or coder and _count(group["local_max_slots"], 4, 4)),
              "Inconsistent worker placement.")
     for (name, tests), task, finish in zip(cases.items(), group["tasks"], group["finish"]):
         _require(task["task"] == name and task["cases"] == len(tests)
@@ -61,7 +62,12 @@ def _side(group, suite, cap):
                 completion_tokens=sum(group["completion_tokens"]), remote_completions=group["remote_completions"])
 
 
-def _rates(local, cluster):
+def compare_rates(local, cluster):
+    """Compute throughput from solved counts and non-overlapping wall time."""
+    local, cluster = local.copy(), cluster.copy()
+    for side in (local, cluster):
+        _require(type(side["elapsed_ms"]) is int and side["elapsed_ms"] > 0 and
+                 type(side["solved"]) is int and side["solved"] >= 0, "Invalid throughput totals.")
     # Compare the exact ratios. A 40% rate gain is different from 40% less time.
     for side in (local, cluster):
         side["solved_per_minute"] = round(60_000 * side["solved"] / side["elapsed_ms"], 6)
@@ -95,7 +101,8 @@ def evaluate(pair, *, model, build, local_id, cluster_id, style="original",
         a, b = pair["local"], pair["cluster"]
         for field, value in (("model", model), ("build", build), ("style", style)):
             _require(all(group.get(field, value) == value for group in (pair, a, b)), "Conflicting run metadata.")
-        local, cluster = _side(a, suite, cap), _side(b, suite, cap)
+        coder = model == quality_trials.parallel.QWEN_CODER_MODEL["modelID"]
+        local, cluster = _side(a, suite, cap, coder=coder), _side(b, suite, cap, coder=coder)
         _require(a["remote_jobs"] == 0 and a["prompt_tokens"] == b["prompt_tokens"],
                  "Local offload or prompt length mismatch.")
         verified = local_prompts is not None or cluster_prompts is not None
@@ -106,7 +113,7 @@ def evaluate(pair, *, model, build, local_id, cluster_id, style="original",
         capacity = (a["local_pair_available"] == b["local_pair_available"]
                     and a["local_max_slots"] == b["local_max_slots"])
         regressions = [x["task"] for x, y in zip(a["tasks"], b["tasks"]) if _regressed(x, y, suite)]
-        rates = _rates(local, cluster)
+        rates = compare_rates(local, cluster)
         comparable = verified and mixed and capacity
         return dict(model=model, build=build, style=style, local_id=local_id, cluster_id=cluster_id,
                     workload=suite, max_tokens=cap, first=pair["first"], inputs_verified=verified,
@@ -127,7 +134,7 @@ def _aggregate(rows, required):
                 "remote_completions")
         return {key: sum(r[side][key] for r in rows) for key in keys}
 
-    rates = _rates(total("local"), total("cluster"))
+    rates = compare_rates(total("local"), total("cluster"))
     seen = {(r["workload"], r["max_tokens"], r["first"]) for r in rows}
     repeated = all((suite, cap, first) in seen for suite, cap in required for first in ORDERS)
     return dict(pairs=len(rows), both_orders=repeated, identical_texts=sum(r["identical_texts"] for r in rows),

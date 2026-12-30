@@ -25,6 +25,9 @@ WORKLOADS = Path(__file__).with_name("quality_workloads.json")
 HOST = "127.0.0.1"
 SLOTS = 2
 WARMUP = "Reply with the single word Ready."
+# This file is also deployed as a standalone worker. Keep the two allowed
+# prompt styles in sync with quality_trials.workload (checked by tests).
+CONCISE_SUFFIX = " Use just one short line for the docstring. Keep the code compact, with no comments or examples."
 
 
 class WorkerError(Exception):
@@ -99,7 +102,7 @@ def _wait(process, port, log):
 
 
 @contextmanager
-def _server(server, model):
+def _server(server, model, slots=SLOTS):
     with model.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != SHA256:
             raise WorkerError("model_digest_mismatch")
@@ -118,10 +121,13 @@ def _server(server, model):
     with tempfile.NamedTemporaryFile("w") as auth, tempfile.TemporaryFile() as log:
         auth.write(key + "\n")
         auth.flush()
+        # b13837 only prints layer counts and GPU buffers at verbosity 4+.
+        # Keep the trace inside the temporary file, with no external logger.
         args = [server, "--model", model, "--alias", MODEL, "--host", HOST, "--port", str(port),
-                "--api-key-file", auth.name, "--no-webui", "--no-slots", "--parallel", str(SLOTS),
-                "--ctx-size", "2048", "--n-gpu-layers", "99", "--fit", "off", "--temp", "0",
-                "--seed", "42", "--no-cache-prompt", "--cache-ram", "0"]
+                "--api-key-file", auth.name, "--no-webui", "--no-slots", "--parallel", str(slots),
+                "--ctx-size", str(1024 * slots), "--n-gpu-layers", "99", "--fit", "off", "--temp", "0",
+                "--seed", "42", "--no-cache-prompt", "--cache-ram", "0",
+                "--verbosity", "4", "--log-colors", "off"]
         process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -148,21 +154,26 @@ def _unique(pairs):
 
 def _parse(line, workloads):
     job = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
-    if (not isinstance(job, dict) or job.keys() != {"id", "suite", "cap", "index"}
-            or any(type(v) is not int for v in job.values())):
+    if not isinstance(job, dict) or any(type(v) is not int for v in job.values()):
+        raise ValueError("invalid request")
+    concise = job.pop("concise", 0)
+    if job.keys() != {"id", "suite", "cap", "index"} or concise not in (0, 1):
         raise ValueError("invalid request")
     suite, cap = job["suite"], job["cap"]
     if ((suite, cap) not in ((128, 128), (256, 256), (256, 512), (512, 512))
             or job["index"] not in range(4)):
         raise ValueError("invalid workload")
-    return job["id"], workloads[str(suite)][job["index"]], cap
+    prompt = workloads[str(suite)][job["index"]]
+    if concise and suite != 128:
+        prompt += CONCISE_SUFFIX
+    return job["id"], prompt, cap
 
 
 def _emit(**data):
     print(json.dumps(data, separators=(",", ":")), flush=True)
 
 
-def _serve(stream, workloads, port, key):
+def _serve(stream, workloads, port, key, slots=SLOTS):
     pending = set()
     lock = threading.Lock()
 
@@ -175,7 +186,7 @@ def _serve(stream, workloads, port, key):
             pending.remove(job_id)
             _emit(id=job_id, **answer)
 
-    with ThreadPoolExecutor(max_workers=SLOTS) as pool:
+    with ThreadPoolExecutor(max_workers=slots) as pool:
         while line := stream.readline(257):
             with lock:
                 if len(line) > 256 or not line.endswith(b"\n"):
@@ -197,13 +208,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--slots", type=int, choices=(2, 4), default=SLOTS)
     args = parser.parse_args()
     try:
         data = WORKLOADS.read_bytes()
         workloads = json.loads(data)
-        with _server(args.server, args.model) as (port, key, info):
-            _emit(ready=True, slots=SLOTS, workloads_sha256=hashlib.sha256(data).hexdigest(), **info)
-            _serve(sys.stdin.buffer, workloads, port, key)
+        with _server(args.server, args.model, args.slots) as (port, key, info):
+            _emit(ready=True, slots=args.slots, workloads_sha256=hashlib.sha256(data).hexdigest(), **info)
+            _serve(sys.stdin.buffer, workloads, port, key, args.slots)
     except WorkerError as exc:
         _emit(ready=False, error=str(exc))
         return 1

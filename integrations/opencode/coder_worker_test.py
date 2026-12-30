@@ -39,7 +39,8 @@ class CoderWorkerTests(unittest.TestCase):
                 self.assertNotEqual(prompt, worker.WARMUP)
         for bad in (frame(index=-1), frame(index=4), frame(index=False), frame(suite=128),
                     frame(suite=256.0), frame(suite=512), frame(cap=128), frame(id="1"),
-                    frame(prompt="extra"), b'{"id":2,' + frame()[1:], b"[]", b"\xff"):
+                    frame(prompt="extra"), frame(concise=True), frame(concise=2), frame(concise="yes"),
+                    b'{"id":2,' + frame()[1:], b"[]", b"\xff"):
             with self.assertRaises(ValueError):
                 worker._parse(bad, WORKLOADS)
 
@@ -159,6 +160,7 @@ class CoderWorkerTests(unittest.TestCase):
             args, = launch.call_args.args
             self.assertFalse(Path(args[args.index("--api-key-file") + 1]).exists())
             for k, v in (("--parallel", "2"), ("--ctx-size", "2048"), ("--host", "127.0.0.1"),
+                         ("--verbosity", "4"), ("--log-colors", "off"),
                          ("--cache-ram", "0"), ("--fit", "off"), ("--n-gpu-layers", "99")):
                 self.assertEqual(args[args.index(k) + 1], v)
             self.assertIn("--no-webui", args)

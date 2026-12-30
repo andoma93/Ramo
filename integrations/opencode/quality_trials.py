@@ -56,10 +56,15 @@ def score_group(cap, rows, elapsed_ms, image=DEFAULT_IMAGE, *, suite=None):
                 solved_per_minute=round(60000 * solved / elapsed_ms, 4), tasks=scores)
 
 
-def _placement(run, inputs):
+def _placement(run, inputs, local_slots=2):
     rows = run.get("placements", [])
-    if (len(rows) != len(inputs) or sorted(int(r["prompt"]) for r in rows) != sorted(inputs)
-            or any(r["slots"] not in ("1", "2") or any(r[key] not in ("true", "false")
+    def valid_slots(row):
+        if local_slots == 4 and row["remote"] == "false":
+            return row["slots"] == "4"
+        return row["slots"] in ("1", "2")
+
+    if (local_slots not in (2, 4) or len(rows) != len(inputs) or sorted(int(r["prompt"]) for r in rows) != sorted(inputs)
+            or any(not valid_slots(r) or any(r[key] not in ("true", "false")
                    for key in ("remote", "parallel", "hedge", "recovered")) for r in rows)):
         raise ValueError("Incomplete worker placement data.")
     local = [r for r in rows if r["remote"] == "false"]
@@ -74,7 +79,7 @@ def _placement(run, inputs):
                 remote_completions=run["remote_jobs"] - recovered)
 
 
-def score_pair(cap, local, cluster, first, image=DEFAULT_IMAGE, *, suite=None):
+def score_pair(cap, local, cluster, first, image=DEFAULT_IMAGE, *, suite=None, local_slots=2):
     """Score paired parallel.run receipts augmented with verified placement metadata."""
     if first not in ("LOCAL", "CLUSTER"):
         raise ValueError("Unknown group order.")
@@ -87,7 +92,7 @@ def score_pair(cap, local, cluster, first, image=DEFAULT_IMAGE, *, suite=None):
                 or any(type(n) is not int or not 1 <= n <= 448 for n in inputs)):
             raise ValueError("Invalid placement or input lengths.")
         samples.append(dict(local_pair_available=pair, remote_jobs=remote, prompt_tokens=inputs,
-                            **_placement(run, inputs)))
+                            **_placement(run, inputs, local_slots)))
     a, b = samples
     if a["remote_jobs"] or a["prompt_tokens"] != b["prompt_tokens"]:
         raise ValueError("Local offload or prompt length mismatch.")
