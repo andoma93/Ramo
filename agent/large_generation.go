@@ -28,6 +28,7 @@ type clusterGeneration struct {
 }
 
 func (a *agent) cancelGenerationLocked() {
+	a.purgeIdleLocked()
 	if a.team != nil {
 		a.team.cancelLocked()
 	}
@@ -318,17 +319,18 @@ func (a *agent) runLocal(ctx context.Context, g *clusterGeneration, m largeModel
 	}
 	split := m.localBoundary()
 	a.displayGeneration(g, "Starting on this Mac…", "", 0)
-	prefix, err := a.openLarge(ctx, m, 0, split, 0)
+	prefix, err := a.openLarge(ctx, m, 0, split, 0, nil)
 	if err != nil {
 		return "The local model could not start. Check model access and free memory."
 	}
-	defer func() { prefix.cancel(); <-prefix.done }()
-	suffix, err := a.openLarge(ctx, m, split, m.layers, uint16(len(input.ids)-1))
+	stages := []*modelUse{prefix}
+	defer func() { a.finishLocal(cost.prefill > 0, stages...) }()
+	suffix, err := a.openLarge(ctx, m, split, m.layers, uint16(len(input.ids)-1), nil)
 	if err != nil {
 		return "The local model could not start its second stage. Check free memory."
 	}
-	defer func() { suffix.cancel(); <-suffix.done }()
-	return a.driveGeneration(ctx, g, m, input, split, prefix, suffix, nil, nil, "", started, cost)
+	stages = append(stages, suffix)
+	return a.driveGeneration(ctx, g, m, input, split, prefix.engine, suffix.engine, nil, nil, "", started, cost)
 }
 
 func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGeneration, m largeModel, target generationAttempt, fallback bool, input *generationInput, started time.Time, cost *generationCost) string {
@@ -400,12 +402,12 @@ func (a *agent) runGeneration(ctx context.Context, child *agent, g *clusterGener
 	if _, err := child.expertCall(s, m.header(1, split, uint16(len(ids)-1))); err != nil {
 		return "The other computer could not load its layers. Check its model and available memory."
 	}
-	prefix, err := a.openLarge(s.ctx, m, 0, split, 0)
+	prefix, err := a.openLarge(s.ctx, m, 0, split, 0, nil)
 	if err != nil {
 		return "Could not load local layers. Check the model and leave at least 2 GiB above the Mac’s reserve."
 	}
-	defer func() { prefix.cancel(); <-prefix.done }()
-	return a.driveGeneration(ctx, g, m, input, split, prefix, nil, child, s, network, started, cost)
+	defer func() { a.finishLocal(ctx.Err() == nil && cost.prefill > 0, prefix) }()
+	return a.driveGeneration(ctx, g, m, input, split, prefix.engine, nil, child, s, network, started, cost)
 }
 
 // Keep one ordered decode path for local and distributed inference. The

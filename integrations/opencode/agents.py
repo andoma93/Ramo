@@ -119,6 +119,7 @@ def submit(jobs):
                            ("attempts", "prompt_tokens", "completion_tokens", "wait_ms", "run_ms"))
                 or type(row.get("slots", 1)) is not int or row.get("slots", 1) not in (1, 2)
                 or type(row.get("parallel", False)) is not bool
+                or type(row.get("reused", False)) is not bool
                 or (row.get("parallel") and row.get("slots") != 2)
                 or type(row.get("calibration", False)) is not bool
                 or (row.get("calibration") and row.get("slots") != 1)
@@ -154,6 +155,8 @@ def main(argv=None):
             mode = " · Parallel on this worker" if row.get("parallel") else ""
             if row.get("calibration"):
                 mode = " · Measuring solo speed"
+            if row.get("reused"):
+                mode += " · Warm model"
             print(f"[{row['id']}] {readable(row['worker'])} · {row['run_ms']} ms{mode}")
             print(readable(row["text"]))
 

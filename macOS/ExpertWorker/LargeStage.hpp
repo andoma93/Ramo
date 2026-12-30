@@ -20,7 +20,8 @@ class LargeStage {
     static constexpr const char* projections[]{"gate_proj", "up_proj", "down_proj"};
 
     const bool quantized;
-    const int first, end, capacity, skipped, vocab, layers;
+    const int first, end, capacity, vocab, layers;
+    int skipped;
     const std::map<std::string, Plane> planes;
     std::map<std::string, mx::array> retained;
     std::size_t retainedBytes = 0;
@@ -308,8 +309,8 @@ class LargeStage {
 
 public:
     LargeStage(Byte model, int begin, int stop, int limit, int skip)
-        : quantized(model == 3), first(begin), end(stop), capacity(limit), skipped(skip),
-          vocab(quantized ? vocabulary : 102400), layers(quantized ? layerCount : 27),
+        : quantized(model == 3), first(begin), end(stop), capacity(limit),
+          vocab(quantized ? vocabulary : 102400), layers(quantized ? layerCount : 27), skipped(skip),
           planes(largeCheckpoint(model)) {
         require(first < end && end <= layers && (first == 0 || end == layers));
         require(capacity >= 1 && capacity <= 512);
@@ -327,6 +328,32 @@ public:
     }
 
     std::size_t requestSize() const { return first == 0 ? 4 : width * 2; }
+
+    // Keep the checkpoint, layer range, capacity and lifetime footprint
+    // guard fixed. A new sequence must have room for a full reply.
+    void reset(int skip) {
+        require(skip >= 0 && skip <= 447 && skip + 64 <= capacity && (skip == 0 || end == layers));
+        mx::synchronize();
+        for (auto& state : cache) {
+            for (auto* slot : {&state.keys, &state.values}) {
+                if (!*slot) continue;
+                auto& matrix = slot->value();
+                matrix.eval();
+                require(matrix.dtype() == mx::bfloat16 && matrix.flags().row_contiguous);
+                std::memset(matrix.data<Byte>(), 0, matrix.nbytes());
+                slot->reset();
+            }
+        }
+        // Keep only IDs indexing resident checkpoint weights. The next
+        // router still computes all its own scores, selections and ordering.
+        for (auto& bank : recent) {
+            if (bank.tensors.empty()) bank.expert.fill(0);
+        }
+        position = 0;
+        skipped = skip;
+        mx::clear_cache();
+        checkFootprint();
+    }
 
     Bytes advance(Input body) {
         require(position < capacity && body.size() == requestSize());
@@ -395,6 +422,15 @@ void runLargeStage(int channel) {
     reply({&ok, 1});
     Bytes input(stage.requestSize());
     while (readExact(header)) {
+        // A reset is shorter than either a token ID or a BF16 row.
+        if (size() == 3) {
+            std::array<Byte, 3> command;
+            require(readExact(command) && command[0] == 0x52);
+            stage.reset(command[1] | (int(command[2]) << 8));
+            std::fill(input.begin(), input.end(), 0);
+            reply({&ok, 1});
+            continue;
+        }
         require(size() == input.size() && readExact(input));
         reply(stage.advance(input));
     }

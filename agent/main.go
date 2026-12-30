@@ -27,6 +27,8 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	vulkanSlot           chan struct{}
+	idle                 []*idleModel
 	team                 *agentTeam
 	placements           placementHistory
 	cluster              *clusterState
@@ -111,6 +113,7 @@ type session struct {
 	data        net.Conn
 	compute     *engine
 	pairCompute *engine // Only the second helper of an admitted pair.
+	modelUses   [2]*modelUse
 	pairWorkers *sync.WaitGroup
 	pairRelease chan struct{}
 	pairClosing bool
@@ -341,6 +344,7 @@ func (a *agent) tick() {
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.applyPressureLocked(available)
+	a.checkIdleLocked(available)
 	if a.diagnosticsEnabled && !a.diagnosticsAllowed() {
 		a.diagnosticsEnabled = false
 	}
@@ -528,6 +532,7 @@ func (a *agent) action(c command) {
 	}
 	switch {
 	case c.Op == "close":
+		a.purgeIdleLocked()
 		a.endLocked(s, "Access ended by the owner.")
 	case c.Op == "confirm" && s != a.in && s.State == "verify":
 		s.State = "waiting"

@@ -60,6 +60,7 @@ type agentResult struct {
 	Slots            int    `json:"slots"`
 	Parallel         bool   `json:"parallel"`
 	Calibration      bool   `json:"calibration,omitempty"`
+	Reused           bool   `json:"reused,omitempty"`
 	pin              string
 }
 
@@ -285,20 +286,22 @@ func (b *agentBatch) run(ctx context.Context, t preparedTask) (agentResult, erro
 				return empty, err
 			}
 			defer b.releaseLocal()
-			e, err := a.openLarge(ctx, t.m, 0, t.m.layers, uint16(len(t.input.ids)-1))
+			e, err := a.openLarge(ctx, t.m, 0, t.m.layers, uint16(len(t.input.ids)-1), nil)
 			if err != nil {
 				if w.Slots == 2 {
 					return empty, dispatch.ErrSerial
 				}
 				return empty, dispatch.Retry(dispatch.ErrUnavailable)
 			}
-			defer func() { e.cancel(); <-e.done }()
+			result.Reused = e.reused
 			result.Worker = "This Mac"
 			dispatch.Begin(ctx)
 			row := generateAgent(ctx, t.m, t.tokenBytes(nil), t.MaxTokens, func() bool {
 				return b.allowed(t.m, "")
 			}, e.largeStep)
-			return unpackAgent(t, row, time.Since(started), &result)
+			sample, err := unpackAgent(t, row, time.Since(started), &result)
+			a.finishLocal(err == nil && b.allowed(t.m, ""), e)
+			return sample, err
 		}
 		reply := b.peerTask(ctx, w, t)
 		if reply.err != nil {

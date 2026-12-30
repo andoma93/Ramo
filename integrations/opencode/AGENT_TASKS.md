@@ -18,6 +18,12 @@ Two tasks sent to the same Mac must come from the same batch. They share one tem
 
 The queue keeps separate timings for solo and overlapping tasks per computer and model. It counts a parallel sample only when the overlap covers at least half the run and lasts at least a millisecond. After two parallel samples, Ramo can use one queued task to measure solo performance if needed, at most once in 15 minutes. This uses the original request once. If a task in parallel is predicted to take at least 1.8 times as long as a solo task, Ramo chooses one slot. Measurements expire after 15 minutes. These are scheduling heuristics. Measure elapsed time for the whole batch to judge any speedup.
 
+## Keeping models ready
+
+After a successful task, Ramo can keep weights in memory for up to 60 seconds. This works for individual workers, paired Mac workers and local generation stages. The remote part of a split generation still starts fresh. Ramo releases idle workers sooner when memory runs low, permissions change or another workload needs the space. The full model need not fit in RAM.
+
+Each task starts with an empty attention cache. Every remote request gets a new reservation and access check. Another computer cannot inherit your worker. Ramo checks the model files again before reuse. The local batch API sets `reused: true` when a task actually reused a local worker. The command-line client shows **Warm model** for those results. Remote workers keep this information private.
+
 ## Ask for one combined answer
 
 Run this from the repository root with the [preview profile](opencode.json).
@@ -70,6 +76,7 @@ export RAMO_TEST_EXPERT="$PWD/dist/Ramo.app/Contents/Helpers/RamoExpert.app/Cont
 export RAMO_TEST_LARGE_ID=deepseek-v2-lite-chat-bf16
 (
   cd agent || exit 1
+  RAMO_TEST_AGENT_WARM=1 go test -count=1 -timeout 15m -v -run '^Test(AgentsOfflineWarm(Provider|Pair)?|LargeOfflineWarm)$' . || exit 1
   export RAMO_TEST_AGENT_ADAPTIVE=1
   for order in first 1
   do

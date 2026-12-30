@@ -420,6 +420,13 @@ public:
         matrices.erase(it);
     }
 
+    void clearActivations() override {
+        // Every transfer and dispatch waits for its fence. Both mappings are
+        // host coherent. The staging buffer only ever holds model weights.
+        std::memset(input.mapped, 0, input.bytes);
+        std::memset(output.mapped, 0, output.bytes);
+    }
+
     void upload(int slot, const uint16_t* bf16, size_t count) override {
         require(slot >= 0 && bf16 && count && !(count % 2) && count <= capacity / 2, "Invalid weight buffer");
         drop(slot);

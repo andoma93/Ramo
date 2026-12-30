@@ -73,6 +73,7 @@ func (a *agent) applyPressureLocked(available int) {
 		return
 	}
 	a.pressureSamples = min(3, a.pressureSamples+1)
+	a.purgeIdleLocked()
 	if s := a.in; s != nil && (s.State == "active" || s.accepted) &&
 		(a.pressureSamples >= 3 || available < b.ReserveMiB/2) {
 		a.endLocked(s, "Sharing stopped to protect local memory. Request a new session when memory recovers.")

@@ -305,6 +305,10 @@ On a Mac, the provider replaces the empty catalog worker with a supervised stage
 
 Opening verifies the approved files offline. The provider owns the full attention cache and runs until a stop token, the reply budget or cancellation. A zero count is a heartbeat after five seconds. A final response contains 1–64 valid token IDs, time to the first token and total inference time. The requester validates timing and token bounds, decodes locally and closes the grant. Once submission starts, a lost response ends the task without replay.
 
+After a successful reply, the [idle model manager](model_idle.go) can keep up to two Metal helpers or one Vulkan helper alive for 60 seconds. Each remote request needs a new grant. Only automatically approved, trusted providers can retain a worker for the same requester. The supervisor checks the verified files, layer range, helper and requester identity again before reuse. An idle worker never owns the next grant.
+
+The private helper pipe accepts a three-byte reset payload (`0x52` followed by the next prompt length minus one as a little-endian uint16, 0–447). After delivery, the supervisor sends a reset with offset zero to clear the old attention state. Checkout waits for acknowledgment and then resets with the next offset before submitting tokens. A failed reset or timeout retires the worker. This command never travels over the network. The remote suffix of a split generation still closes with its grant because the split protocol has no completion acknowledgment.
+
 An eligible Mac can also advertise `metal-pair-v1` in the authenticated `nodeStatusReply.revision`. Only a ready, trusted Mac with both capabilities, live GPU support and at least 4,096 MiB of current capacity can receive a [pair](agent_pair.go). The requester matches two tasks from one batch on the same model revision. One 4,096 MiB grant covers two separate supervised processes. The provider rechecks access and headroom on admission. A failed admission before prompt submission can fall back to individual grants.
 
 | Phase | Split byte | Field | Request payload | Success payload |

@@ -1,0 +1,252 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/andoma93/Ramo/agent/hardware"
+)
+
+// A helper can outlive a request. Its grant, cancellation callback, prompt,
+// answer channel and attention state must never follow it to the next one.
+const modelIdleTTL = 60 * time.Second
+
+type modelKey struct {
+	model       largeModel
+	first, end  byte
+	helper, pin string
+}
+
+type modelProcess struct {
+	*engine
+	key   modelKey
+	files []os.FileInfo
+}
+
+// A new entry for every return prevents an old timeout from retiring a
+// process which has since been claimed, used and parked again.
+type idleModel struct {
+	*modelProcess
+	ready   chan struct{}
+	expires time.Time
+	timer   *time.Timer
+}
+
+// A use is never shared, even when two agents run on one grant.
+type modelUse struct {
+	*modelProcess
+	ctx      context.Context
+	detach   func() bool
+	released chan struct{}
+	reused   bool
+}
+
+func (p *modelProcess) bind(ctx context.Context, reused bool) *modelUse {
+	return &modelUse{p, ctx, context.AfterFunc(ctx, p.cancel), make(chan struct{}), reused}
+}
+
+func (p *modelProcess) close() {
+	p.cancel()
+	<-p.done
+}
+
+// Both helpers use a private length-framed pipe. Reset accepts only an
+// offset, never model paths or prompt tokens. Kill on a stalled ack.
+func (p *modelProcess) reset(skip uint16) bool {
+	timer := time.AfterFunc(2*time.Second, p.cancel)
+	_, err := p.largeStep(binary.LittleEndian.AppendUint16([]byte{0x52}, skip), 1)
+	return timer.Stop() && err == nil
+}
+
+func sameWeights(old, current []os.FileInfo) bool {
+	return len(old) > 0 && slices.EqualFunc(old, current, func(x, y os.FileInfo) bool {
+		return os.SameFile(x, y) && x.Size() == y.Size() && x.ModTime().Equal(y.ModTime())
+	})
+}
+
+// Idle entries are owned by the desktop, protected by a.mu. Never wait for
+// pipe I/O or for a process exit while holding that lock.
+func (a *agent) evictLocked(idle *idleModel) {
+	if i := slices.Index(a.idle, idle); i >= 0 {
+		a.idle = slices.Delete(a.idle, i, i+1)
+		idle.timer.Stop()
+		idle.cancel()
+	}
+}
+
+func (a *agent) purgeIdleLocked() {
+	for len(a.idle) > 0 {
+		a.evictLocked(a.idle[len(a.idle)-1])
+	}
+}
+
+func (a *agent) expireModel(idle *idleModel) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.evictLocked(idle)
+}
+
+func (a *agent) registerIdleLocked(p *modelProcess) *idleModel {
+	idle := &idleModel{modelProcess: p, ready: make(chan struct{}), expires: time.Now().Add(modelIdleTTL)}
+	idle.timer = time.AfterFunc(modelIdleTTL, func() { a.expireModel(idle) })
+	a.idle = append(a.idle, idle)
+	return idle
+}
+
+func (a *agent) checkIdleLocked(available int) {
+	for _, idle := range slices.Clone(a.idle) {
+		key := idle.key
+		select {
+		case <-idle.done:
+			a.evictLocked(idle)
+			continue
+		default:
+		}
+		if !time.Now().Before(idle.expires) || !a.catalog.readyForReuse(key.model.id) ||
+			available < wholeReserveMiB(a.hardware.TotalMiB)+len(a.idle)*largeBudgetMiB ||
+			key.pin != "" && (!a.offer || !a.trustsLocked(key.pin)) ||
+			key.pin == "" && (!a.browse || !a.settingsReadyLocked()) {
+			a.evictLocked(idle)
+		}
+	}
+}
+
+// Only keep compatible full workers or the two complementary local stages.
+// Revalidate the model files before passing a new request to a warm worker.
+func (a *agent) takeIdle(key modelKey, files []os.FileInfo) *idleModel {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var found *idleModel
+	for _, idle := range slices.Clone(a.idle) {
+		k := idle.key
+		matching := k.model == key.model && k.helper == key.helper && k.pin == key.pin && sameWeights(idle.files, files)
+		if !matching || !time.Now().Before(idle.expires) || (k != key && !(k.end == key.first || k.first == key.end)) {
+			a.evictLocked(idle)
+			continue
+		}
+		if k == key && found == nil {
+			found = idle
+			idle.timer.Stop()
+			i := slices.Index(a.idle, idle)
+			a.idle = slices.Delete(a.idle, i, i+1)
+		}
+	}
+	return found
+}
+
+// The releasing task may still be clearing its KV cache. Never issue a new
+// command until the clear is acknowledged, even on an immediate reconnect.
+func (idle *idleModel) resume(ctx context.Context, skip uint16) *modelUse {
+	use := idle.bind(ctx, true)
+	select {
+	case <-ctx.Done():
+	case <-idle.done:
+	case <-idle.ready:
+		if ctx.Err() == nil && idle.reset(skip) {
+			return use
+		}
+	}
+	use.detach()
+	idle.close()
+	return nil
+}
+
+func (a *agent) canParkLocked(s *session, u *modelUse) bool {
+	if u.ctx.Err() != nil || a.caller != "desktop" || !a.catalog.readyForReuse(u.key.model.id) ||
+		a.remoteRestartReadyLocked() || a.pressureSamples != 0 || hardware.Pressure() ||
+		hardware.AvailableMiB() < wholeReserveMiB(a.hardware.TotalMiB)+largeBudgetMiB {
+		return false
+	}
+	if s == nil {
+		return a.in == nil && a.browse && a.cluster != nil && !a.cluster.invalid && a.settingsReadyLocked()
+	}
+	return s.Automatic && s.Trusted && s.Unlimited && s.Fingerprint == u.key.pin &&
+		s.catalogApproved && a.authorizedLocked(s) && a.trustsLocked(s.Fingerprint)
+}
+
+// A provider prepares the handoff while the grant is still valid. The
+// client may close immediately after reading the final bytes. Checkout
+// remains blocked until both delivery and the reset are successful.
+func (a *agent) parkModels(s *session, uses ...*modelUse) []*idleModel {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, u := range uses {
+		if !a.canParkLocked(s, u) {
+			return nil
+		}
+	}
+	for i, u := range uses {
+		if !u.detach() {
+			for _, prev := range uses[:i] {
+				prev.cancel()
+			}
+			return nil
+		}
+	}
+	// Both workers of a paired grant must hand off before the requester's
+	// next close event. Never wait for one reset while the other is attached.
+	limit := 2
+	if a.vulkan != "" || s != nil && s.Mib < agentPairBudgetMiB {
+		limit = 1
+	}
+	var pending []*idleModel
+	for _, u := range uses {
+		close(u.released)
+		for len(a.idle) >= limit {
+			a.evictLocked(a.idle[0])
+		}
+		pending = append(pending, a.registerIdleLocked(u.modelProcess))
+	}
+	return pending
+}
+
+func (a *agent) completeHandoff(pending []*idleModel, delivered bool) {
+	for _, idle := range pending {
+		if !delivered || !idle.reset(0) {
+			idle.cancel()
+			a.expireModel(idle)
+			continue // A concurrent checkout can only observe process exit.
+		}
+		close(idle.ready)
+	}
+}
+
+func (a *agent) watchUse(s *session, u *modelUse) {
+	select {
+	case <-u.released:
+		return
+	case <-u.done:
+		select {
+		case <-u.released:
+			return
+		default:
+			a.end(s, "Model session stopped. Check available memory on both computers.")
+		}
+	}
+}
+
+func (a *agent) parkProvider(s *session) []*idleModel {
+	if s.modelUses[1] != nil {
+		return a.parkModels(s, s.modelUses[:]...)
+	}
+	if u := s.modelUses[0]; u != nil {
+		return a.parkModels(s, u)
+	}
+	return nil
+}
+
+func (a *agent) finishLocal(completed bool, uses ...*modelUse) {
+	if completed {
+		if pending := a.parkModels(nil, uses...); len(pending) > 0 {
+			a.completeHandoff(pending, true)
+			return
+		}
+	}
+	for _, u := range uses {
+		u.detach()
+		u.close()
+	}
+}

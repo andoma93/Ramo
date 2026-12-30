@@ -65,7 +65,8 @@ void run(int first) {
     uint32_t n;
     std::array<uint8_t, 7> config{};
     require(readExact(&n, 4) && (n == 5 || n == 7) && readExact(config.data(), n));
-    const int limit = config[3] + 256*config[4], skip = config[5] + 256*config[6];
+    const int limit = config[3] + 256*config[4];
+    int skip = config[5] + 256*config[6];
     require(config[0] == 4 && config[1] == first && config[2] == 27 && limit == 512 &&
             (n == 5 || (skip > 0 && skip < 448)));
     // Validate inherited descriptors before the Vulkan loader opens anything.
@@ -88,6 +89,15 @@ void run(int first) {
             });
         }
         if (!readExact(&n, 4)) break;
+        if (first == 0 && n == 3) {
+            std::array<uint8_t, 3> reset;
+            require(readExact(reset.data(), n) && reset[0] == 0x52);
+            skip = reset[1] + 256*reset[2];
+            stage.reset(skip);
+            position = 0;
+            reply(channel, 0, true);
+            continue;
+        }
         require(position++ < skip + 64);
         ramo::Vec x;
         if (first == 0) {

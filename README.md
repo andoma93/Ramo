@@ -76,7 +76,7 @@ Prefer a terminal? [Use the OpenCode profile](integrations/opencode/README.md) f
 
 ### Give each computer its own task
 
-**[Ramo Agents](integrations/opencode/AGENT_TASKS.md) · source preview.** Ask one agent to look for a bug while another suggests a test. Submit up to eight independent questions, or choose `ramo-team` in OpenCode for two perspectives and a final answer on your Mac. Ramo can spread tasks across your cluster or run two on one Apple silicon Mac. It chooses automatically using memory headroom, GPU capabilities and recent timings. Each worker needs a verified copy of its model and can read its task. The 0.39.0 downloads predate this feature.
+**[Ramo Agents](integrations/opencode/AGENT_TASKS.md) · source preview.** Ask one agent to look for a bug while another suggests a test. Submit up to eight independent questions, or choose `ramo-team` in OpenCode for two perspectives and a final answer on your Mac. Ramo can spread tasks across your cluster or run two on one Apple silicon Mac. It chooses automatically using memory headroom, GPU capabilities and recent timings. Each worker needs a verified copy of its model and can read its task. When memory permits, workers keep weights ready for up to a minute between tasks. Each task starts with a fresh context. The 0.39.0 downloads predate this feature.
 
 ## When does a second computer help?
 

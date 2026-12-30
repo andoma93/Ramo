@@ -31,6 +31,7 @@ public:
     Vec vector(const std::string& name, int length) override;
     Vec linear(const std::string& name, int rows, const Vec& x) override;
     void prepare(int layer, const std::vector<int>& ids) override;
+    void resetSequence() override;
     // Called on the Vulkan owner thread between frames, after replying.
     // Stop scheduling work as soon as the next input or EOF is available.
     void warmIdle(int firstLayer, const std::function<bool()>& inputReady);

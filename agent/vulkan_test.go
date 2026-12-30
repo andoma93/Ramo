@@ -85,6 +85,7 @@ func vulkanFixture() int {
 		}
 		f.Close()
 	}
+	var position, skip uint16
 	for frame := 0; ; frame++ {
 		var n uint32
 		if err := binary.Read(os.Stdin, binary.LittleEndian, &n); err != nil {
@@ -99,21 +100,37 @@ func vulkanFixture() int {
 		}
 		reply := []byte{1}
 		if frame == 0 {
-			want := []byte{4, 23, 27, 0, 2, 1, 0}
+			want := []byte{4, 23, 27, 0, 2}
 			if agentMode {
 				want[1] = 0
 			}
-			if !bytes.Equal(data, want) {
+			if (n != 5 && n != 7) || !bytes.Equal(data[:5], want) {
 				return 5
 			}
+			if n == 7 {
+				skip = binary.LittleEndian.Uint16(data[5:])
+				if skip == 0 || skip >= maxPrompt {
+					return 5
+				}
+			}
+			if !agentMode && skip != 1 {
+				return 5
+			}
+		} else if agentMode && n == 3 {
+			skip = binary.LittleEndian.Uint16(data[1:])
+			if data[0] != 0x52 || skip >= maxPrompt || skip+maxAnswer > largeContext {
+				return 5
+			}
+			position = 0
 		} else {
-			if agentMode && n != 4 || !agentMode && n != stageRowBytes {
+			if agentMode && n != 4 || !agentMode && n != stageRowBytes || position >= skip+maxAnswer {
 				return 6
 			}
 			token := uint32(42)
-			if frame == 1 {
+			if position < skip {
 				token = ^uint32(0)
 			}
+			position++
 			reply = binary.LittleEndian.AppendUint32(reply, token)
 		}
 		if _, err := os.Stdout.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(reply))), reply...)); err != nil {

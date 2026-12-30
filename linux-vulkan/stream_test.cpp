@@ -18,6 +18,8 @@ class TestDevice : public Device {
 public:
     std::map<int, uint16_t> slots;
     size_t maxSlots = 18;
+    int clears = 0;
+    void clearActivations() override { ++clears; }
     std::string name() const override { return "test"; }
     size_t budget() const override { return maxSlots * matrix; }
     void upload(int id, const uint16_t *data, size_t count) override {
@@ -139,6 +141,7 @@ void fullModel(Planes planes, int fd) {
     {
         Stream suffix(d, planes);
         reject([&]{ suffix.embedding(0); });
+        reject([&]{ suffix.resetSequence(); });
         reject([&]{ suffix.prepare(1, {0,1,2,3,4,5}); });
         check(suffix.stats().readBytes == 0);
     }
@@ -155,6 +158,7 @@ void fullModel(Planes planes, int fd) {
         // All 18 active projections fit only if a dense slot can be reclaimed.
         check(s.linear(dense, 1408, Vec(2048)).at(0) == 1.f);
         s.prepare(1, {0,1,2,3,4,5});
+        reject([&]{ s.resetSequence(); }); // outstanding reads
         for (int id = 0; id < 6; ++id) {
             int k = id*3;
             for (auto part : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
@@ -164,6 +168,17 @@ void fullModel(Planes planes, int fd) {
             }
         }
         check(s.stats().evictions == 1 && s.stats().peakBytes == d.budget());
+        const auto resident = d.slots;
+        s.resetSequence();
+        check(d.clears == 1 && d.slots == resident && s.stats().peakBytes == d.budget());
+        check(s.stats().readBytes == 0 && s.stats().scheduled == 0 && s.stats().evictions == 0);
+        check(s.linear("model.layers.1.mlp.experts.0.gate_proj.weight", 1408, Vec(2048)).at(0) == 1.f);
+        check(s.stats().hits == 1 && s.stats().readBytes == 0);
+        // A new task has no protected experts and respects a reduced budget.
+        d.maxSlots = 8;
+        s.resetSequence();
+        check(d.clears == 2 && d.slots.size() == 8 && s.stats().peakBytes == d.budget());
+        d.maxSlots = 18;
         check(ftruncate(fd, end-4) == 0);
         reject([&]{ s.embedding(102399); });
     }

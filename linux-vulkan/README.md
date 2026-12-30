@@ -28,7 +28,9 @@ The Linux Vulkan worker runs one agent at a time. Each process owns its own GPU 
 
 The 0.39.0 package supports split generation. For independent tasks, both computers need a build with agent support, mutual trust and the verified model. The Linux operator must have enabled DeepSeek and GPU use. The requester sends **the tokenized prompt** to the selected computer over the authenticated session. Token IDs can reveal the original text. Send only tasks whose content you can share with that computer.
 
-The Linux agent starts a fresh local helper in `--agent-model` mode. It feeds the prompt and subsequent generated token IDs through pipes. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.
+The Linux agent feeds the prompt and subsequent generated token IDs through local pipes to a helper in `--agent-model` mode. It can generate up to 64 tokens after a prompt of up to 448 tokens. The PC runs the entire sequence without a network round trip per token. This can improve throughput across independent jobs when the PC can finish its assignment before the Mac would have completed the queue alone. Measure the complete batch, including setup.
+
+The local supervisor can reuse a healthy helper for a new independent task on the same verified model. A reset clears the attention history, mapped activation buffers, routing state and position. The worker keeps verified weights that fit the current GPU budget. The three-byte reset payload contains `0x52` and the next prompt length minus one as a little-endian uint16 (0–447). Like initialization, it uses a little-endian uint32 length prefix and expects a framed one-byte success reply. Only the local full-model pipe accepts this command. A split generation cannot reset its sequence.
 
 Each token starts with a single 4 KiB embedding read. Layer zero has a dense feed-forward block. Layers 1–26 select six routed experts per layer and include the shared branch. All weights come from the same four verified read-only files. The helper loads projections on demand and keeps a private attention cache. The GPU weight budget is still at most 5 GiB. If the dense matrices and output head (2,101.5 MiB) do not fit alongside the active experts, the full-model worker can evict and reload dense matrices. SSD bandwidth and cache misses can dominate the runtime. No command, tool or local file path is accepted from the requester.
 
@@ -59,6 +61,10 @@ With Python 3.11 or later and the complete local checkpoint, set `RAMO_TEST_DEEP
 ```sh
 python3 -IB linux-vulkan/verify-agent.py --helper dist/ramo-vulkan --checkpoint "$RAMO_TEST_DEEPSEEK" --case 0
 ```
+
+Add `--reset` to test consecutive resets before the first token and replay the first prompt after the other selected cases in the same process. With `--case 0 --reset`, both passes must match all 15 positions. With `--reset` alone, the order is 0, 1, 2, 0. The test exercises consecutive resets between prompts.
+
+For a full lifecycle check on Linux amd64, point `RAMO_TEST_VULKAN_DIR` at the absolute directory containing the matching `ramo-agent` and `ramo-vulkan` binaries and `RAMO_TEST_CLUSTER_ROOT` at the private directory containing the verified DeepSeek model. From `agent`, run `go test -count=1 -timeout 15m -v -run '^TestVulkanOfflineWarmAgent$' .`. Two independent TLS grants must produce the expected public tokens with the same helper. Disabling the test model must then stop that helper.
 
 In the isolated software test environment, exporting `RAMO_TEST_DEEPSEEK` before `sh linux-vulkan/build.sh dist test` enables all three full-model cases on Mesa. The default tests require no model. Timings from this verifier start after initialization, exclude network and verification, and measure only the selected machine.
 

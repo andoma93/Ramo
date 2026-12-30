@@ -80,7 +80,7 @@ func (bank expertBank) planAgentPair(m largeModel, body []byte) (expertBank, int
 // Open sequentially so the second helper sees the first one's footprint.
 // Both inherit the same lease cancellation. Either exit ends the entire lease.
 func (a *agent) openAgentPair(s *session, m largeModel, n [2]uint16) ([]byte, error) {
-	var workers [2]*engine
+	var workers [2]*modelUse
 	var pending sync.WaitGroup
 	for i := range workers {
 		a.mu.Lock()
@@ -99,13 +99,13 @@ func (a *agent) openAgentPair(s *session, m largeModel, n [2]uint16) ([]byte, er
 			a.end(s, "Access or available memory changed. Both tasks stopped.")
 			return nil, errUnavailable
 		}
-		e, err := a.openLarge(s.ctx, m, 0, m.layers, n[i]-1)
+		e, err := a.openLarge(s.ctx, m, 0, m.layers, n[i]-1, s)
 		if err != nil {
 			a.end(s, "Could not start both model workers.")
 			return nil, err
 		}
 		workers[i] = e
-		pending.Go(func() { a.watchLarge(s, e) })
+		pending.Go(func() { a.watchUse(s, e) })
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -113,7 +113,8 @@ func (a *agent) openAgentPair(s *session, m largeModel, n [2]uint16) ([]byte, er
 		a.endLocked(s, "Model access ended.")
 		return nil, errUnavailable
 	}
-	s.compute, s.pairCompute = workers[0], workers[1]
+	s.modelUses = workers
+	s.compute, s.pairCompute = workers[0].engine, workers[1].engine
 	return []byte{1}, nil
 }
 

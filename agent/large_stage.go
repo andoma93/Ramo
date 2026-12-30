@@ -112,7 +112,7 @@ func (e *engine) largeStep(input []byte, expected int) ([]byte, error) {
 	return output, nil
 }
 
-func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16) (*engine, error) {
+func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, skip uint16, provider *session) (*modelUse, error) {
 	if !a.catalog.allowed(m.id) || first >= end || end > m.layers || first > 0 && end != m.layers || skip >= maxPrompt || first == 0 && end != m.layers && skip != 0 {
 		return nil, errWorkload
 	}
@@ -134,7 +134,17 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 	if _, err := a.catalog.verifyInstalled(ctx, m.id, first == 0 && end == m.layers); err != nil {
 		return nil, err
 	}
-	process, stop := context.WithCancel(ctx)
+	// Startup belongs to this request. A successful use may later detach
+	// from it, but only after its complete answer has been delivered.
+	process, stop := context.WithCancel(context.Background())
+	detach := context.AfterFunc(ctx, stop)
+	started := false
+	defer func() {
+		if !started {
+			detach()
+			stop()
+		}
+	}()
 	var cmd *exec.Cmd
 	pressureOK := wholeNormalPressure
 	footprintOf := wholeFootprint
@@ -165,13 +175,51 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
 	reserve := wholeReserveMiB(a.hardware.TotalMiB)
-	if !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
+	if ctx.Err() != nil || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve || !a.catalog.allowed(m.id) {
 		stop()
 		return nil, errWholeCapacity
 	}
+	key := modelKey{model: m, first: first, end: end, helper: cmd.Path}
+	if provider != nil {
+		key.pin = provider.Fingerprint
+	}
+	var files []os.FileInfo
+	for _, file := range cmd.ExtraFiles {
+		info, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, info)
+	}
+	if idle := a.takeIdle(key, files); idle != nil {
+		if use := idle.resume(ctx, skip); use != nil {
+			return use, nil
+		}
+		if ctx.Err() != nil || !a.catalog.allowed(m.id) || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve {
+			return nil, errWholeCapacity
+		}
+	}
+	var release func()
+	if vulkan {
+		var err error
+		release, err = a.claimVulkan(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil || !a.catalog.allowed(m.id) || !pressureOK() || hardware.AvailableMiB() < largeBudgetMiB+reserve {
+			release()
+			return nil, errWholeCapacity
+		}
+	}
 	e, err := startPiped(cmd, stop)
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		return nil, err
+	}
+	if release != nil {
+		go func() { <-e.done; release() }()
 	}
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
@@ -199,7 +247,8 @@ func (a *agent) openLarge(ctx context.Context, m largeModel, first, end byte, sk
 		<-e.done
 		return nil, err
 	}
-	return e, nil
+	started = true
+	return &modelUse{modelProcess: &modelProcess{engine: e, key: key, files: files}, ctx: ctx, detach: detach, released: make(chan struct{})}, nil
 }
 
 func (a *agent) watchLarge(s *session, e *engine) {
@@ -245,18 +294,21 @@ func (a *agent) largeReply(s *session, body []byte, expected int) ([]byte, error
 		if body[22] == agentPairInit {
 			return a.openAgentPair(s, m, pairLengths(body))
 		}
-		e, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]))
+		use, err := a.openLarge(s.ctx, m, body[23], m.layers, binary.BigEndian.Uint16(body[24:]), s)
 		if err != nil {
 			return nil, err
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if !a.authorizedLocked(s) || !a.catalog.allowed(m.id) {
-			e.cancel()
+			use.cancel()
 			return nil, errUnavailable
 		}
-		s.compute = e
-		go a.watchLarge(s, e)
+		s.compute = use.engine
+		if body[22] == agentInit {
+			s.modelUses[0] = use
+		}
+		go a.watchUse(s, use)
 		return []byte{1}, nil
 	case 2:
 		return s.compute.largeStep(body[largeHeader:], expected)

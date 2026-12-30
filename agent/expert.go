@@ -398,6 +398,11 @@ func (a *agent) serveExpertStream(c net.Conn, s *session, secondaryRows int) boo
 			return false
 		}
 		var reply []byte
+		if body[0] != largeOp {
+			a.mu.Lock()
+			a.purgeIdleLocked()
+			a.mu.Unlock()
+		}
 		if body[0] == wholeOp {
 			a.serveWhole(c, in, s, body)
 			return false
@@ -412,8 +417,14 @@ func (a *agent) serveExpertStream(c net.Conn, s *session, secondaryRows int) boo
 		if err != nil || !a.commitExpert(s, bank) {
 			return false
 		}
+		var pending []*idleModel
+		if body[0] == largeOp && (body[22] == agentCollect || body[22] == agentPairCollect) && reply[1] != 0 {
+			pending = a.parkProvider(s)
+		}
 		c.SetWriteDeadline(minTime(s.deadline, time.Now().Add(timeout)))
-		if writeExpert(c, reply) != nil {
+		err = writeExpert(c, reply)
+		a.completeHandoff(pending, err == nil)
+		if err != nil {
 			return false
 		}
 		if done != nil {

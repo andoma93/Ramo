@@ -494,6 +494,13 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || !a.admitLocked(s) {
 			return false
 		}
+		// Idle workers have no claim on a new grant. Retain at most the
+		// matching caller's eligible workers while the model is selected.
+		for _, idle := range slices.Clone(a.idle) {
+			if !s.catalogApproved || idle.key.pin != s.Fingerprint || len(a.idle)*largeBudgetMiB > s.Mib {
+				a.evictLocked(idle)
+			}
+		}
 		s.accepted = true
 		if s.Unlimited {
 			s.deadline = time.Time{}

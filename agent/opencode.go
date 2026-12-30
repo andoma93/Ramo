@@ -47,6 +47,15 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 		v.Status = fmt.Sprintf("Agents on this Mac · %d   Remote computers · %d", a.team.local, peers)
 	case v.Active:
 		v.Status = "Listening on this Mac"
+		for _, idle := range a.idle {
+			if idle.key.pin == "" && time.Now().Before(idle.expires) {
+				select {
+				case <-idle.ready:
+					v.Status = "Listening on this Mac · Model warm"
+				default:
+				}
+			}
+		}
 	case !a.browse || len(a.enabled) == 0:
 		v.Status = "Select a local network in Settings."
 	case a.remoteRestartReadyLocked():
@@ -103,6 +112,7 @@ func (a *agent) stopOpenCodeLocked() {
 		return
 	}
 	a.openCode = nil
+	a.purgeIdleLocked()
 	if a.team != nil {
 		a.team.cancelLocked()
 	}

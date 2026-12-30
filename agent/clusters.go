@@ -262,6 +262,9 @@ func (a *agent) clusterActionLocked(c command) {
 		a.notice = "Cluster settings changed or could not be saved. Reopen Ramo."
 		return
 	}
+	if c.Op == "setRisk" {
+		a.purgeIdleLocked()
+	}
 	if scope {
 		a.cancelGenerationLocked()
 		for _, session := range slices.Clone(a.out) {

@@ -158,6 +158,7 @@ func (a *agent) authorizedLocked(s *session) bool {
 }
 
 func (a *agent) disableAccessLocked(reason string) {
+	a.purgeIdleLocked()
 	// Preserve the previously committed rows, so the owner can still see
 	// which permissions may return after restart and retry removing them.
 	a.accessError = reason

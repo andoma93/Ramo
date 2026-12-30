@@ -86,7 +86,8 @@ struct KV {
 
 struct Stage::Impl {
     Weights& weights;
-    const int first, capacity, skip;
+    const int first, capacity;
+    int skip;
     int position = 0;
     bool failed = false;
     std::array<std::vector<KV>, layers> history;
@@ -96,6 +97,20 @@ struct Stage::Impl {
         check(first >= 0 && first < layers && capacity >= 1 && capacity <= 512 &&
               skip >= 0 && skip < capacity);
         for (int i = first; i < layers; ++i) history[i].reserve(capacity);
+    }
+
+    void reset(int skipped) {
+        check(first == 0 && !failed && skipped >= 0 && skipped < 448 && skipped + 64 <= capacity);
+        failed = true;
+        // Retain the bounded allocation, never the previous sequence's KV.
+        for (auto& cache : history) {
+            std::fill(cache.begin(), cache.end(), KV{});
+            cache.clear();
+        }
+        weights.resetSequence();
+        position = 0;
+        skip = skipped;
+        failed = false;
     }
 
     Vec linear(const std::string& name, int rows, const Vec& x) {
@@ -225,5 +240,6 @@ struct Stage::Impl {
 Stage::Stage(Weights& weights, int firstLayer, int capacity, int skip)
     : impl(std::make_unique<Impl>(weights, firstLayer, capacity, skip)) {}
 Stage::~Stage() = default;
+void Stage::reset(int skip) { impl->reset(skip); }
 uint32_t Stage::step(const Vec& x) { return impl->step(x); }
 } // namespace ramo

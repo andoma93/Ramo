@@ -26,7 +26,10 @@ struct Fixture : ramo::Weights {
     Mode mode = Mode::Route;
     int rowsSeen = 0, queries = 0, predictions = 0, routed = 0, shared = 0, dense = 0;
     std::vector<int> scheduled;
-    Vec context;
+    Vec context, firstContext;
+    int resets = 0;
+
+    void resetSequence() override { ++resets; }
 
     Vec vector(const std::string& name, int length) override {
         expect(name == "model.norm.weight" || name.ends_with("_layernorm.weight"));
@@ -70,6 +73,7 @@ struct Fixture : ramo::Weights {
         } else if (name.ends_with(".self_attn.o_proj.weight")) {
             expect(rows == 2048 && x.size() == 2048);
             context = x;
+            if (name.starts_with("model.layers.0.")) firstContext = x;
         } else if (name.starts_with("model.layers.0.mlp.")) {
             if (name == "model.layers.0.mlp.down_proj.weight") {
                 expect(rows == 2048 && x.size() == 10944 && x[0] == 1.4609375f);
@@ -149,6 +153,38 @@ void fullModel() {
     reject([&] { model.step(Vec(2048)); });
 }
 
+void resetModel() {
+    Fixture weights;
+    weights.mode = Fixture::Mode::Attention;
+    Stage model(weights, 0, 512, 0);
+    reject([&] { model.reset(-1); });
+    reject([&] { model.reset(448); });
+    Stage suffix(weights, 23, 512, 0);
+    reject([&] { suffix.reset(0); });
+    Stage small(weights, 0, 64, 0);
+    reject([&] { small.reset(1); });
+    expect(weights.resets == 0);
+
+    model.reset(447);
+    model.reset(1);
+    Vec nonzero(2048);
+    nonzero[0] = 1.f;
+    expect(model.step(nonzero) == UINT32_MAX);
+    expect(weights.firstContext.at(256) == 1.f);
+    expect(model.step(Vec(2048)) == 42);
+    expect(weights.firstContext.at(256) == .5f);
+    model.reset(0);
+    expect(model.step(Vec(2048)) == 42);
+    expect(weights.firstContext == Vec(2048)); // No keys or values from the previous prompt.
+    model.reset(1);
+    expect(model.step(nonzero) == UINT32_MAX && model.step(Vec(2048)) == 42);
+    expect(weights.firstContext.at(256) == .5f && weights.resets == 4);
+
+    weights.mode = Fixture::Mode::FailLoad;
+    reject([&] { model.step(Vec(2048)); });
+    reject([&] { model.reset(0); }); // A partially failed sequence cannot be reused.
+}
+
 void attention(int count, float first, float second, float last) {
     Fixture weights;
     weights.mode = Fixture::Mode::Attention;
@@ -191,6 +227,7 @@ void guards() {
 int main() {
     routing();
     fullModel();
+    resetModel();
     // BF16 reference values from MLX 0.33 traditional RoPE + SDPA.
     attention(4, 1.f, 0.94921875f, -0.65234375f);
     attention(512, 7.8678131103515625e-05f, 0.09765625f, -1.765625f);
@@ -200,5 +237,5 @@ int main() {
     expect(suffix.step(Vec(2048)) == UINT32_MAX && suffix.step(Vec(2048)) == 42);
     expect(weights.scheduled == std::vector<int>({25, 25, 26}));
     guards();
-    std::cout << "DeepSeek full model, suffix, routing, prompt KV, YaRN and bounds passed\n";
+    std::cout << "DeepSeek full model, reset, suffix, routing, prompt KV, YaRN and bounds passed\n";
 }

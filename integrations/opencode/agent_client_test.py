@@ -77,6 +77,7 @@ class ClientTests(unittest.TestCase):
         jobs, _ = self.invoke("One", "Two")
         rows = [dict(answer(j), slots=2, parallel=i == 0) for i, j in enumerate(jobs)]
         rows[1].update(slots=1, calibration=True)
+        rows[0]["reused"] = True
         with patch.object(agents.http.client, "HTTPConnection") as ctor, contextlib.redirect_stdout(io.StringIO()) as out:
             response = ctor.return_value.getresponse.return_value
             response.status = 200
@@ -84,6 +85,12 @@ class ClientTests(unittest.TestCase):
             agents.main(["One", "Two"])
             self.assertEqual(out.getvalue().count("Parallel on this worker"), 1)
             self.assertEqual(out.getvalue().count("Measuring solo speed"), 1)
+            self.assertEqual(out.getvalue().count("Warm model"), 1)
+            rows[0]["reused"] = 1
+            response.read.return_value = json.dumps({"results": rows}).encode()
+            with self.assertRaises(ValueError):
+                agents.submit(jobs)
+            del rows[0]["reused"]
             for slots, overlap in [(True, False), (0, False), (3, True), (2, "yes"), (1, True)]:
                 rows[0].update(slots=slots, parallel=overlap)
                 response.read.return_value = json.dumps({"results": rows}).encode()

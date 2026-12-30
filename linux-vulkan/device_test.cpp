@@ -79,6 +79,8 @@ int main(int argc, char** argv) try {
     compare(*device, 1408, 2048);
     compare(*device, 2048, 1408);
     compare(*device, 3072, 2048);
+    device->clearActivations();
+    device->clearActivations();
     check(device->matvec(0, 2, 2, {2, -3}) == Vec({-16, 26}));
     reject([&] { device->upload(-1, w, 4); });
     reject([&] { device->upload(2, nullptr, 4); });

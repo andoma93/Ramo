@@ -25,8 +25,23 @@ CASES = (
 )
 
 
-def verify(helper, files, index):
+def check_predictions(exchange, index):
     prompt, expected = CASES[index]
+    begin = time.monotonic()
+    token = None
+    for i, want in enumerate((0xffffffff,) * (len(prompt)-1) + expected):
+        value = prompt[i] if i < len(prompt) else token
+        token, = struct.unpack("<I", exchange(struct.pack("<I", value), 5))
+        if token != want:
+            raise ValueError(f"Case {index}, position {i} differs from Metal")
+        if i == len(prompt)-1:
+            first = time.monotonic()
+    end = time.monotonic()
+    print(f"Case {index} matched {len(prompt)+7} positions, 8 greedy tokens. "
+          f"First token {first-begin:.2f} s, decode {7/(end-first):.3f} tokens/s.", flush=True)
+
+
+def verify(helper, files, indices):
     with ExitStack() as stack:
         def pipe():
             r, w = os.pipe()
@@ -49,24 +64,23 @@ def verify(helper, files, index):
                     raise ValueError("Invalid Vulkan response")
                 return receive.read(size-1)
 
-            exchange(struct.pack("<BBBHH", 4, 0, 27, 512, len(prompt)-1), 1)
-            begin = time.monotonic()
-            token = None
-            for i, want in enumerate((0xffffffff,) * (len(prompt)-1) + expected):
-                value = prompt[i] if i < len(prompt) else token
-                token, = struct.unpack("<I", exchange(struct.pack("<I", value), 5))
-                if token != want:
-                    raise ValueError(f"Case {index}, position {i} differs from Metal")
-                if i == len(prompt)-1:
-                    first = time.monotonic()
-            end = time.monotonic()
+            for position, index in enumerate(indices):
+                skip = len(CASES[index][0]) - 1
+                if position == 0:
+                    exchange(struct.pack("<BBBHH", 4, 0, 27, 512, skip), 1)
+                    if len(indices) > 1:
+                        # Exercise both bounds and consecutive resets before any token.
+                        for count in (447, 0, skip):
+                            exchange(struct.pack("<BH", 0x52, count), 1)
+                else:
+                    exchange(struct.pack("<BH", 0x52, skip), 1)
+                    print("Reset acknowledged by the same helper.", flush=True)
+                check_predictions(exchange, index)
             send.close()
             _, status = os.waitpid(pid, 0)
             pid = None
             if status != 0:
                 raise RuntimeError("Unexpected helper exit")
-            print(f"Case {index} matched {len(prompt)+7} positions, 8 greedy tokens. "
-                  f"First token {first-begin:.2f} s, decode {7/(end-first):.3f} tokens/s.", flush=True)
         finally:
             if pid is not None:
                 os.kill(pid, signal.SIGKILL)
@@ -78,6 +92,8 @@ def main():
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--case", type=int, choices=range(len(CASES)))
+    parser.add_argument("--reset", action="store_true",
+                        help="Run the selected cases in one helper and repeat the first after reset.")
     args = parser.parse_args()
     manifest = Path(__file__).resolve().parents[1] / "agent/modelstore/manifest.json"
     model = next(m for m in json.loads(manifest.read_bytes())["models"] if m["id"] == "deepseek-v2-lite-chat-bf16")
@@ -93,8 +109,12 @@ def main():
         if len(files) != 4:
             raise ValueError("Expected four shards")
         print("Verified local DeepSeek checkpoint.", flush=True)
-        for index in range(len(CASES)) if args.case is None else [args.case]:
-            verify(args.helper.resolve(), files, index)
+        indices = list(range(len(CASES))) if args.case is None else [args.case]
+        if args.reset:
+            verify(args.helper.resolve(), files, indices + indices[:1])
+        else:
+            for index in indices:
+                verify(args.helper.resolve(), files, [index])
 
 
 if __name__ == "__main__":

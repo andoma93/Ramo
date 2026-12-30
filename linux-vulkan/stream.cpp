@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -155,6 +156,7 @@ struct Stream::Impl {
 
     int upload(const std::string& name, const Data& data, bool speculative) {
         const size_t bytes = data.size() * sizeof(uint16_t);
+        require(serial < std::numeric_limits<int>::max());
         int id = ++serial;
         gpu.upload(id, data.data(), data.size());
         bool routed = name.find(".experts.") != std::string::npos;
@@ -253,6 +255,23 @@ Stream::Stream(Device& d, Planes p, int firstLayer)
     : impl(std::make_unique<Impl>(d, std::move(p), firstLayer)) {}
 Stream::~Stream() = default;
 StreamStats Stream::stats() const { return impl->counters; }
+void Stream::resetSequence() {
+    // All routed reads must have been consumed by the previous forward pass.
+    auto& s = *impl;
+    require(s.firstLayer == 0 && s.pending.empty() && s.warm.empty());
+    s.gpu.clearActivations();
+    s.active.clear();
+    s.groups = 0;
+    s.clock = 1;
+    for (auto& [name, slot] : s.resident) {
+        slot.age = s.clock;
+        slot.reuse = 0;
+    }
+    s.makeRoom(0, s.gpu.budget());
+    s.counters = {};
+    s.counters.peakBytes = s.used;
+}
+
 void Stream::warmIdle(int firstLayer, const std::function<bool()>& inputReady) {
     require(firstLayer == 23 && impl->firstLayer == 23);
     impl->idle(firstLayer, inputReady);

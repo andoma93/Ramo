@@ -19,6 +19,7 @@ public:
     virtual size_t budget() const = 0;
     virtual void upload(int slot, const uint16_t *bf16, size_t count) = 0;
     virtual void drop(int slot) = 0;
+    virtual void clearActivations() = 0;
     virtual Vec matvec(int slot, int rows, int cols, const Vec &x) = 0;
 };
 // On production paths only allow a dedicated AMD device.

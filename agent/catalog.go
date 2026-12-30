@@ -106,6 +106,18 @@ func (c *clusterCache) allowed(id string) bool {
 	return false
 }
 
+// Idle workers may only retain weights while the checkpoint is still ready.
+// A new use must also reopen and verify its files.
+func (c *clusterCache) readyForReuse(id string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.slots[id]
+	return s != nil && s.Enabled && s.State == "ready"
+}
+
 // Downloads are tied to the initiating lease or local desktop operation.
 // A cancelled or failed attempt needs a local retry, avoiding a network loop.
 func (c *clusterCache) startLocked(ctx context.Context, s *modelSlot, source string) {

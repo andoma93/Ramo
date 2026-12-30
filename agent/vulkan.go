@@ -54,6 +54,25 @@ func vulkanCommand(ctx context.Context, helper, mode string) *exec.Cmd {
 	return cmd
 }
 
+// A session can close before its child exits. Hold the single physical
+// GPU slot across grants and idle periods until cmd.Wait has returned.
+func (a *agent) claimVulkan(ctx context.Context) (func(), error) {
+	a.mu.Lock()
+	if a.vulkanSlot == nil {
+		a.vulkanSlot = make(chan struct{}, 1)
+	}
+	slot := a.vulkanSlot
+	a.mu.Unlock()
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, errUnavailable
+	}
+}
+
 // Keep diagnostics local and require the helper's numeric check, not a
 // display adapter label. There is no software rendering fallback on a grant.
 func probeVulkan(helper string) bool {

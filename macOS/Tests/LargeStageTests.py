@@ -38,6 +38,10 @@ def raw(tensor):
     return memoryview(np.asarray(mx.contiguous(tensor).view(mx.uint16))).cast("B")
 
 
+def reset(skip=0):
+    return struct.pack("<BH", 0x52, skip)
+
+
 class Fixture:
     """Retain the production header and shard sizes but no production weights."""
 
@@ -105,9 +109,11 @@ def worker(helper, paths, reject=False):
         incoming.close()
         outgoing.close()
         try:
-            def exchange(body, size):
-                send.write(struct.pack("<I", len(body)) + body)
+            def exchange(body, size, *, truncated=False):
+                send.write(struct.pack("<I", len(body)) + (body[:-1] if truncated else body))
                 send.flush()
+                if truncated:
+                    send.close()
                 if not size:
                     check(receive.read(1) == b"", "Bad request was accepted")
                     return
@@ -143,13 +149,23 @@ def exercise(helper, fixture, model):
     fixture.write("lm_head" + part, row, 42)
     token = struct.pack("<I", 42)
     with worker(helper, fixture.shards) as whole:
-        whole(request(0, layers), 1)
+        whole(request(0, layers, 511), 1)
+        # A helper can be returned unused and then checked out again.
+        whole(reset(447), 1)
+        whole(reset(), 1)
         check(whole(bytes(4), 5) == token, "Wrong full-stage token")
+        # A four-byte token whose low byte matches the opcode remains a token.
+        check(whole(struct.pack("<I", 0x52), 5) == bytes(4), "Reset confused with token ID")
     with worker(helper, fixture.shards) as prefix, worker(helper, fixture.shards, True) as suffix:
-        prefix(request(0, split), 1)
-        suffix(request(split, layers), 1)
+        prefix(request(0, split, 64), 1)
+        suffix(request(split, layers, 65), 1)
         hidden = prefix(bytes(4), 4097)
         check(hidden == ones and suffix(hidden, 5) == token, "Wrong split-stage output")
+        prefix(reset(), 1)
+        suffix(reset(1), 1)
+        check(prefix(bytes(4), 4097) == hidden, "Warm prefix changed the hidden row")
+        check(suffix(hidden, 5) == b"\xff" * 4, "Warm suffix ignored skip")
+        check(suffix(hidden, 5) == token, "Warm suffix changed the token")
         suffix(b"\xc0\x7f" + hidden[2:], 0)
     skip = struct.pack("<H", 1)
     with worker(helper, fixture.shards) as agent:
@@ -167,6 +183,22 @@ def exercise(helper, fixture, model):
     with worker(helper, fixture.shards, True) as child:
         child(request(0, 1), 1)
         child(struct.pack("<I", fixture.config["vocab_size"]), 0)
+    prefix = request(0, 1, 512)
+    for config, invalid in [
+        (prefix, b""), (prefix, b"\x52"), (prefix, reset()[:2]), (prefix, reset() + bytes(2)),
+        (prefix, b"\x53\x00\x00"), (prefix, reset(1)),
+        (request(0, 1, 63), reset()), (request(0, layers, 64), reset(1)),
+        (request(0, layers, 512), reset(448)), (request(split, layers, 512), reset(65535)),
+        (request(split, layers, 512), reset() + bytes(1)),
+    ]:
+        with worker(helper, fixture.shards, True) as child:
+            child(config, 1)
+            child(invalid, 0)
+    with worker(helper, fixture.shards, True) as child:
+        child(prefix, 1)
+        child(reset(), 0, truncated=True)
+    with worker(helper, fixture.shards, True) as child:
+        child(reset(), 0)  # Reset is never a substitute for stage initialization.
 
 
 def prompt_cache(helper, fixture, model):
@@ -188,7 +220,7 @@ def prompt_cache(helper, fixture, model):
         weights = mx.random.uniform(low=0, high=2 / width, shape=shape).astype(mx.bfloat16)
         fixture.write(key, raw(weights))
 
-    config = struct.pack("<BBBH", model, layers - 1, layers, 4)
+    config = struct.pack("<BBBH", model, layers - 1, layers, 66)
     with worker(helper, fixture.shards) as control:
         control(config, 1)
         check(control(zeros, 5) == bytes(4), "Unexpected empty-cache token")
@@ -200,6 +232,23 @@ def prompt_cache(helper, fixture, model):
             check(token == struct.pack("<I", 42), "Missing prior token in reference cache")
             expected = bytes([255]) * 4 if i < 2 else token
             check(skipped(row, 5) == expected, "Skipped prediction changed the next token")
+        skipped(reset(), 1)
+        check(skipped(zeros, 5) == bytes(4), "Suffix reused the previous sequence's KV")
+        skipped(reset(2), 1)
+        for i, row in enumerate((ones, zeros, zeros)):
+            expected = b"\xff" * 4 if i < 2 else token
+            check(skipped(row, 5) == expected, "Warm suffix failed to rebuild prompt KV")
+
+    with worker(helper, fixture.shards) as full:
+        full(struct.pack("<BBBH", model, 0, layers, 512), 1)
+        zero_input = struct.pack("<I", 1)
+        cold = full(zero_input, 5)
+        check(cold == bytes(4), "Unexpected cold token")
+        full(reset(1), 1)
+        check(full(bytes(4), 5) == b"\xff" * 4, "Warm full model ignored skip")
+        check(full(zero_input, 5) == struct.pack("<I", 42), "Warm full model missed its prompt")
+        full(reset(), 1)
+        check(full(zero_input, 5) == cold, "Full model leaked prior KV into the next prompt")
 
 
 def parity(helper, fixture, model, steps):
@@ -237,6 +286,7 @@ def parity(helper, fixture, model, steps):
                 fixture.write(key, raw(value))
         layers.append((layer, KVCache()))
 
+    reference = []
     with worker(helper, fixture.shards, True) as child:
         child(struct.pack("<BBBH", model, 0, len(layers), steps), 1)
         for i in range(steps):
@@ -245,7 +295,19 @@ def parity(helper, fixture, model, steps):
                 x = layer(x, cache=cache)
             got = child(struct.pack("<I", i + 1), 4097)
             check(got == raw(x), f"BF16 mismatch at token {i}")
+            if i < 3:
+                reference.append(got)
         child(bytes(4), 0)  # Reject a step past the negotiated context.
+    # Prime a different route, then reconstruct the original prefix. Check
+    # every byte, including routing order, as resident expert slots are reused.
+    with worker(helper, fixture.shards) as warm:
+        warm(struct.pack("<BBBH", model, 0, len(layers), 512), 1)
+        warm(bytes(4), 4097)
+        for _ in range(2):
+            warm(reset(), 1)
+            for i, expected in enumerate(reference):
+                got = warm(struct.pack("<I", i + 1), 4097)
+                check(got == expected, f"Warm BF16 mismatch at token {i}")
 
 
 def main():
@@ -269,7 +331,7 @@ def main():
             exercise(helper, fixture, model)
             prompt_cache(helper, fixture, model)
             parity(helper, fixture, model, args.steps)
-            print(f"{name} passed split and full synthetic stages and {args.steps} BF16 positions")
+            print(f"{name} passed cold and warm split and full stages and {args.steps} BF16 positions")
 
 
 def timeout(*_):

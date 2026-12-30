@@ -116,6 +116,7 @@ func (a *agent) advanceRemoteUpdateLocked(c command) {
 			return
 		}
 		u.State, u.deadline = "ready", time.Now().Add(updateRestartWindow)
+		a.purgeIdleLocked()
 	}
 	if a.updateBusyLocked() {
 		a.remoteUpdate = nil
