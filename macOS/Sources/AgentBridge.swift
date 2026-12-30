@@ -337,6 +337,8 @@ struct Session: Decodable, Identifiable {
 struct OpenCodeStatus: Decodable, Equatable {
     let enabled, active: Bool
     let status: String
+    var coder: Bool?
+    var coderPeers: Int?
 }
 
 struct ClusterGeneration: Decodable, Equatable {

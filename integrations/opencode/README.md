@@ -6,6 +6,8 @@ The [Ramo Agents source preview](AGENT_TASKS.md) adds [parallel OpenCode child s
 
 For code tasks with longer replies, the [isolated DeepSeek Q4 profile](AGENT_TASKS.md#longer-answers-with-q4) supports up to 512 reply tokens per child. It requires a source build and verified Q4 experts. Use the [quality benchmark](QUALITY.md) to compare correctly solved tasks per minute alongside latency, truncation and answer parity.
 
+For [Qwen Coder](QWEN_CODER.md) select the **ramo-coder** source preview. It can distribute concurrent text requests across an Apple silicon Mac and Linux AMD providers using Ramo's own connection. Each provider sees the full conversation for its assignment.
+
 ## Connect
 
 1. Ramo 0.39.0 supports the default profile. For a cluster, install Ramo on both computers and set up mutual trust. In **Cluster models** enable and prepare the same model on each Mac. On Linux use **Settings → DeepSeek V2 Lite · AMD GPU**. Select a [cluster](../../RESOURCES.md#create-a-cluster) on the requesting Mac. Ramo can run locally or select one eligible member with at least 2 GiB of capacity. See [automatic routing](../../CLUSTER_MODELS.md#automatic-routing).

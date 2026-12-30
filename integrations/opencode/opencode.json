@@ -25,6 +25,18 @@
     "summary": {
       "disable": true
     },
+    "ramo-coder": {
+      "mode": "primary",
+      "prompt": "Complete the task in full.",
+      "permission": {
+        "*": "deny"
+      },
+      "tools": {
+        "*": false
+      },
+      "description": "Text-only coding with Qwen Coder. Trusted cluster members can read the conversation.",
+      "model": "ramo/worker-qwen2.5-coder-7b-instruct-q4-k-m"
+    },
     "ramo-team": {
       "mode": "primary",
       "prompt": "Answer concisely. Use only the conversation. Never use tools.",
@@ -103,6 +115,15 @@
           "limit": {
             "context": 512,
             "output": 64
+          }
+        },
+        "worker-qwen2.5-coder-7b-instruct-q4-k-m": {
+          "name": "Qwen2.5 Coder 7B Instruct Q4_K_M · Ramo",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 2048,
+            "output": 512
           }
         },
         "worker-qwen3-30b-a3b-instruct-2507-8bit": {

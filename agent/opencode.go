@@ -18,9 +18,11 @@ import (
 const openCodeAddr = "127.0.0.1:19427"
 
 type openCodeView struct {
-	Enabled bool   `json:"enabled"`
-	Active  bool   `json:"active"`
-	Status  string `json:"status"`
+	Coder      *bool  `json:"coder,omitempty"`
+	CoderPeers int    `json:"coderPeers,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Active     bool   `json:"active"`
+	Status     string `json:"status"`
 }
 
 type openCodeBridge struct {
@@ -35,6 +37,13 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 		return nil
 	}
 	v := &openCodeView{Enabled: a.openCodeEnabled, Active: a.openCode != nil}
+	if a.coder != nil && !a.coder.provider {
+		enabled := a.coder.permitted("")
+		v.Coder = &enabled
+		if enabled && v.Active {
+			v.CoderPeers = len(a.coderTargetsLocked(time.Now()))
+		}
+	}
 	switch {
 	case !v.Enabled:
 		v.Status = "Off"
@@ -113,6 +122,7 @@ func (a *agent) stopOpenCodeLocked() {
 		return
 	}
 	a.openCode = nil
+	a.evictCoderLocked()
 	a.purgeIdleLocked()
 	if a.team != nil {
 		a.team.cancelLocked()
@@ -139,6 +149,9 @@ func (b *openCodeBridge) models() ([]string, bool) {
 		return nil, false
 	}
 	var ids []string
+	if a.coder.permitted("") {
+		ids = append(ids, coderModel)
+	}
 	var reserved map[string]time.Time
 	if a.team != nil {
 		reserved = a.team.reserved
@@ -328,6 +341,15 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(400, "Automatic session titles are disabled for Ramo.")
 		return
 	}
+	if req.Model == coderModel {
+		b, ok := h.backend.(*openCodeBridge)
+		if !ok {
+			reject(503, "The Ramo desktop bridge is required.")
+			return
+		}
+		b.serveCoderChat(w, r, req, prompt)
+		return
+	}
 	job := &openCodeJob{limit: req.limit(), updates: make(chan openCodeUpdate, 1)}
 	ctx, done := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer done()
@@ -343,6 +365,7 @@ func (h openCodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // A bounded mailbox holds only the latest cumulative text. A slow or
 // disconnected client must not block token processing or the agent lock.
 type openCodeJob struct {
+	finish                 string // Explicit reason when the backend can distinguish EOS at the limit.
 	observeWorker          func(agentResult)
 	hedgeStarted, hedgeWon bool
 	weightReadBytes        uint64
@@ -464,7 +487,9 @@ func (j *openCodeJob) respond(ctx context.Context, w http.ResponseWriter, req op
 				continue
 			}
 			finish := "stop"
-			if progress.tokens == j.limit {
+			if j.finish != "" {
+				finish = j.finish
+			} else if progress.tokens == j.limit {
 				finish = "length"
 			}
 			usage := map[string]int{"prompt_tokens": j.promptTokens, "completion_tokens": progress.tokens, "total_tokens": j.promptTokens + progress.tokens}

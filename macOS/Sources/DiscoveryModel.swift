@@ -321,6 +321,17 @@ final class DiscoveryModel: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func setCoder(_ enabled: Bool, fingerprint: String) -> Bool {
+        guard ready, let snapshot, snapshot.persistent, let access = snapshot.openCode,
+              let current = access.coder, current != enabled,
+              snapshot.fingerprint == fingerprint, Self.validFingerprint(fingerprint),
+              !enabled || (access.enabled && remembersSettings && !configuring &&
+                           !localRunActive && !providingBenchmark && canApproveFromSheet()) else { return false }
+        send(AgentCommand(op: "setCoder", fingerprint: fingerprint, modelEnabled: enabled))
+        return true
+    }
+
     func canSetOpenCode(_ enabled: Bool, fingerprint: String) -> Bool {
         guard ready, let snapshot, snapshot.persistent, let current = snapshot.openCode,
               current.enabled != enabled, snapshot.fingerprint == fingerprint,

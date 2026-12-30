@@ -111,23 +111,35 @@ func (b *openCodeBridge) beginAgents(ctx context.Context, n int) (*agentBatch, e
 	if a.openCode != b || !a.openCodeReadyLocked() || a.cluster == nil || a.cluster.invalid || a.stopGeneration != nil || a.in != nil || a.connecting != nil || len(a.out) != 0 {
 		return nil, dispatch.ErrUnavailable
 	}
+	if a.coder.busy() {
+		return nil, dispatch.ErrUnavailable
+	}
+	if n < 1 || n > 8 || a.team != nil && a.team.outstanding+n > 16 {
+		return nil, dispatch.ErrFull
+	}
+	a.evictCoderLocked()
+	return b.reserveBatchLocked(ctx, n), nil
+}
+func (b *openCodeBridge) reserveBatchLocked(ctx context.Context, n int) *agentBatch {
+	a := b.owner
 	if a.team == nil {
 		a.team = &agentTeam{queue: dispatch.New(16), preparing: make(chan struct{}, 1), active: make(map[*agentBatch]context.CancelFunc), reserved: make(map[string]time.Time)}
-	}
-	if n < 1 || n > 8 || a.team.outstanding+n > 16 {
-		return nil, dispatch.ErrFull
 	}
 	run, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	job := &agentBatch{openCodeBridge: b, ctx: run, group: a.cluster.ActiveID, size: n, id: randomID(), joins: make(map[string]chan peerPartner)}
 	a.team.active[job] = cancel
 	a.team.outstanding += n
 	a.changed()
-	return job, nil
+	return job
 }
 func (b *agentBatch) close() {
 	a := b.owner
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	b.closeLocked()
+}
+func (b *agentBatch) closeLocked() {
+	a := b.owner
 	if stop := a.team.active[b]; stop != nil {
 		stop()
 		delete(a.team.active, b)

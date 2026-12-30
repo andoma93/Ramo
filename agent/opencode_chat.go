@@ -42,7 +42,7 @@ type openCodeTurn struct {
 
 func (r openCodeRequest) limit() int {
 	maximum := maxAnswer
-	if r.Model == workerPrefix+q4DeepSeek {
+	if r.Model == workerPrefix+q4DeepSeek || r.Model == coderModel {
 		maximum = longAnswer
 	}
 	if r.MaxTokens != nil {
@@ -50,6 +50,9 @@ func (r openCodeRequest) limit() int {
 	}
 	if r.MaxCompletion != nil {
 		return min(maximum, *r.MaxCompletion)
+	}
+	if r.Model == coderModel {
+		return coderMaxReply
 	}
 	return maxAnswer
 }
@@ -113,6 +116,9 @@ func parseOpenCode(body []byte) (openCodeRequest, string, error) {
 		turns[1] == (openCodeTurn{"user", "Generate a title for this conversation:\n"})
 	raw, err := json.Marshal(turns)
 	if err != nil || len(raw) > 8192 {
+		if r.Model == coderModel {
+			return r, "", errors.New("Shorten the conversation to fit 8192 bytes and 1536 input tokens.")
+		}
 		return r, "", errors.New("Start a shorter conversation. The entire input must fit in 448 tokens.")
 	}
 	r.Messages = nil

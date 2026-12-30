@@ -291,6 +291,12 @@ The request starts with opcode 14, model code (3 for Qwen3 Instruct 8-bit or 4 f
 
 On a Mac, the provider replaces the empty catalog worker with a supervised stage and passes read-only verified shard descriptors in manifest order. The requester runs layers before the split. Both hosts keep a separate KV cache. The requester pipelines one prompt row ahead, checks response shapes and rejects an unexpected prediction or out-of-vocabulary token. Either party can close the session. A new sequence needs a fresh grant. See [Cluster models](../CLUSTER_MODELS.md) for user-facing limits.
 
+#### Qwen Coder conversations in the source preview
+
+The [dedicated OpenCode profile](../integrations/opencode/QWEN_CODER.md) requires local model permission on both sides. A requester needs an explicitly selected cluster. Linux checks its own active group if one is selected. Trusted members on a selected network can receive the `qwen-coder-v1` or `qwen-coder-4-v1` capability in the authenticated status reply's `Caller` field. These hints describe two or four GPU slots. Only the Mac named in the Linux permission can use this model. A missing capability leaves the local path available.
+
+Each [conversation](coder_transport.go) uses a new mutually authenticated TLS connection. The requester sends `qwen-coder-v1` with the current provider run and exact model revision. The provider reserves a slot before replying with `coderReady` and a fresh request ID. The next frame carries that ID, a bounded text conversation and its reply limit. **The provider can read the entire assigned conversation.** No model path, runtime options or executables come from the network. The request and response each use a four-byte big-endian size followed by JSON, limited to 16 KiB and 100 KiB respectively. The provider returns a single result with usage counts. A zero-value result indicates invalid input. Cancellation closes the connection. The requester can reschedule a failed reservation locally only before submission.
+
 #### Independent agent tasks in the source preview
 
 [OpenCode and the local batch API](../integrations/opencode/AGENT_TASKS.md) share a queue on the requesting Mac. Independent tasks require the exact `agents-v1` capability in the authenticated `nodeStatusReply.id`, readiness for the selected revision, a named cluster and mutual trust. The discovery version alone never enables this path. An older client can ignore the capability and continue to use phases 0–2.

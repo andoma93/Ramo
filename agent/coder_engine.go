@@ -1,0 +1,458 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	coderMaxPrompt   = 1536
+	coderMaxReply    = 512
+	coderModelSHA256 = "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c"
+	coderModelBytes  = 4683073536
+)
+
+var (
+	errCoderInput   = errors.New("unsupported Qwen Coder input")
+	errCoderRuntime = errors.New("Qwen Coder is unavailable")
+	errCoderReply   = errors.New("invalid Qwen Coder result")
+	errCoderDigest  = errors.New("Qwen Coder checkpoint verification failed")
+	errCoderGPU     = errors.New("Qwen Coder requires full GPU offload")
+)
+
+// The process belongs to one desktop agent. No path, option or endpoint
+// comes from the network. A warm process has no active conversation.
+type coderEngine struct {
+	server, model string
+	slots         int
+	mu            sync.Mutex
+	closed        bool
+	current       *coderRuntime
+}
+
+type coderRuntime struct {
+	ctx         context.Context
+	stop        context.CancelFunc
+	ready, done chan struct{}
+	startErr    error // published by closing ready
+	key         string
+	client      *http.Client
+	// Guarded by the engine lock. A canceled caller never stops a sibling.
+	users int
+	idle  *time.Timer
+}
+
+func newCoderEngine(server, model string, slots int) *coderEngine {
+	return &coderEngine{server: server, model: model, slots: slots}
+}
+
+func (e *coderEngine) evictLocked() {
+	if r := e.current; r != nil {
+		if r.idle != nil {
+			r.idle.Stop()
+		}
+		r.stop()
+		// Do not admit a replacement before the GPU allocation is gone.
+		<-r.done
+		e.current = nil
+	}
+}
+
+func (e *coderEngine) evict() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.evictLocked()
+}
+
+func (e *coderEngine) close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.closed = true
+	e.evictLocked()
+}
+
+func (e *coderEngine) acquireIf(cold func() bool) *coderRuntime {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || (e.slots != 2 && e.slots != 4) {
+		return nil
+	}
+	r := e.current
+	if r == nil || r.ctx.Err() != nil {
+		e.evictLocked()
+		if cold != nil && !cold() {
+			return nil
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		r = &coderRuntime{ctx: ctx, stop: stop, ready: make(chan struct{}), done: make(chan struct{})}
+		e.current = r
+		go r.serve(e.server, e.model, e.slots)
+	}
+	if r.users >= e.slots {
+		return nil
+	}
+	if r.idle != nil {
+		r.idle.Stop()
+		r.idle = nil
+	}
+	r.users++
+	return r
+}
+
+func (e *coderEngine) release(r *coderRuntime) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r.users--
+	if e.current != r || r.users != 0 {
+		return
+	}
+	select {
+	case <-r.ready:
+		if r.startErr != nil || r.ctx.Err() != nil {
+			e.evictLocked()
+			return
+		}
+	default:
+		// All requests disappeared during verification or startup.
+		e.evictLocked()
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(3*time.Minute, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.current == r && r.idle == timer && r.users == 0 {
+			e.evictLocked()
+		}
+	})
+	r.idle = timer
+}
+
+func (e *coderEngine) complete(ctx context.Context, turns []openCodeTurn, limit int) (coderAnswer, error) {
+	return e.completeIf(ctx, turns, limit, nil)
+}
+func (e *coderEngine) completeIf(ctx context.Context, turns []openCodeTurn, limit int, cold func() bool) (coderAnswer, error) {
+	messages, err := coderMessages(turns, limit)
+	if err != nil {
+		return coderAnswer{}, err
+	}
+	if ctx.Err() != nil {
+		return coderAnswer{}, ctx.Err()
+	}
+	r := e.acquireIf(cold)
+	if r == nil {
+		return coderAnswer{}, errCoderRuntime
+	}
+	defer e.release(r)
+	select {
+	case <-ctx.Done():
+		return coderAnswer{}, ctx.Err()
+	case <-r.ready:
+		if r.startErr != nil {
+			return coderAnswer{}, r.startErr
+		}
+	}
+	request, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	defer context.AfterFunc(r.ctx, cancel)()
+	return r.chat(request, messages, limit)
+}
+
+type coderMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+func coderMessages(turns []openCodeTurn, limit int) ([]coderMessage, error) {
+	if limit < 1 || limit > coderMaxReply || len(turns) < 1 || len(turns) > 64 || turns[len(turns)-1].Role != "user" {
+		return nil, errCoderInput
+	}
+	out := make([]coderMessage, 0, len(turns))
+	size, user := 0, false
+	for _, t := range turns {
+		size += len(t.Text)
+		if size > 8192 || !utf8.ValidString(t.Text) || strings.TrimSpace(t.Text) == "" ||
+			t.Role != "user" && t.Role != "system" && (t.Role != "assistant" || !user) ||
+			strings.Contains(t.Text, "<|im_start|>") || strings.Contains(t.Text, "<|im_end|>") || strings.Contains(t.Text, "<|endoftext|>") {
+			return nil, errCoderInput
+		}
+		user = user || t.Role == "user"
+		out = append(out, coderMessage{t.Role, t.Text})
+	}
+	return out, nil
+}
+
+func coderFile(path string, executable bool) bool {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0022 == 0 &&
+		(!executable || info.Mode().Perm()&0100 != 0)
+}
+
+func verifyCoderModel(ctx context.Context, path string) bool {
+	if !coderFile(path, false) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || info.Size() != coderModelBytes {
+		return false
+	}
+	h := sha256.New()
+	buf := make([]byte, 1024*1024)
+	for ctx.Err() == nil {
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if err == io.EOF {
+			return hex.EncodeToString(h.Sum(nil)) == coderModelSHA256
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// Only the startup trace is retained, in memory, to verify real GPU
+// placement. Drop it before the first user request. Never pipe output to
+// the desktop protocol or its logs, even if server startup fails.
+type coderTrace struct {
+	mu      sync.Mutex
+	data    []byte
+	discard bool
+}
+
+func (l *coderTrace) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.discard {
+		l.data = append(l.data, p[:min(len(p), 1<<20-len(l.data))]...)
+	}
+	return len(p), nil
+}
+
+var (
+	coderBuild    = regexp.MustCompile(`\bbuild 13837,|version:\s*b?13837(\s|$)`)
+	coderLayers   = regexp.MustCompile(`offloaded 29/29 layers to GPU\b`)
+	coderBuffer   = regexp.MustCompile(`\b(Metal|MTL|Vulkan)\d*(?:_Mapped)?\s+model buffer size`)
+	coderSoftware = regexp.MustCompile(`(?i)llvmpipe|lavapipe|swiftshader`)
+)
+
+func (l *coderTrace) gpu(osName string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	trace := l.data
+	l.data, l.discard = nil, true
+	device := coderBuffer.FindSubmatch(trace)
+	return coderLayers.Match(trace) && !coderSoftware.Match(trace) && len(device) == 2 &&
+		(osName == "darwin" && (string(device[1]) == "Metal" || string(device[1]) == "MTL") ||
+			osName == "linux" && string(device[1]) == "Vulkan")
+}
+
+func (r *coderRuntime) serve(server, model string, slots int) {
+	defer close(r.done)
+	defer r.stop()
+	startup, cancel := context.WithTimeout(r.ctx, 3*time.Minute)
+	defer cancel()
+	var exit <-chan struct{}
+	var dir string
+	dir, exit, r.startErr = r.start(startup, server, model, slots)
+	cancel()
+	close(r.ready)
+	if r.startErr != nil {
+		r.stop()
+	}
+	if exit != nil {
+		<-exit
+	}
+	r.stop()
+	if r.client != nil {
+		r.client.CloseIdleConnections()
+	}
+	if dir != "" {
+		os.RemoveAll(dir)
+	}
+}
+
+func (r *coderRuntime) start(ctx context.Context, server, model string, slots int) (string, <-chan struct{}, error) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" || !coderFile(server, true) {
+		return "", nil, errCoderRuntime
+	}
+	if !verifyCoderModel(ctx, model) {
+		return "", nil, errCoderDigest
+	}
+	// Short private path fits sockaddr_un on both platforms. This build
+	// accepts a .sock host, so there is no TCP port to discover or claim.
+	dir, err := os.MkdirTemp("/tmp", "ramo-coder-")
+	if err != nil {
+		return "", nil, errCoderRuntime
+	}
+	env := []string{"HOME=" + dir, "TMPDIR=" + dir, "MESA_SHADER_CACHE_DISABLE=true"}
+	version := exec.CommandContext(ctx, server, "--version")
+	version.Dir, version.Env = dir, env
+	output, err := version.CombinedOutput()
+	if err != nil || !coderBuild.Match(output) {
+		return dir, nil, errCoderRuntime
+	}
+	socket, auth := filepath.Join(dir, "worker.sock"), filepath.Join(dir, "auth")
+	r.key = randomID() + randomID()
+	if os.WriteFile(auth, []byte(r.key+"\n"), 0600) != nil {
+		return dir, nil, errCoderRuntime
+	}
+	r.client = coderClient(socket)
+	cmd := exec.CommandContext(r.ctx, server,
+		"--model", model, "--alias", coderModel, "--host", socket, "--api-key-file", auth,
+		"--offline", "--no-webui", "--no-agent", "--no-slots", "--parallel", strconv.Itoa(slots),
+		"--ctx-size", strconv.Itoa((coderMaxPrompt+coderMaxReply)*slots), "--no-context-shift",
+		"--n-gpu-layers", "99", "--fit", "off", "--temp", "0", "--seed", "42",
+		"--no-cache-prompt", "--cache-ram", "0", "--sleep-idle-seconds", "240",
+		"--verbosity", "4", "--log-colors", "off")
+	trace := new(coderTrace)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, trace, trace
+	if cmd.Start() != nil {
+		return dir, nil, errCoderRuntime
+	}
+	exit := make(chan struct{})
+	go func() { cmd.Wait(); r.stop(); close(exit) }()
+	for ctx.Err() == nil {
+		probe, stop := context.WithTimeout(ctx, 2*time.Second)
+		var health struct{ Status string }
+		err := r.request(probe, "/health", nil, &health)
+		stop()
+		if err == nil && health.Status == "ok" {
+			if os.Remove(auth) != nil {
+				return dir, exit, errCoderRuntime
+			}
+			if !trace.gpu(runtime.GOOS) {
+				return dir, exit, errCoderGPU
+			}
+			_, err := r.chat(ctx, []coderMessage{{"user", "Reply with the single word Ready."}}, 16)
+			return dir, exit, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return dir, exit, errCoderRuntime
+}
+
+func coderClient(socket string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			},
+			DisableCompression: true, MaxResponseHeaderBytes: 16 << 10,
+			MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func (r *coderRuntime) request(ctx context.Context, endpoint string, input, output any) error {
+	method := http.MethodGet
+	var body []byte
+	if input != nil {
+		method = http.MethodPost
+		b, err := json.Marshal(input)
+		if err != nil {
+			return errCoderInput
+		}
+		body = b
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+endpoint, bytes.NewReader(body))
+	if err != nil {
+		return errCoderRuntime
+	}
+	if input != nil {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+r.key)
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return errCoderRuntime
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errCoderRuntime
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	if err != nil || len(raw) > 65536 || !utf8.Valid(raw) || json.Unmarshal(raw, output) != nil {
+		return errCoderReply
+	}
+	return nil
+}
+
+func (r *coderRuntime) chat(ctx context.Context, messages []coderMessage, limit int) (coderAnswer, error) {
+	// Count the complete model-specific chat template, including role markers,
+	// before starting inference. Never let a long history shorten the reply.
+	var template struct{ Prompt string }
+	if err := r.request(ctx, "/apply-template", map[string]any{"messages": messages}, &template); err != nil {
+		return coderAnswer{}, err
+	}
+	if template.Prompt == "" {
+		return coderAnswer{}, errCoderReply
+	}
+	var ids struct{ Tokens []int }
+	if err := r.request(ctx, "/tokenize", map[string]any{"content": template.Prompt, "parse_special": true, "add_special": true}, &ids); err != nil {
+		return coderAnswer{}, err
+	}
+	if len(ids.Tokens) < 1 || len(ids.Tokens) > coderMaxPrompt {
+		return coderAnswer{}, errCoderInput
+	}
+	payload := map[string]any{"model": coderModel, "messages": messages, "max_tokens": limit,
+		"temperature": 0, "seed": 42, "stream": false, "cache_prompt": false}
+	var reply struct {
+		Model   string
+		Error   any
+		Choices []struct {
+			Message struct {
+				Role, Content string
+				Tools         []json.RawMessage `json:"tool_calls"`
+				Function      any               `json:"function_call"`
+			}
+			Finish string `json:"finish_reason"`
+		}
+		Usage struct {
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+		}
+	}
+	if err := r.request(ctx, "/v1/chat/completions", payload, &reply); err != nil {
+		return coderAnswer{}, err
+	}
+	if reply.Model != coderModel || reply.Error != nil || len(reply.Choices) != 1 {
+		return coderAnswer{}, errCoderReply
+	}
+	c := reply.Choices[0]
+	m := c.Message
+	answer := coderAnswer{Text: m.Content, PromptTokens: reply.Usage.Prompt,
+		CompletionTokens: reply.Usage.Completion, Finish: c.Finish}
+	if m.Role != "assistant" || len(m.Tools) != 0 || m.Function != nil || !validCoderReply(answer, limit) {
+		return coderAnswer{}, errCoderReply
+	}
+	return answer, nil
+}

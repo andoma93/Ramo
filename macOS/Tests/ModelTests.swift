@@ -1056,6 +1056,19 @@ struct ModelTests {
         foreground = false
         stateBefore.openCode = OpenCodeStatus(enabled: true, active: true, status: "Active")
         agent.receive!(stateBefore)
+        precondition(!model.setCoder(true, fingerprint: ourKey))
+        stateBefore.openCode?.coder = false
+        agent.receive!(stateBefore)
+        precondition(!model.setCoder(true, fingerprint: ourKey))
+        foreground = true
+        precondition(!model.setCoder(true, fingerprint: peerKey))
+        precondition(model.setCoder(true, fingerprint: ourKey))
+        precondition(agent.take("setCoder").modelEnabled == true)
+        stateBefore.openCode?.coder = true
+        agent.receive!(stateBefore)
+        foreground = false
+        precondition(model.setCoder(false, fingerprint: ourKey))
+        precondition(agent.take("setCoder").modelEnabled == false)
         precondition(model.setOpenCode(false, fingerprint: ourKey))
         precondition(agent.take("setOpenCode").openCodeEnabled == false)
         var peer = stateBefore.peers[0]

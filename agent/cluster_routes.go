@@ -19,7 +19,9 @@ type clusterAdvert struct {
 	Ready  byte   `json:"ready"`
 }
 type clusterRoute struct {
+	coderSlots             int
 	continuous, q4, longQ4 bool
+	coder                  bool
 	clusterAdvert
 	pin, peer     string
 	legacy        bool
@@ -36,6 +38,14 @@ func (p clusterAdvert) valid() bool {
 
 // The long profile is additive and requires the original Q4 transport.
 func (device *clusterRoute) readAgentCapabilities(answer packet) {
+	device.coder = answer.Caller == coderCapability || answer.Caller == coderFourCapability
+	device.coderSlots = 0
+	if device.coder {
+		device.coderSlots = 2
+	}
+	if answer.Caller == coderFourCapability {
+		device.coderSlots = 4
+	}
 	device.agents = answer.Id == agentCapability
 	device.paired = device.agents && answer.Revision == agentPairCapability
 	device.continuous = device.agents && device.OS == "Linux" && (answer.Revision == continuousCapability || answer.Revision == q4Capability)
@@ -68,6 +78,14 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 		}
 	}
 	out := &packet{Op: "nodeStatusReply", Run: a.run, Node: info}
+	// Older strict decoders recognize Caller but ignore it on this reply.
+	// Coder has an independent approval and no large-model bit.
+	if a.coderAvailableLocked(pin) {
+		out.Caller = coderCapability
+		if a.coder.engine.slots == 4 {
+			out.Caller = coderFourCapability
+		}
+	}
 	if info.Ready != 0 {
 		out.Id = agentCapability
 		if a.vulkanReadyLocked() && info.Ready&(1<<vulkanModelCode) != 0 {

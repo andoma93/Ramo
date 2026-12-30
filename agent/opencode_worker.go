@@ -19,7 +19,7 @@ func workerTranscript(model, prompt string) (string, bool) {
 		return "", false
 	}
 	instruction := workerInstruction
-	if model == q4DeepSeek {
+	if model == q4DeepSeek || workerPrefix+model == coderModel {
 		instruction = "Complete the task in full."
 	}
 	if turns[0].Text != instruction {

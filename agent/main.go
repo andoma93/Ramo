@@ -28,6 +28,7 @@ const MiB = 1 << 20
 const reviewTime = 60 * time.Second
 
 type agent struct {
+	coder                *coderNode
 	q4Loading            *modelstore.Store
 	q4Cancel             context.CancelFunc
 	q4                   *modelstore.Store
@@ -348,6 +349,7 @@ func (a *agent) tick() {
 	a.hardware.AvailableMiB = available
 	defer a.mu.Unlock()
 	a.applyPressureLocked(available)
+	a.checkCoderLocked()
 	a.checkIdleLocked(available)
 	if a.diagnosticsEnabled && !a.diagnosticsAllowed() {
 		a.diagnosticsEnabled = false
@@ -406,6 +408,9 @@ func (a *agent) action(c command) {
 			a.applyRiskLocked()
 			a.configureLocked(command{Op: "configure", Links: c.Links, Offer: true, Limit: max(1, a.riskLimitLocked())})
 		}
+		return
+	case "setCoder":
+		a.setCoderLocked(c)
 		return
 	case "setOpenCode":
 		a.setOpenCodeLocked(c)
@@ -658,6 +663,10 @@ func main() {
 	a.expert = bundledExpert(path)
 	a.openCodeEnabled = a.openCodeAllowed()
 	a.initVulkan(path)
+	a.coder = desktopCoder()
+	if a.coder != nil {
+		defer a.coder.engine.close()
+	}
 	if a.expert != "" && a.vulkan == "" {
 		a.prepareRoutedLocked()
 	}

@@ -1,5 +1,7 @@
 # Compare correct OpenCode answers per minute
 
+This page documents the earlier, fixed-placement adapter. For normal use or a dynamic comparison through the app, see [Qwen Coder in Ramo](QWEN_CODER.md).
+
 Use the same [public Python tasks](quality_workloads.json), [seven cases per function](quality_cases.py) and [isolated evaluator](QUALITY.md#grading-boundary) for both models. Each measured group creates one parent and four independent text-only child sessions. Time includes queueing and ends at the last answer. Model downloads, verification, starting OpenCode and grading are outside the clock.
 
 | Experiment | Mac only | Mac and PC |
@@ -7,7 +9,7 @@ Use the same [public Python tasks](quality_workloads.json), [seven cases per fun
 | DeepSeek V2 Lite Chat with Q4 experts | Ramo's local worker | Ramo's automatic placement on Metal and Vulkan |
 | Qwen2.5 Coder 7B Instruct Q4_K_M | Two or four local llama.cpp slots | Same Mac capacity plus two PC slots, two tasks per machine |
 
-Qwen is an **experimental benchmark adapter**. It uses a private worker process on each computer and an existing authenticated connection between them. The app does not download this model or advertise it to peers. DeepSeek uses Ramo's native transport, scheduling and model cache. Compare the cluster against the **same model on the Mac** first. A difference between model totals also reflects the runtime, tokenizer, cache policy and placement.
+The **experimental Qwen adapter** here uses a private worker process on each computer and an existing authenticated connection between them. It runs independently of the app's Qwen Coder permission. DeepSeek uses Ramo's native transport, scheduling and model cache. Compare the cluster against the **same model on the Mac** first. A difference between model totals also reflects the runtime, tokenizer, cache policy and placement.
 
 ## Prepare
 

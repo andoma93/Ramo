@@ -4,11 +4,12 @@ Use --isolated for a fresh temporary server, or start OpenCode with the
 dedicated Ramo profile in an empty directory. Existing servers save sessions
 locally. Prompts can reach trusted cluster members.
 Each argument is one task. Only pass text you intend to share.
-The Qwen Coder worker profile is private to the coder_trials benchmark.
+Use --isolated --qwen-coder for independent Qwen Coder requests.
 
 Examples
   python3 integrations/opencode/parallel.py --isolated "Explain BFS" "Explain DFS"
   python3 integrations/opencode/parallel.py --isolated --q4 --max-tokens 256 "Implement BFS" "Implement DFS"
+  python3 integrations/opencode/parallel.py --isolated --qwen-coder "Implement BFS" "Implement DFS"
   python3 integrations/opencode/parallel.py --port 4096 "Explain BFS" "Explain DFS"
 """
 
@@ -37,6 +38,8 @@ MIXED_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-mi
 Q4_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-q4"}
 QWEN_CODER_MODEL = {"providerID": "ramo", "modelID": "worker-qwen2.5-coder-7b-instruct-q4-k-m"}
 Q4_INSTRUCTION = "Complete the task in full."
+CODER_PROMPT_TOKENS = 1536
+CODER_CONTEXT = CODER_PROMPT_TOKENS + 512
 Q4_TIMEOUT_MS = 1_800_000
 DENY = [{"permission": "*", "pattern": "*", "action": "deny"}]
 MAX_REPLY = 1 << 20
@@ -101,7 +104,7 @@ def check_profile(config, *, mixed_q4=False, q4=False, qwen_coder=False):
                 and provider["npm"] == "@ai-sdk/openai-compatible"
                 and host and 1 <= int(host[1]) <= 65535 and worker["prompt"] == instruction
                 and model["tool_call"] is False and type(limit) is int and 1 <= limit <= (512 if extended else 64)
-                and model["limit"]["context"] == (1024 if extended else 512)
+                and model["limit"]["context"] == (CODER_CONTEXT if qwen_coder else 1024 if extended else 512)
                 and worker["model"] == "ramo/" + expected["modelID"] and worker["mode"] == "subagent"
                 and not worker.get("disable") and worker["permission"] == {"*": "deny"}
                 and worker["tools"].get("*") is False and len(worker["tools"]) == 1
@@ -133,7 +136,7 @@ def answer(doc, sid, limit, *, mixed_q4=False, q4=False, qwen_coder=False):
                 or info["agent"] != AGENT or any(info[k] != v for k, v in expected.items())
                 or not re.fullmatch(r"msg_[a-zA-Z0-9]{1,80}", info["id"])
                 or info["finish"] not in ("stop", "length")
-                or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= 448
+                or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= (CODER_PROMPT_TOKENS if qwen_coder else 448)
                 or type(tokens["output"]) is not int or not 1 <= tokens["output"] <= limit
                 or not isinstance(parts, list)):
             raise ValueError("OpenCode did not complete the requested Ramo subagent task.")
@@ -233,7 +236,7 @@ def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen
     entry = models.pop(MODEL["modelID"])
     if q4 or qwen_coder:
         entry["name"] = "Qwen2.5 Coder 7B Instruct · Q4_K_M" if qwen_coder else "DeepSeek V2 Lite Chat · Q4 experts"
-        entry["limit"] = {"context": 1024, "output": 128}
+        entry["limit"] = {"context": CODER_CONTEXT if qwen_coder else 1024, "output": 128}
         config["agent"][AGENT]["prompt"] = Q4_INSTRUCTION
         # A long reply can remain queued behind another child. No partial
         # answer reaches OpenCode while the worker is generating.
@@ -277,23 +280,28 @@ def main(argv=None):
     mode.add_argument("--port", type=int, default=4096, help="Local OpenCode server port (default 4096).")
     mode.add_argument("--isolated", action="store_true", help="Run OpenCode with temporary settings and sessions.")
     parser.add_argument("--ramo-port", type=int, help="Local Ramo port with --isolated (default 19427).")
-    parser.add_argument("--max-tokens", type=int, help="Reply limit per child with --isolated (1 to 64, or 1 to 512 with --q4).")
+    parser.add_argument("--max-tokens", type=int,
+                        help="Reply limit per child with --isolated (1 to 64, or 1 to 512 with --q4 or --qwen-coder).")
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--mixed-q4", action="store_true",
                            help="Allow verified 4-bit routed experts on the Vulkan peer with --isolated. Answers may change.")
     precision.add_argument("--q4", action="store_true",
                            help="Require 4-bit routed experts on every worker with --isolated. Defaults to 128 reply tokens.")
+    precision.add_argument("--qwen-coder", action="store_true",
+                           help="Use Qwen2.5 Coder on Ramo with --isolated. Defaults to 512 reply tokens.")
     parser.add_argument("prompts", nargs="+", help="One quoted prompt per subagent.")
     args = parser.parse_args(argv)
     try:
         if args.isolated:
             validate(args.prompts)
             port = 19427 if args.ramo_port is None else args.ramo_port
-            with isolated(port, max_tokens=args.max_tokens, mixed_q4=args.mixed_q4, q4=args.q4) as (port, password):
-                result = run(port, args.prompts, password=password, mixed_q4=args.mixed_q4, q4=args.q4)
+            profile = dict(mixed_q4=args.mixed_q4, q4=args.q4, qwen_coder=args.qwen_coder)
+            limit = 512 if args.qwen_coder and args.max_tokens is None else args.max_tokens
+            with isolated(port, max_tokens=limit, **profile) as (port, password):
+                result = run(port, args.prompts, password=password, **profile)
         else:
-            if args.ramo_port is not None or args.max_tokens is not None or args.mixed_q4 or args.q4:
-                parser.error("--ramo-port, --max-tokens, --mixed-q4 and --q4 require --isolated.")
+            if args.ramo_port is not None or args.max_tokens is not None or args.mixed_q4 or args.q4 or args.qwen_coder:
+                parser.error("--ramo-port, --max-tokens, --mixed-q4, --q4 and --qwen-coder require --isolated.")
             result = run(args.port, args.prompts)
         print(json.dumps(result, indent=2))
     except ValueError as exc:

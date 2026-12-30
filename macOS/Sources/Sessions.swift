@@ -902,7 +902,7 @@ struct DevicesSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text("Choose ramo for a short answer or ramo-team for two opinions and a final answer on this Mac. Ramo decides where to run each task and when to run both at once.")
-            if model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
+            if model.snapshot?.openCode?.coder != true && model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
                 Label("Choose a cluster model before asking your first question.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
             }
@@ -1157,7 +1157,7 @@ struct DevicesSheet: View {
     }
 
     @ViewBuilder private var modelGuide: some View {
-        if model.snapshot?.openCode?.active == true,
+        if model.snapshot?.openCode?.active == true, model.snapshot?.openCode?.coder != true,
            model.snapshot?.clusterModels?.contains(where: { $0.large && $0.enabled }) != true {
             Label("To use OpenCode, set up a model on this Mac.", systemImage: "info.circle")
         } else if let message = Self.connectionHint(model) {
@@ -1193,6 +1193,27 @@ struct DevicesSheet: View {
                 if model.providingBenchmark { WholeBenchmarkStatus(model: model) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let snapshot = model.snapshot, let access = snapshot.openCode, let enabled = access.coder {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle(isOn: Binding(get: { enabled }, set: {
+                                    model.setCoder($0, fingerprint: snapshot.fingerprint)
+                                })) {
+                                    Label("Qwen Coder 7B", systemImage: "chevron.left.forwardslash.chevron.right")
+                                        .font(.headline)
+                                }
+                                .toggleStyle(.switch)
+                                .disabled(!access.enabled && !enabled)
+                                Text(access.enabled ? "Choose ramo-coder in OpenCode. Independent tasks can send the full conversation to trusted computers in this cluster." : "Enable OpenCode to use Qwen Coder.")
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if enabled && access.active {
+                                    Text((access.coderPeers ?? 0) > 0 ? "Ready on this Mac and \(access.coderPeers ?? 0) more" : "This Mac only")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.callout)
+                            .padding(16)
+                            .background(.tint.opacity(enabled ? 0.06 : 0.025), in: RoundedRectangle(cornerRadius: 13))
+                        }
                         if let snapshot = model.snapshot, let items = snapshot.clusterModels, !items.isEmpty {
                             let large = items.filter(\.large)
                             let other = items.filter { !$0.large }

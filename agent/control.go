@@ -114,6 +114,12 @@ func (a *agent) serve(ctx context.Context, raw net.Conn, link string) {
 		return
 	}
 	switch p.Op {
+	case coderCapability:
+		ok := p == coderHello(a.run)
+		a.mu.Unlock()
+		if ok {
+			a.serveCoder(ctx, c, link, pin)
+		}
 	case "nodeStatus":
 		response := a.nodeResponseLocked(p, pin)
 		a.mu.Unlock()
@@ -494,6 +500,7 @@ func (a *agent) transition(s *session, p packet, provider bool) bool {
 		if p.Op != "accept" || s.accepted || p.Mib != s.Mib || p.Seconds != s.Seconds || !a.admitLocked(s) {
 			return false
 		}
+		a.evictCoderLocked()
 		// Idle workers have no claim on a new grant. Retain at most the
 		// matching caller's eligible workers while the model is selected.
 		for _, idle := range slices.Clone(a.idle) {

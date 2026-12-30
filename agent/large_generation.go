@@ -79,6 +79,7 @@ func (a *agent) generationLocked(c command) {
 		g.Status = "Enable this model in the full Ramo app on Apple silicon."
 		return
 	}
+	a.evictCoderLocked()
 	// Freeze routes and a separate TLS allowlist for each attempt. A later
 	// discovery update cannot redirect the prompt to another trusted device.
 	var targets []generationAttempt

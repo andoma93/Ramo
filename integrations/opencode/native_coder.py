@@ -1,0 +1,332 @@
+"""Measure Qwen Coder on Ramo's native OpenCode bridge.
+
+Start local-only and cluster trials on the same bridge by choosing the same
+port twice. The local side always sends X-Ramo-Local-Only. Only the original
+public tasks are submitted. Grading starts after all timed trials.
+
+Example
+  python3 native_coder.py --local-port 19427 --cluster-port 19427 --warmup
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
+import http.client
+import http.server
+import json
+import re
+import sys
+import threading
+import time
+
+import coder_trials
+import parallel
+import quality_rates
+import quality_trials
+
+
+MODEL = parallel.QWEN_CODER_MODEL["modelID"]
+CAPS = (512, 256, 128)
+MAX_STREAM = 1 << 20
+
+
+class TrialError(RuntimeError):
+    """Fixed diagnostic messages that exclude untrusted input and output."""
+
+
+def parse_stream(raw, cap):
+    """Accept only the bridge's text-only stream ending in one usage event."""
+    text, finish, usage, done = [], None, None, False
+    for line in raw.decode("utf-8").split("\n"):
+        line = line.rstrip("\r")
+        if not line or line.startswith(":"):
+            continue
+        if done or not line.startswith("data: "):
+            raise TrialError("Unexpected event after or outside the Ramo stream.")
+        if line == "data: [DONE]":
+            done = True
+            continue
+        frame = json.loads(line[6:])
+        if (frame["model"] != MODEL or frame["object"] != "chat.completion.chunk"
+                or frame.get("error") or usage is not None):
+            raise TrialError("Unexpected model, stream error or repeated usage.")
+        if not frame["choices"]:
+            if frame["choices"] != [] or finish is None:
+                raise TrialError("Unexpected usage event.")
+            usage = frame["usage"]
+            continue
+        choice, = frame["choices"]
+        delta = choice["delta"]
+        if (finish is not None or choice["index"] != 0 or set(delta) - {"role", "content"}
+                or delta.get("role", "assistant") != "assistant"):
+            raise TrialError("Unexpected assistant content.")
+        text.append(delta.get("content", ""))
+        finish = choice["finish_reason"]
+    answer = "".join(text)
+    if not done or not answer.strip() or finish not in ("stop", "length") or not usage:
+        raise TrialError("Incomplete Ramo completion or missing usage.")
+    prompt, reply = usage["prompt_tokens"], usage["completion_tokens"]
+    if (type(prompt) is not int or not 1 <= prompt <= parallel.CODER_PROMPT_TOKENS or type(reply) is not int or not 1 <= reply <= cap
+            or finish == "length" and reply != cap or usage["total_tokens"] != prompt + reply):
+        raise TrialError("Invalid token usage or requested ceiling exceeded.")
+    return dict(text=answer, finish=finish, prompt_tokens=prompt, completion_tokens=reply)
+
+
+def forward(port, local, prompt, cap):
+    # Rebuild the validated envelope. No credentials, working directory,
+    # session identifiers or other OpenCode environment data cross this hop.
+    payload = dict(model=MODEL, stream=True, max_tokens=cap, stream_options={"include_usage": True},
+                   messages=[dict(role="system", content=parallel.Q4_INSTRUCTION), dict(role="user", content=prompt)])
+    headers = {"Content-Type": "application/json"}
+    if local:
+        headers["X-Ramo-Local-Only"] = "1"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1810)
+    try:
+        conn.request("POST", "/v1/chat/completions", json.dumps(payload), headers)
+        res = conn.getresponse()
+        if res.status != 200 or res.headers.get_content_type() != "text/event-stream":
+            raise TrialError(f"Expected a Ramo stream, received HTTP {res.status}.")
+        placement = res.getheader("X-Ramo-Placement")
+        if placement not in ("local", "remote") or local and placement != "local":
+            raise TrialError("Missing or unexpected Ramo placement.")
+        timing = dict(placement=placement)
+        for key in ("Queue", "Run"):
+            value = res.getheader("X-Ramo-" + key + "-Ms")
+            if value is not None:
+                if not re.fullmatch(r"[0-9]{1,7}", value):
+                    raise TrialError("Invalid Ramo timing header.")
+                timing[key.lower() + "_ms"] = int(value)
+        raw = res.read(MAX_STREAM + 1)
+        if len(raw) > MAX_STREAM:
+            raise TrialError("Oversized Ramo stream.")
+        return raw, parse_stream(raw, cap), timing
+    finally:
+        conn.close()
+
+
+def warmup(port, local):
+    start = time.monotonic_ns()
+
+    def request(i):
+        _, _, timing = forward(port, local, f"Reply with only the number {i}.", 16)
+        return timing["placement"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        placements = list(pool.map(request, range(1, 7)))
+    return dict(elapsed_ms=round((time.monotonic_ns()-start)/1e6), remote_completions=placements.count("remote"))
+
+
+class Relay:
+    """One loopback-only observer per budget. All scheduling belongs to Ramo."""
+
+    def __init__(self, port, local, cap):
+        self.port, self.local, self.cap = port, local, cap
+        self.prompts = quality_trials.workload(cap)
+        self.lock = threading.Lock()
+        self.receipts = {}
+        self.error = None
+
+    def dispatch(self, doc):
+        try:
+            index = coder_trials.task_id(doc, self.prompts, self.cap)
+            with self.lock:
+                if index in self.receipts:
+                    raise TrialError("Duplicate OpenCode child request.")
+                self.receipts[index] = None
+            start = time.monotonic_ns()
+            raw, answer, timing = forward(self.port, self.local, self.prompts[index], self.cap)
+            end = time.monotonic_ns()
+            with self.lock:
+                self.receipts[index] = (answer, start, end, timing)
+            return raw
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, http.client.HTTPException,
+                RecursionError, TrialError) as err:
+            with self.lock:
+                if self.error is None:
+                    self.error = err if isinstance(err, TrialError) else TrialError("Invalid or missing Ramo receipt.")
+            raise self.error from None
+
+    @contextmanager
+    def server(self):
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), coder_trials.Handler) as server:
+            server.dispatch = self.dispatch
+            threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+            try:
+                with parallel.isolated(server.server_port, max_tokens=self.cap, qwen_coder=True) as credentials:
+                    yield credentials
+            finally:
+                server.shutdown()
+
+    def validate(self, origin, results):
+        if self.error:
+            raise self.error
+        if len(results) != 4 or len(self.receipts) != 4 or not all(self.receipts.values()):
+            raise TrialError("Missing child completion.")
+        rows = []
+        for i, row in enumerate(results):
+            answer, start, end, timing = self.receipts[i]
+            if (start < origin or end <= start or answer["text"].strip() != row["text"].strip()
+                    or any(row[k] != answer[k] for k in ("finish", "prompt_tokens", "completion_tokens"))):
+                raise TrialError("OpenCode result differs from the measured Ramo completion.")
+            rows.append(dict(answer, **timing, arrival_ms=round((start-origin)/1e6, 3),
+                             end_ms=round((end-origin)/1e6, 3)))
+        return rows
+
+
+def measure(port, local, caps):
+    # Three independent servers have different output ceilings. Include the
+    # parent and child sessions from the shared start to the last response.
+    relays = {cap: Relay(port, local, cap) for cap in caps}
+    with ExitStack() as stack:
+        servers = {cap: stack.enter_context(relay.server()) for cap, relay in relays.items()}
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(caps)))
+
+        def run(cap):
+            server, password = servers[cap]
+            result = parallel.run(server, relays[cap].prompts, password=password, qwen_coder=True)
+            return time.monotonic_ns(), result["results"]
+
+        origin = time.monotonic_ns()
+        try:
+            groups = dict(zip(caps, pool.map(run, caps)))
+        except (ValueError, OSError, http.client.HTTPException):
+            for relay in relays.values():
+                if relay.error:
+                    raise relay.error from None
+            raise
+        elapsed = round((max(end for end, _ in groups.values()) - origin)/1e6)
+        replies = {cap: relays[cap].validate(origin, results) for cap, (_, results) in groups.items()}
+    return elapsed, replies
+
+
+def total(tasks, elapsed):
+    return dict(elapsed_ms=elapsed, tasks=len(tasks), solved=sum(x["solved"] for x in tasks),
+                solved_at_least_128_tokens=sum(x["solved"] and x["completion_tokens"] >= 128 for x in tasks),
+                solved_at_least_256_tokens=sum(x["solved"] and x["completion_tokens"] >= 256 for x in tasks),
+                passed=sum(x["passed"] for x in tasks), cases=sum(x["cases"] for x in tasks),
+                truncated=sum(x["status"] == "truncated" for x in tasks),
+                completion_tokens=sum(x["completion_tokens"] for x in tasks),
+                remote_completions=sum(x["placement"] == "remote" for x in tasks))
+
+
+def rates(local, cluster):
+    result = quality_rates.compare_rates(local, cluster)
+    # Strictly more than 60%, evaluated before rounding the displayed rates.
+    result["over_60_percent"] = (local["solved"] > 0 and
+                                5*cluster["solved"]*local["elapsed_ms"] > 8*local["solved"]*cluster["elapsed_ms"])
+    return result
+
+
+def score_pair(cycle, first, sides, caps, image):
+    details = {}
+    totals = []
+    for side in ("local", "cluster"):
+        elapsed, groups = sides[side]
+        tasks = []
+        for cap in caps:
+            rows = groups[cap]
+            grades = quality_trials.score_group(cap, rows, elapsed, image)["tasks"]
+            for row, grade in zip(rows, grades):
+                info = {k: row[k] for k in ("finish", "prompt_tokens", "completion_tokens", "placement",
+                                            "arrival_ms", "end_ms", "queue_ms", "run_ms") if k in row}
+                tasks.append(dict(grade, cap=cap, **info))
+        totals.append(total(tasks, elapsed))
+        details[side] = tasks
+    if totals[0]["remote_completions"]:
+        raise TrialError("The local control sent work to a peer.")
+    same = sum(x["text"] == y["text"] for cap in caps for x, y in
+               zip(sides["local"][1][cap], sides["cluster"][1][cap]))
+    pairs = list(zip(details["local"], details["cluster"]))
+    matching = all(a["prompt_tokens"] == b["prompt_tokens"] for a, b in pairs)
+    regressions = [a["task"] for a, b in pairs if quality_rates._regressed(a, b, a["cap"])]
+    # Bound the active window conservatively. The measured round trip can
+    # include queueing and transport. A run must start no later than end-run
+    # and end no earlier than arrival+queue+run, allowing 1ms for rounding.
+    def active(x):
+        if not x.get("run_ms") or "queue_ms" not in x:
+            return 0, 0
+        return x["end_ms"] - x["run_ms"] + 1, x["arrival_ms"] + x["queue_ms"] + x["run_ms"] - 1
+
+    def peak(side):
+        spans = [active(x) for x in details[side]]
+        return max(sum(start <= t < end for start, end in spans) for t, _ in spans)
+
+    local = [active(x) for x in details["cluster"] if x["placement"] == "local"]
+    remote = [active(x) for x in details["cluster"] if x["placement"] == "remote"]
+    mixed = any(max(a, c) < min(b, d) for a, b in remote for c, d in local)
+    peaks = {side: peak(side) for side in details}
+    result = rates(*totals)
+    return dict(cycle=cycle, first=first, details=details, identical_texts=same, matching_prompt_tokens=matching,
+                mixed_in_flight=mixed, concurrent_runs=peaks, regressions=regressions,
+                qualifies=mixed and peaks["local"] == 4 and matching and not regressions and result["over_60_percent"], **result)
+
+
+def summarize(rows, caps):
+    if not rows:
+        raise TrialError("No complete native comparisons.")
+    summary = rates(*[{k: sum(row[side][k] for row in rows) for k in rows[0][side] if k != "solved_per_minute"}
+                      for side in ("local", "cluster")])
+    by_budget = {}
+    for cap in caps:
+        by_budget[cap] = {}
+        for side in ("local", "cluster"):
+            tasks = [x for row in rows for x in row["details"][side] if x["cap"] == cap]
+            counts = total(tasks, 0)
+            del counts["elapsed_ms"]  # Overlapping budget groups have no separate rate.
+            by_budget[cap][side] = counts
+    cycles = {r["cycle"] for r in rows}
+    repeated = len(cycles) >= 3 and len(rows) == len(cycles)*2 and (
+        {(r["cycle"], r["first"]) for r in rows} == {(c, s) for c in cycles for s in ("local", "cluster")})
+    return dict(pairs=len(rows), both_orders_three_cycles=repeated, by_budget=by_budget,
+                identical_texts=sum(r["identical_texts"] for r in rows),
+                quality_preserved=all(not r["regressions"] for r in rows),
+                stable_over_60_percent=repeated and summary["over_60_percent"] and all(r["qualifies"] for r in rows),
+                **summary)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument("--local-port", required=True, type=int)
+    parser.add_argument("--cluster-port", required=True, type=int)
+    parser.add_argument("--cycles", type=int, choices=range(1, 9), help="Default 3, or 1 for --single-order.")
+    parser.add_argument("--single-order", action="store_true", help="Run just the first pair of each cycle.")
+    parser.add_argument("--cluster-first", action="store_true")
+    parser.add_argument("--suite", choices=CAPS, type=int, help="Test one four-child group instead of the full queue.")
+    parser.add_argument("--warmup", action="store_true", help="Send six separate short prompts per side before timing.")
+    parser.add_argument("--image", default=quality_trials.DEFAULT_IMAGE)
+    args = parser.parse_args(argv)
+    ports = {"local": args.local_port, "cluster": args.cluster_port}
+    if not all(1 <= port <= 65535 for port in ports.values()):
+        parser.error("Choose valid loopback ports.")
+    caps = (args.suite,) if args.suite else CAPS
+    cycles = args.cycles or (1 if args.single_order else 3)
+    orders = ("cluster", "local") if args.cluster_first else ("local", "cluster")
+    timed, warmups = [], {}
+    try:
+        image, _ = quality_trials.resolve_image(args.image)
+        if args.warmup:
+            for side in orders:
+                warmups[side] = warmup(ports[side], side == "local")
+                print("Warmup", side, warmups[side], file=sys.stderr, flush=True)
+        for cycle in range(1, cycles+1):
+            for first in orders[:1] if args.single_order else orders:
+                sides = {}
+                for side in (first, "cluster" if first == "local" else "local"):
+                    elapsed, replies = sides[side] = measure(ports[side], side == "local", caps)
+                    remote = sum(r["placement"] == "remote" for rows in replies.values() for r in rows)
+                    print("Cycle", cycle, side, elapsed, "ms,", remote, "remote", file=sys.stderr, flush=True)
+                timed.append((cycle, first, sides))
+        print("Scoring in isolated containers.", file=sys.stderr, flush=True)
+        rows = [score_pair(*trial, caps, image) for trial in timed]
+        digests = {cap: quality_trials.prompt_digest(quality_trials.workload(cap)) for cap in caps}
+        print(json.dumps(dict(model=MODEL, prompt_digests=digests, warmups=warmups, rows=rows,
+                              summary=summarize(rows, caps)), indent=2))
+    except TrialError as error:
+        parser.error(str(error))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, http.client.HTTPException, RecursionError):
+        parser.error("Incomplete trial. Check Ramo, the OpenCode profile and the local Docker image.")
+
+
+if __name__ == "__main__":
+    main()
