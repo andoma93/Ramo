@@ -355,6 +355,7 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 		"--n-gpu-layers", "99", "--fit", "off", "--temp", "0", "--seed", "42",
 		"--no-cache-prompt", "--cache-ram", "0", "--sleep-idle-seconds", "240",
 		"--verbosity", "4", "--log-colors", "off")
+	cmd.Args = append(cmd.Args, coderSpeculativeArgs(runtime.GOOS, runtime.GOARCH, model)...)
 	if runtime.GOOS == "linux" {
 		// The authenticated readiness probe below already executes real
 		// Vulkan inference. Avoid a second synthetic pass at process launch.

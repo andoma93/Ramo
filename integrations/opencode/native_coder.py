@@ -73,12 +73,16 @@ def parse_stream(raw, cap):
     return dict(text=answer, finish=finish, prompt_tokens=prompt, completion_tokens=reply)
 
 
-def forward(port, local, prompt, cap):
+def forward(port, local, prompt, cap, *, review=False):
     # Rebuild the validated envelope. No credentials, working directory,
     # session identifiers or other OpenCode environment data cross this hop.
     payload = dict(model=MODEL, stream=True, max_tokens=cap, stream_options={"include_usage": True},
                    messages=[dict(role="system", content=parallel.Q4_INSTRUCTION), dict(role="user", content=prompt)])
     headers = {"Content-Type": "application/json"}
+    if review:
+        if local or cap < 384:
+            raise TrialError("Peer review requires a long cluster request.")
+        headers["X-Ramo-Review"] = "1"
     if local:
         headers["X-Ramo-Local-Only"] = "1"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1810)
@@ -97,10 +101,30 @@ def forward(port, local, prompt, cap):
                 if not re.fullmatch(r"[0-9]{1,7}", value):
                     raise TrialError("Invalid Ramo timing header.")
                 timing[key.lower() + "_ms"] = int(value)
+        if review:
+            timing["review"] = res.getheader("X-Ramo-Review")
+            if timing["review"] not in ("skipped", "kept", "revised"):
+                raise TrialError("Missing or invalid review status.")
+            for key in ("Review-Ms", "Review-Tokens", "Draft-Tokens"):
+                value = res.getheader("X-Ramo-" + key)
+                if not value or not re.fullmatch(r"[0-9]{1,7}", value):
+                    raise TrialError("Missing or invalid review receipt.")
+                timing[key.lower().replace("-", "_")] = int(value)
+            if (not 1 <= timing["draft_tokens"] <= cap or timing["review_tokens"] > cap
+                    or (timing["review"] == "skipped") != (timing["review_tokens"] == 0)
+                    or placement == "remote" and timing["review"] != "skipped"):
+                raise TrialError("Invalid review token count.")
+        elif res.getheader("X-Ramo-Review") is not None:
+            raise TrialError("Unexpected peer review.")
         raw = res.read(MAX_STREAM + 1)
         if len(raw) > MAX_STREAM:
             raise TrialError("Oversized Ramo stream.")
-        return raw, parse_stream(raw, cap), timing
+        answer = parse_stream(raw, cap)
+        if review:
+            source = "review_tokens" if timing["review"] == "revised" else "draft_tokens"
+            if answer["completion_tokens"] != timing[source]:
+                raise TrialError("Review receipt differs from the delivered answer.")
+        return raw, answer, timing
     finally:
         conn.close()
 
@@ -120,8 +144,9 @@ def warmup(port, local):
 class Relay:
     """One loopback-only observer per budget. All scheduling belongs to Ramo."""
 
-    def __init__(self, port, local, cap):
+    def __init__(self, port, local, cap, *, review=False):
         self.port, self.local, self.cap = port, local, cap
+        self.review = review
         self.prompts = quality_trials.workload(cap)
         self.lock = threading.Lock()
         self.receipts = {}
@@ -135,7 +160,8 @@ class Relay:
                     raise TrialError("Duplicate OpenCode child request.")
                 self.receipts[index] = None
             start = time.monotonic_ns()
-            raw, answer, timing = forward(self.port, self.local, self.prompts[index], self.cap)
+            options = {"review": True} if self.review else {}
+            raw, answer, timing = forward(self.port, self.local, self.prompts[index], self.cap, **options)
             end = time.monotonic_ns()
             with self.lock:
                 self.receipts[index] = (answer, start, end, timing)
@@ -177,7 +203,12 @@ class Relay:
 def measure(port, local, caps):
     # Three independent servers have different output ceilings. Include the
     # parent and child sessions from the shared start to the last response.
-    relays = {cap: Relay(port, local, cap) for cap in caps}
+    return measure_wave({cap: Relay(port, local, cap) for cap in caps})
+
+
+def measure_wave(relays):
+    """Start independent parents together and stop after the last answer."""
+    caps = tuple(relays)
     with ExitStack() as stack:
         servers = {cap: stack.enter_context(relay.server()) for cap, relay in relays.items()}
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(caps)))
@@ -225,9 +256,11 @@ def valid_timing(task, elapsed):
     """Queue and execution must fit inside the observed request and batch."""
     run, queue = task.get("run_ms"), task.get("queue_ms")
     start, end = task.get("arrival_ms"), task.get("end_ms")
+    review = task.get("review_ms", 0)
     return (type(run) is int and run > 0 and type(queue) is int and queue >= 0
+            and type(review) is int and review >= 0
             and type(start) in (float, int) and type(end) in (float, int)
-            and 0 <= start < end <= elapsed + 0.5 and queue + run <= end - start + 1)
+            and 0 <= start < end <= elapsed + 0.5 and queue + run + review <= end - start + 1)
 
 
 def score_pair(cycle, first, sides, caps, image):
@@ -245,10 +278,14 @@ def score_pair(cycle, first, sides, caps, image):
                 tasks.append(dict(grade, cap=cap, **info))
         totals.append(total(tasks, elapsed))
         details[side] = tasks
-    if totals[0]["remote_completions"]:
-        raise TrialError("The local control sent work to a peer.")
     same = sum(x["text"] == y["text"] for cap in caps for x, y in
                zip(sides["local"][1][cap], sides["cluster"][1][cap]))
+    return compare_receipts(cycle, first, details, totals, same, complete=sorted(caps) == sorted(CAPS))
+
+
+def compare_receipts(cycle, first, details, totals, same, *, complete):
+    if totals[0]["remote_completions"]:
+        raise TrialError("The local control sent work to a peer.")
     pairs = list(zip(details["local"], details["cluster"]))
     matching = all(a["prompt_tokens"] == b["prompt_tokens"] for a, b in pairs)
     regressions = [a["task"] for a, b in pairs if quality_rates._regressed(a, b, a["cap"])]
@@ -256,9 +293,13 @@ def score_pair(cycle, first, sides, caps, image):
     # include queueing and transport. A run must start no later than end-run
     # and end no earlier than arrival+queue+run, allowing 1ms for rounding.
     def active(x):
-        return x["end_ms"] - x["run_ms"] + 1, x["arrival_ms"] + x["queue_ms"] + x["run_ms"] - 1
+        # A separate review follows primary execution. Its time counts in
+        # wall time, but never as evidence of overlapping primary requests.
+        return (x["end_ms"] - x.get("review_ms", 0) - x["run_ms"] + 1,
+                x["arrival_ms"] + x["queue_ms"] + x["run_ms"] - 1)
 
-    verified = {side: [x for x in tasks if valid_timing(x, sides[side][0])] for side, tasks in details.items()}
+    verified = {side: [x for x in details[side] if valid_timing(x, total["elapsed_ms"])]
+                for side, total in zip(("local", "cluster"), totals, strict=True)}
     timing_verified = all(len(verified[side]) == len(details[side]) for side in details)
 
     def peak(side):
@@ -274,11 +315,15 @@ def score_pair(cycle, first, sides, caps, image):
     return dict(cycle=cycle, first=first, details=details, identical_texts=same, matching_prompt_tokens=matching,
                 mixed_in_flight=mixed, concurrent_runs=peaks, timing_verified=timing_verified, regressions=regressions,
                 qualifies=comparable and result["over_60_percent"],
-                qualifies_80=comparable and timing_verified and sorted(caps) == sorted(CAPS) and result["over_80_percent"],
+                qualifies_80=comparable and timing_verified and complete and result["over_80_percent"],
                 **result)
 
 
 def summarize(rows, caps):
+    return summarize_pairs(rows, caps, complete=sorted(caps) == sorted(CAPS))
+
+
+def summarize_pairs(rows, caps, *, complete):
     if not rows:
         raise TrialError("No complete native comparisons.")
     summary = rates(*[{k: sum(row[side][k] for row in rows) for k in rows[0][side] if k != "solved_per_minute"}
@@ -298,7 +343,7 @@ def summarize(rows, caps):
                 identical_texts=sum(r["identical_texts"] for r in rows),
                 quality_preserved=all(not r["regressions"] for r in rows),
                 stable_over_60_percent=repeated and summary["over_60_percent"] and all(r["qualifies"] for r in rows),
-                stable_over_80_percent=(repeated and sorted(caps) == sorted(CAPS) and summary["over_80_percent"]
+                stable_over_80_percent=(repeated and complete and summary["over_80_percent"]
                                         and all(r.get("qualifies_80", False) for r in rows)),
                 **summary)
 

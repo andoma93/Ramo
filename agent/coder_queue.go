@@ -23,6 +23,7 @@ type coderCall struct {
 	started     time.Time
 	estimate    time.Duration
 	ready       chan clusterRoute
+	reviewWake  chan struct{}
 }
 
 func (c *coderCall) priority(now time.Time) int {
@@ -181,6 +182,12 @@ func (a *agent) releaseCoderLocked(c *coderCall) {
 		delete(a.team.reserved, c.pin)
 	}
 	a.launchCoderLocked()
+	for _, waiting := range n.running {
+		if waiting.reviewWake != nil {
+			close(waiting.reviewWake)
+			waiting.reviewWake = nil
+		}
+	}
 }
 
 func (b *openCodeBridge) queueCoder(ctx context.Context, localOnly bool, limit, size int) (*coderCall, int) {
@@ -277,6 +284,11 @@ func (b *openCodeBridge) serveCoderChat(w http.ResponseWriter, r *http.Request, 
 	reject := func(code int, msg string) { openCodeJSON(w, code, openCodeError(msg)) }
 	turns, ok := coderTranscript(prompt)
 	only := r.Header.Values("X-Ramo-Local-Only")
+	review := r.Header.Values("X-Ramo-Review")
+	if len(review) > 0 && (len(review) != 1 || review[0] != "1" || len(only) > 0) {
+		reject(400, "Request peer review once, without the local-only header.")
+		return
+	}
 	if !ok || len(only) > 0 && (len(only) != 1 || only[0] != "1") {
 		reject(400, "Use the dedicated ramo-coder text profile without tools or additional system instructions.")
 		return
@@ -308,6 +320,15 @@ func (b *openCodeBridge) serveCoderChat(w http.ResponseWriter, r *http.Request, 
 	}
 	w.Header().Set("X-Ramo-Queue-Ms", strconv.FormatInt(start.Sub(call.queued).Milliseconds(), 10))
 	w.Header().Set("X-Ramo-Run-Ms", strconv.FormatInt(time.Since(start).Milliseconds(), 10))
+	if len(review) > 0 {
+		updated, receipt := call.peerReview(turns, answer)
+		if !call.allowed() {
+			reject(503, "Qwen Coder access stopped.")
+			return
+		}
+		receipt.write(w.Header(), answer.CompletionTokens)
+		answer = updated
+	}
 	job := &openCodeJob{limit: req.limit(), promptTokens: answer.PromptTokens, updates: make(chan openCodeUpdate, 1), allowed: call.allowed}
 	job.finish = answer.Finish
 	job.publish(&clusterGeneration{Text: answer.Text, Tokens: answer.CompletionTokens, Status: "Complete"})

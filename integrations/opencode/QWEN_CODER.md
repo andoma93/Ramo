@@ -134,3 +134,87 @@ The table shows one run per configuration with a 512-token limit on each set. Fo
 An initial variant applied index tracking guidance to all Python sorting tasks. It gained 62.80% on the main queue but passed only 7/28 checks on the regression set, down from 11/28 with the previous source version. The first correction recovered 10/28. The last adjustment excluded a mention of input order that referred to a different output field. A before-and-after comparison of all model messages confirmed that it changed one regression prompt and left all twelve timed prompts and four independent validation prompts unchanged. We reran the affected set.
 
 Neither device configuration fully solved any of the eight additional tasks. The improvement on the public tasks did not establish a general improvement on unfamiliar programs.
+
+## Experiments on longer answers
+
+### Measure the whole queue
+
+[The long-task test](coder_challenge.py) starts two OpenCode parents with four independent children each. It combines the regression and validation exercises above. Add `--transfer` for a third group of four problems developed separately from the instruction trials. Every task counts. Each has a 512-token ceiling, seven checks and the same output and documentation rules. A ceiling does not guarantee a long answer. The report counts correct answers that actually reached 128, 256 and 384 tokens.
+
+```sh
+python3 integrations/opencode/coder_challenge.py --local-port 19427 \
+  --cluster-port 19427 --warmup --cycles 3 --transfer > long-results.json
+```
+
+The stability rule uses all selected tasks in every pair, with the same timing, overlap, quality and order requirements as the mixed test. Zero correct Mac answers give an undefined percentage. A single order is useful for diagnosis but cannot establish stability. Groups share a clock, so only the whole queue has a rate.
+
+### Optional second pass
+
+Add `--review` to the long-task command to request a second pass in the cluster. Clients can request this for an individual Qwen Coder chat by setting the HTTP header `X-Ramo-Review: 1`. Never combine it with `X-Ramo-Local-Only`. The usual model permission, active cluster, network and trust requirements still apply.
+
+For an explicit Python implementation request with at least 384 reply tokens available, Ramo can send the conversation **and the local draft** to a trusted Linux GPU. A complete single function with a one-line signature must fit the normal input bounds together with the review request. A peer that generated the original answer does not review it. Neither Ramo worker runs generated code. Only the separate isolated evaluator runs tests.
+
+Queued first attempts get slots first. Waiting takes at most 15 seconds and the extra generation at most 90 seconds, within the original request deadline. A running review can occupy a slot while later jobs arrive. A timeout, malformed reply, changed signature or missing documentation can leave the draft in place. The format checks cannot establish correctness. A replacement can introduce bugs. Check the returned code.
+
+The response header `X-Ramo-Review` records `skipped`, `kept` or `revised`. The observer also records `X-Ramo-Review-Ms`, `X-Ramo-Draft-Tokens` and `X-Ramo-Review-Tokens`. Placement describes the first attempt. Review time includes waiting and can overlap other work. The rate uses elapsed time through the last answer, including reviews.
+
+### Optional Mac decoding experiment
+
+Launch the Apple silicon coordinator with `RAMO_CODER_SPECULATIVE=ngram` in its environment before starting the Qwen Coder worker. Restart without the variable to restore normal decoding. The pinned runtime looks for a matching sequence of four tokens in the current request and proposes at most four more tokens for the model to verify. Slots stay separate. This uses no second model and leaves prompt caching off.
+
+### Compare an existing MLX model offline
+
+Use a trusted local snapshot of `mlx-community/Qwen3-4B-Instruct-2507-4bit` and MLX-LM 0.32.2 on Apple silicon. The script verifies the weight file and reads the local configuration and tokenizer. Supply the same local grading image for both runs.
+
+```sh
+python3 integrations/opencode/coder_mlx.py --model "$SNAPSHOT" --image "$IMAGE" > standard.json
+python3 integrations/opencode/coder_mlx.py --model "$SNAPSHOT" --image "$IMAGE" --concise > concise.json
+```
+
+This general-purpose model runs three batches of four. It uses the public long tasks and the original eight additional exercises. Append `--transfer` to evaluate the four independent exercises as a separate fourth group. The `new_tasks` summary always covers the same original eight. The `summary` field includes every selected group. Timing covers generation only. Native OpenCode uses a different runtime, tokenizer and instruction selection, including an extra hint for some sorting requests. Compare the number of correct answers and the effect of instructions within each configuration. Use the paired OpenCode runs for cluster speed.
+
+## Results with speculative decoding and peer review
+
+We kept the hardware, runtime and isolated LAN setup described above. The Mac used the optional n-gram setting for both sides of each pair. The Radeon used normal decoding. Peer review was off for the mixed queue. Neither experiment is enabled by default.
+
+### Mixed OpenCode queue
+
+| Cycle | First | Mac seconds | Cluster seconds | PC replies | Gain in correct answers/min |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Mac | 34.315 | 21.290 | 7 | +61.18% |
+| 1 | Cluster | 35.197 | 21.433 | 7 | +64.22% |
+| 2 | Mac | 34.376 | 22.174 | 7 | +55.03% |
+| 2 | Cluster | 34.664 | 20.980 | 7 | +65.22% |
+| 3 | Mac | 33.160 | 20.693 | 7 | +60.25% |
+| 3 | Cluster | 33.410 | 21.860 | 7 | +52.84% |
+
+The Mac solved 36 of 72 attempts in 205.122 seconds (10.53 per minute). The cluster solved 36 in 128.430 seconds (16.82 per minute). The gain was **59.72%**. No pair cleared 80%. Four control jobs and eight cluster jobs overlapped in each comparison. Both sides passed 378/504 checks without truncation. Of the 24 attempts with a 512-token limit, each side solved 12 and passed 150/168 checks. All 12 correct long-group replies reached 256 tokens. None reached 384. Across all budgets, 66/72 pairs had identical text.
+
+Every cluster run ended with a 512-budget job on the Mac. The last Radeon reply arrived 2.70 seconds earlier on average. With unchanged correctness the cluster would have to average under 18.99 seconds to exceed 80% overall, down from 21.41 seconds. Stability would also require clearing the threshold in each pair.
+
+A separate local pilot generated twelve drafts in four-way batches. Normal decoding took 61.07 seconds and speculative decoding took 60.87 seconds with identical text. A single comparison cannot distinguish a small improvement from run-to-run variation. The earlier series without speculation achieved higher absolute rates on both sides. Those series were separate runs, so they cannot isolate the cause of the difference.
+
+### Choosing the long-answer configuration
+
+The original eight additional exercises now form a development set. Six alternative instructions produced between zero and one fully correct answer on the four public long tasks and zero on the eight additional tasks. We kept the existing primary instructions. On the first eight-task OpenCode pair with review, a reviewer allowed to keep uncertain drafts returned three unchanged answers. The cluster solved 0/8 with 19/56 checks in 37.19 seconds. An unreviewed cluster run took 28.85 seconds with the same scores.
+
+Four further rewrite instructions were evaluated separately on the Radeon using the same stored drafts. The selected instruction preserved both correct public solutions and increased the check count on the eight additional tasks from 19 to 20 out of 56. No rewrite solved a whole additional task. One alternative lost a correct public solution. These pilots review all drafts and exclude scheduling. Live review only applies to eligible local drafts.
+
+### Independent exercises and the live reviewer
+
+We fixed the settings before running the [four transfer exercises](coder_transfer.py). Each pair launched all twelve 512-budget tasks at once. The second pair reversed the order and enabled the selected review instruction only on the cluster.
+
+| Pair | Hardware | Seconds | Solved | Original eight checks | Transfer checks | PC first attempts | Revised |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Mac | 58.824 | 0/12 | 19/56 | 11/28 | 0 | 0 |
+| 1 | Both | 39.792 | 0/12 | 19/56 | 11/28 | 6 | 0 |
+| 2 | Both with review | 58.184 | 0/12 | 19/56 | 11/28 | 5 | 4 |
+| 2 | Mac | 62.796 | 0/12 | 19/56 | 11/28 | 0 | 0 |
+
+Neither pair has a defined relative gain in correct answers. The first pair finished faster with the second GPU. Four replacements in the second pair cost 803 extra generated tokens and did not improve the score. Different placements and one pair per setting limit conclusions about the timing difference.
+
+### Local alternative
+
+The existing Qwen3 4B Instruct 2507 four-bit snapshot was tested with MLX-LM 0.32.2. Standard instructions solved 0/8, passed 4/56 checks and truncated six replies. Concise instructions solved 1/8, passed 17/56 checks and truncated two replies. The one correct answer used 384 tokens. Qwen2.5 Coder passed more individual checks on those eight tasks but did not solve a whole task.
+
+On the four independent exercises, concise instructions solved 1/4 and passed 12/28 checks. The same 408-token solution to the ranking problem passed in the original, reversed and half-rotated batch orders. Standard instructions passed 0/28 in both original and reversed order. These are repeated measurements on four problems. In total the concise configuration solved 2/12 distinct additional tasks and passed 29/84 checks, compared with 0/12 and 30/84 in the native run. This warrants a larger comparison before changing the model or the default instructions.
