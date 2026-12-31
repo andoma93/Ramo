@@ -6,9 +6,11 @@ This is a **source preview**. Use matching [Mac](../../macOS/build.sh) and [Linu
 
 ## Prepare each computer
 
-1. Use the account that runs Ramo. Create a private directory with `mkdir -m 700 ~/.ramo-coder` if needed. Save the [official Qwen2.5 Coder 7B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/tree/13fb94bfda8c8cf22497dc57b78f391a9acb426a) there as `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (4.36 GiB). Use a regular file writable only by its owner.
+1. Use the account that runs Ramo. Create a private directory with `mkdir -m 700 ~/.ramo-coder` if needed. Save the [official Qwen2.5 Coder 7B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/tree/13fb94bfda8c8cf22497dc57b78f391a9acb426a) there as `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (4.36 GiB). Use a regular file writable only by its owner. Copy it here instead of using a symbolic or hard link.
 2. From the Ramo repository root run `sh integrations/opencode/prepare-coder.sh`. This checks the model and installs the pinned [llama.cpp b13837](https://github.com/ggml-org/llama.cpp/releases/tag/b13837) runtime for macOS arm64 or Linux x86-64. To work offline, pass the absolute path to the matching release archive. The script verifies both SHA-256 digests and refuses to replace an existing runtime directory. The runtime runs as your account, so keep its folder private.
 3. Restart Ramo. For local use, select an active network and enable **OpenCode** and **Qwen Coder 7B** in **Settings → Cluster models** on the Mac. The switch appears when the files are in place. The Mac checks for 5.5 GiB of headroom before a cold load. Both machines require full GPU offload.
+
+On every cold worker start Ramo reads the whole model. Up to four readers check sixteen ordered ranges against SHA-256 digests embedded in Ramo. Installation still checks the original file digest. On Linux an ordinary user can reuse compiled Mesa shaders in `~/.ramo-cache/ramo-coder` with a 128 MiB cache setting. If the private directory is unavailable Ramo disables this cache. Closing a worker clears its temporary directory. Revoking model access leaves the files and shaders in place.
 
 **Who sees the prompt?** While OpenCode is enabled, other local programs can send tasks through the Mac's loopback endpoint. Each selected provider receives the full assigned conversation over Ramo's authenticated connection. Keep sensitive content out of tasks unless every eligible computer is trusted with it. The model runs offline through a private local socket. OpenCode can keep its own local history.
 
@@ -55,11 +57,15 @@ python3 integrations/opencode/parallel.py --isolated --qwen-coder \
   'Write a Python iterator over overlapping windows.'
 ```
 
-The agent accepts text only and has no tools or file access. Keep the formatted conversation within 8,192 bytes and 1,536 input tokens, with up to 512 output tokens. Ramo rejects excess input. With at least 384 reply tokens, an explicit implementation request gets additional guidance on simple code, ordering and boundary cases. A short question can still ask for a precise answer without code. Responses arrive after generation completes. Review generated code before use.
+The agent accepts text only and has no tools or file access. Keep the formatted conversation within 8,192 bytes and 1,536 input tokens, with up to 512 output tokens. Ramo rejects excess input. Ramo adds implementation guidance for explicit Python code requests with at least 256 reply tokens available and other programming requests with at least 384. For Python sorting tasks that explicitly refer to original positions or input order, a budget of at least 384 also enables guidance on keeping indices. A sorted result alone does not trigger this suggestion. A short question can still ask for a precise answer without code. Responses arrive after generation completes. Review generated code before use.
 
 ## How scheduling works
 
-The coordinator briefly groups new work (55 ms), prioritizes larger budgets and promotes waiting requests after two seconds. It considers selected links, available GPU slots, model permissions, memory and active jobs. When all waiting jobs fit on the Mac it avoids starting a second GPU. When the Mac is full or short of memory, a compatible peer can pick up work. In a mixed queue it prefers the Mac for the longest replies when a wide peer can process the next group. Free slots take waiting work without a fixed split. The Mac has four slots. Each Linux provider can offer two or four. A failed reservation can fall back locally before any conversation is submitted. A submitted request is never silently replayed.
+The coordinator briefly groups new work (55 ms), prioritizes predicted work and promotes waiting requests after two seconds. It considers selected links, available GPU slots, model permissions, memory and active jobs. When all waiting jobs fit on the Mac it avoids starting a second GPU. When the Mac is full or short of memory, a compatible peer can pick up work. In a mixed queue it prefers the Mac for the longest replies when a wide peer can process the next group. Free slots take waiting work without a fixed split. The Mac has four slots. Each Linux provider can offer two or four. A failed reservation can fall back locally before any conversation is submitted. A submitted request is never silently replayed.
+
+The coordinator estimates work from input size and the fraction of the output budget typically used in three bands (up to 128, up to 256 and above 256). It uses the running cost per token after three eligible completions on a device. Short probes, invalid replies and stale device rates do not count. A change of active cluster resets this history. The estimator stores aggregate costs in memory without prompts, prompt fingerprints or task names. Estimates never shorten a reply limit.
+
+When both devices have recent measurements, a peer that is over 20% faster can take priority. For a final queued job, Ramo can wait for an occupied Mac slot if the peer is predicted to take over 25% longer than waiting and running locally. Completion or the first regular check after two seconds in the queue triggers reconsideration. Five-minute request deadlines still apply.
 
 Each GPU can keep its model warm for up to three idle minutes. Requests start with fresh contexts. Memory pressure can release the worker earlier. Model files stay on their respective machines. SSH and the earlier Python placement adapter are unnecessary during inference.
 
@@ -74,7 +80,16 @@ python3 integrations/opencode/native_coder.py --local-port 19427 \
 
 The local control explicitly forbids peer work. A loopback observer matches each result to a real OpenCode child session and records placement and timing. Three parents launch four children each, with 128, 256 and 512 reply token budgets available concurrently. Time includes parent and child creation, queueing, network and the last answer. Model preparation, optional warm-up, starting OpenCode and offline grading are separate. The JSON omits prompts, generated code and device identifiers.
 
-Each task must meet all seven [checks](quality_cases.py), finish within budget, and follow the requested format and documentation rules. Divide total solved tasks by total elapsed minutes for each configuration. The stability check requires both orders in at least three cycles, a gain strictly above 60% in every pair and overall, four overlapping Mac control runs, overlapping local and remote work, matched input token counts and no task-level quality regression. The twelve [public tasks](quality_workloads.json) repeat across cycles. A budget is a ceiling, so the report also counts correct answers actually reaching 256 tokens.
+Each task must meet all seven [checks](quality_cases.py), finish within budget, and follow the requested format and documentation rules. Divide total solved tasks by total elapsed minutes for each configuration. The `stable_over_80_percent` check requires all three budgets, both orders in at least three cycles, a gain strictly above 80% in every pair and overall, four overlapping Mac control runs, overlapping local and remote work, complete timing receipts, matched input token counts and no task-level quality regression. The previous 60% check remains available. The twelve [public tasks](quality_workloads.json) repeat across cycles. A budget is a ceiling. The report counts correct answers actually reaching 128, 256 and 384 tokens. When enough history exists, `estimate_ms` is the predicted run time before dispatch, excluding queue time.
+
+For separate quality checks, run two additional groups of four programming tasks. Each group runs alongside four unscored requests. The report distinguishes assignments for the two groups. Only use the main mixed run for the speed comparison.
+
+```sh
+python3 integrations/opencode/coder_holdout.py --local-port 19427 \
+  --cluster-port 19427 --with-load > extra.json
+python3 integrations/opencode/coder_holdout.py --local-port 19427 \
+  --cluster-port 19427 --with-load --validation > validation.json
+```
 
 ## Results on an M5 and a Radeon RX 580
 
@@ -82,23 +97,40 @@ The native bridge was tested with temporary identities and a direct LAN route on
 
 | Cycle | First | Mac seconds | Cluster seconds | PC replies | Gain in correct answers/min |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 1 | Mac | 32.324 | 20.206 | 6 | +59.97% |
-| 1 | Cluster | 34.642 | 20.013 | 6 | +73.10% |
-| 2 | Mac | 33.858 | 20.254 | 6 | +67.17% |
-| 2 | Cluster | 32.863 | 19.385 | 6 | +69.53% |
-| 3 | Mac | 32.947 | 20.049 | 6 | +64.33% |
-| 3 | Cluster | 31.317 | 19.604 | 6 | +59.75% |
+| 1 | Mac | 31.594 | 20.967 | 7 | +50.68% |
+| 1 | Cluster | 33.900 | 20.728 | 7 | +63.55% |
+| 2 | Mac | 31.605 | 18.886 | 7 | +67.35% |
+| 2 | Cluster | 31.757 | 18.989 | 7 | +67.24% |
+| 3 | Mac | 32.029 | 18.481 | 7 | +73.31% |
+| 3 | Cluster | 31.736 | 18.714 | 7 | +69.58% |
 
-Both sides solved the same five of twelve tasks in every comparison. The pooled rate rose from **9.09 to 15.06 correct answers per minute** (+65.63%). Four of six pairs exceeded 60% with all checks satisfied. The stability target remains open. Warm-up took 3.204 seconds on the Mac and 18.567 seconds for the cluster after the Mac was warm. A short session can pay more in startup time than it saves in parallel work.
+Both configurations solved the same six of twelve tasks on each run. **11.21 correct answers per minute on the Mac became 18.50 with the Radeon (+64.96%).** None of the six pairs exceeded 80%. All six had four simultaneous local runs on the control and eight concurrent requests on the cluster. These measurements include transport and do not measure GPU utilization. Results agreed on every task grade and 66 of 72 answer texts.
 
 | Reply limit | Solved on each side | Passed checks on each side | Truncated on each side | Replies from the PC |
 | ---: | ---: | ---: | ---: | ---: |
-| 128 | 18/24 | 144/168 | 0 | 12 |
-| 256 | 6/24 | 84/168 | 6 | 24 |
-| 512 | 6/24 | 108/168 | 0 | 0 |
+| 128 | 18/24 | 144/168 | 0 | 18 |
+| 256 | 6/24 | 84/168 | 0 | 24 |
+| 512 | 12/24 | 150/168 | 0 | 0 |
 
-All six long solves came from one task, `reconcile`, with 263 generated tokens. The earlier adapter solved zero long tasks, passed 60/168 long checks and truncated six long replies on the same exercises. That is a historical comparison. The new instructions were developed using these public exercises, so this is not a general coding accuracy estimate. Routing preserved all per-task grades, with 66/72 identical answer texts. The Mac finished the last reply in five of six cluster batches.
+The two distinct long solves were `reconcile` (263 output tokens) and `timetable` (331). Neither side generated a reply of 384 tokens or more. The final completion in all six cluster batches was `summarize` on the Mac (353 tokens, five of seven checks). At equal accuracy the cluster would have to finish all six batches in at most 107.011 seconds, versus 116.765 observed, and also pass each pair individually. The last job on the Mac spent an average of 0.051 seconds in the queue and 18.704 seconds running. In five of six pairs this one run already exceeded the time available for the entire cluster batch to gain 80%. Of the 72 cluster assignments, 66 had run time estimates. The sum of absolute errors divided by total observed run time for those assignments was 13.9%.
 
-Before the small-group change, the same twelve-task queue gained 62.40% overall with four of six pairs above 60%. The earlier series is separate from the table.
+In the [previous run](https://github.com/andoma93/Ramo/blob/13062be18acdbb52fc0060a09ce0649e3fa294f3/integrations/opencode/QWEN_CODER.md#results-on-an-m5-and-a-radeon-rx-580), the rates were 9.09 and 15.06 (+65.63%). Each configuration solved one of the four long tasks, passed 108/168 long checks and truncated six medium replies. Both configurations improved in absolute terms. The relative benefit of the second GPU decreased. The public exercises informed the instructions, so these results cannot establish general coding accuracy.
 
-In a separate check, four new Python exercises covered increasing runs, billing, rolling ranges and adjacent cancellation. Both configurations solved three tasks and passed 27/28 checks. No reply reached 256 tokens. With two jobs sent to the PC this group took 11.719 seconds against 10.990 locally. With the new small-group rule all four ran on the Mac (9.889 seconds with automatic placement, 10.155 seconds in the paired local control). This single check informed placement and is excluded from the main rate.
+### Startup
+
+Six warm-up requests took 1.873 seconds on the Mac and 7.756 seconds for the cluster with the Mac already warm. The earlier series took 3.204 and 18.567 seconds respectively. Warm-up is outside the rate above.
+
+Separate Linux two-slot process launches, each ending with a short reply, took 17.29 and 17.29 seconds before the change. With the new checks and a populated shader cache, launches took 6.82, 6.72 and 6.69 seconds. Reading and verifying the 4.36 GiB model alone took 10.19 seconds sequentially and 2.67 seconds in parallel on this PC. These are fresh model processes with filesystem data cached by the OS. A cold boot or first-time shader compilation can take longer.
+
+### Additional quality checks
+
+The table shows one run per configuration with a 512-token limit on each set. Four additional jobs supplied load and are excluded from these scores. The checks are separate from the speed measurement.
+
+| Set | Mac solved | Cluster solved | Mac checks | Cluster checks | Scored on PC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Regression](coder_holdout.py) | 0/4 | 0/4 | 11/28 | 11/28 | 2/4 |
+| [Validation](coder_validation.py) | 0/4 | 0/4 | 8/28 | 8/28 | 2/4 |
+
+An initial variant applied index tracking guidance to all Python sorting tasks. It gained 62.80% on the main queue but passed only 7/28 checks on the regression set, down from 11/28 with the previous source version. The first correction recovered 10/28. The last adjustment excluded a mention of input order that referred to a different output field. A before-and-after comparison of all model messages confirmed that it changed one regression prompt and left all twelve timed prompts and four independent validation prompts unchanged. We reran the affected set.
+
+Neither device configuration fully solved any of the eight additional tasks. The improvement on the public tasks did not establish a general improvement on unfamiliar programs.

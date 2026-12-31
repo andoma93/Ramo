@@ -221,3 +221,30 @@ func TestCoderLongWaveAndPeerCapacity(t *testing.T) {
 		t.Fatal("stale capability")
 	}
 }
+
+func TestCoderProgrammingHints(t *testing.T) {
+	for _, tc := range []struct {
+		request     string
+		limit       int
+		code, index bool
+	}{
+		{"Write a Python function to sort items by price.", 512, true, false},
+		{"Write a Python function returning errors in input order and a sorted tag list.", 512, true, false},
+		{"Write a Python function to sort items and return the original indices.", 512, true, true},
+		{"Write a Python function to sort items and return the original indices.", 256, true, false},
+		{"Scrivi una funzione Python che ordina per prezzo e ripristina l'ordine originale.", 512, true, true},
+		{"Write a Python function to return a list in the original order.", 512, true, false},
+		{"Write a Python function to sort items by price.", 128, false, false},
+		{"Write a Python function to parse a date.", 512, true, false},
+		{"Write a JavaScript function to sort items.", 512, true, false},
+		{"Explain the complexity of sorting in Python.", 512, false, false},
+		{"What is the capital of Ireland?", 256, false, false},
+	} {
+		history := []openCodeTurn{{"system", coderInstruction}, {"user", "Write a sorted Python function"}, {"assistant", "Done"}, {"user", tc.request}}
+		original := slices.Clone(history)
+		out := coderGenerationTurns(history, tc.limit)
+		if !slices.Equal(original, history) || !slices.Equal(out[1:], history[1:]) || strings.Contains(out[0].Text, "plain loops") != tc.code || strings.Contains(out[0].Text, "enumerate") != tc.index {
+			t.Fatalf("Unexpected instructions for %q at %d", tc.request, tc.limit)
+		}
+	}
+}

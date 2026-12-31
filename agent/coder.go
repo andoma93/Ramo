@@ -23,13 +23,29 @@ const coderInstruction = "Complete the task in full."
 // For other requests, leave the output format up to the user.
 var coderImplementation = regexp.MustCompile(`(?i)\b(implement|refactor|implementa|rifattorizza)\b|\b(write|create|generate|rewrite|scrivi|crea|genera|riscrivi)\b[^.!?\n]{0,80}\b(code|function|method|class|script|program|module|query|codice|funzione|metodo|classe|programma|modulo)\b`)
 
+var coderPython = regexp.MustCompile(`(?i)\bpython(?:3)?\b`)
+var coderSorting = regexp.MustCompile(`(?i)\b(sort|sorted|sorting|unsorted|reorder|reordered|reordering|ordina|ordinare|ordinato|ordinati|riordina)\b`)
+var coderOriginalOrder = regexp.MustCompile(`(?i)\b((original|initial|source)( input)? (order|positions?|index|indices)|(ordine|posizion[ei]|indic[ei]) (original[ei]|inizial[ei]))\b`)
+
 func coderGenerationTurns(turns []openCodeTurn, limit int) []openCodeTurn {
-	if limit < 384 || len(turns) < 2 {
+	if limit < 256 || len(turns) < 2 {
+		return turns
+	}
+	request := turns[len(turns)-1].Text
+	implementation := coderImplementation.MatchString(request)
+	python := implementation && coderPython.MatchString(request)
+	if limit < 384 && !python {
 		return turns
 	}
 	out := append([]openCodeTurn(nil), turns...)
-	if coderImplementation.MatchString(turns[len(turns)-1].Text) {
+	if implementation {
 		out[0].Text = "Complete the task in full. Write clean, correct code using plain loops and built-ins. Preserve original input and carefully handle ordering, ties, duplicates and boundaries. Use a short docstring with complexity if requested. No extra commentary."
+		// Avoid losing the input position when a Python implementation
+		// processes rows in a different order. A reference to input order
+		// alone can describe a separate field unrelated to the sort.
+		if limit >= 384 && python && coderSorting.MatchString(request) && coderOriginalOrder.MatchString(request) {
+			out[0].Text += " Use enumerate to keep track of indices and an output list initialized with None when needed. Use a set to deduplicate values when requested."
+		}
 	} else {
 		out[0].Text = "Complete the task in full. Follow the user's output instructions exactly. Check your answer before responding. Do not include unrequested code or explanations."
 	}
@@ -69,6 +85,7 @@ func coderTranscript(prompt string) ([]openCodeTurn, bool) {
 
 type coderNode struct {
 	engine   *coderEngine
+	forecast coderForecast
 	access   string
 	provider bool
 	running  map[*agentBatch]*coderCall // includes queued requests
@@ -213,6 +230,11 @@ func (a *agent) checkCoderLocked() {
 	if a.pressureSamples != 0 || !a.settingsReadyLocked() || !a.coder.provider && !a.coder.permitted("") ||
 		a.coder.provider && (!a.offer || !a.coderHasProviderLocked()) {
 		a.evictCoderLocked()
+	}
+	// A predicted completion may be late. Reconsider a held request on
+	// the first regular tick after promotion, even on an otherwise idle LAN.
+	if q := a.coder.queue; len(q) == 1 && q[0].deferred && time.Since(q[0].queued) >= 2*time.Second {
+		a.launchCoderLocked()
 	}
 }
 func (a *agent) coderHasProviderLocked() bool {

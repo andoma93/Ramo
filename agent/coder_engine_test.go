@@ -8,11 +8,110 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestCoderShaderCacheIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() <= 0 {
+		t.Skip("requires ordinary UNIX directory permissions")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := t.TempDir()
+	t.Setenv("MESA_SHADER_CACHE_DIR", "untrusted")
+	t.Setenv("VK_ICD_FILENAMES", "untrusted")
+	cache := filepath.Join(home, ".ramo-cache", "ramo-coder")
+	env := coderWorkerEnv("linux", home, run)
+	want := []string{"HOME=" + run, "TMPDIR=" + run, "MESA_SHADER_CACHE_DIR=" + cache,
+		"MESA_SHADER_CACHE_MAX_SIZE=128M", "MESA_DISK_CACHE_MULTI_FILE=true"}
+	if !slices.Equal(env, want) {
+		t.Fatalf("Unexpected worker environment %v", env)
+	}
+	info, err := os.Lstat(cache)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatal("Cache is not private")
+	}
+	if err := os.WriteFile(filepath.Join(cache, "compiled"), []byte("shader"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := t.TempDir()
+	next := coderWorkerEnv("linux", home, second)
+	if !slices.Equal(next[2:], env[2:]) || next[0] != "HOME="+second || next[1] != "TMPDIR="+second {
+		t.Fatal("Only the shader cache should be reused")
+	}
+	files, err := os.ReadDir(cache)
+	if err != nil || len(files) != 1 || files[0].Name() != "compiled" {
+		t.Fatal("Cache contents changed between processes")
+	}
+}
+
+func TestCoderShaderCacheFallback(t *testing.T) {
+	run := t.TempDir()
+	home := t.TempDir()
+	disabled := []string{"HOME=" + run, "TMPDIR=" + run, "MESA_SHADER_CACHE_DISABLE=true"}
+	if !slices.Equal(coderWorkerEnv("darwin", home, run), disabled) {
+		t.Fatal("Metal should not enable the Mesa cache")
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".ramo-cache")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("Unexpected cache created on the Mac")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	base, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string) {
+		t.Helper()
+		if coderShaderCache(path) != "" || !slices.Equal(coderWorkerEnv("linux", path, run), disabled) {
+			t.Fatal("Enabled a cache with unsafe or unavailable storage")
+		}
+	}
+	check("")
+	check("relative")
+	cache := filepath.Join(base, ".ramo-cache")
+	target := t.TempDir()
+	if err := os.Symlink(target, cache); err != nil {
+		t.Fatal(err)
+	}
+	check(base)
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shaders := filepath.Join(cache, "ramo-coder")
+	if err := os.Symlink(target, shaders); err != nil {
+		t.Fatal(err)
+	}
+	check(base)
+	if err := os.Remove(shaders); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(shaders, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shaders, 0755); err != nil {
+		t.Fatal(err)
+	}
+	check(base)
+	if err := os.Chmod(shaders, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cache, 0777); err != nil {
+		t.Fatal(err)
+	}
+	check(base)
+}
 
 func TestCoderStartupEvidence(t *testing.T) {
 	for _, test := range []struct {

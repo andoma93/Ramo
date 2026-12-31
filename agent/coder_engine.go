@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -209,30 +207,7 @@ func coderFile(path string, executable bool) bool {
 }
 
 func verifyCoderModel(ctx context.Context, path string) bool {
-	if !coderFile(path, false) {
-		return false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil || info.Size() != coderModelBytes {
-		return false
-	}
-	h := sha256.New()
-	buf := make([]byte, 1024*1024)
-	for ctx.Err() == nil {
-		n, err := f.Read(buf)
-		h.Write(buf[:n])
-		if err == io.EOF {
-			return hex.EncodeToString(h.Sum(nil)) == coderModelSHA256
-		}
-		if err != nil {
-			return false
-		}
-	}
-	return false
+	return verifyCoderDigest(ctx, path, coderModelBytes, coderChunkDigests[:])
 }
 
 // Only the startup trace is retained, in memory, to verify real GPU
@@ -296,6 +271,56 @@ func (r *coderRuntime) serve(server, model string, slots int) {
 	}
 }
 
+// Keep only Mesa's compiled shaders between Linux worker processes. The
+// model directory can be read-only. HOME, the socket, credentials and any
+// runtime files stay in a separate disposable directory for each process.
+func coderWorkerEnv(platform, home, run string) []string {
+	env := []string{"HOME=" + run, "TMPDIR=" + run}
+	if platform == "linux" && os.Geteuid() > 0 {
+		if cache := coderShaderCache(home); cache != "" {
+			return append(env, "MESA_SHADER_CACHE_DIR="+cache,
+				"MESA_SHADER_CACHE_MAX_SIZE=128M", "MESA_DISK_CACHE_MULTI_FILE=true")
+		}
+	}
+	return append(env, "MESA_SHADER_CACHE_DISABLE=true")
+}
+
+func coderShaderCache(home string) string {
+	if !filepath.IsAbs(home) || filepath.Clean(home) != home || filepath.Dir(home) == home {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(home); err != nil || resolved != home {
+		return ""
+	}
+	// Never change an existing directory's permissions, follow a symlink
+	// or accept a cache another account can replace or read.
+	cache := filepath.Join(home, ".ramo-cache")
+	shaders := filepath.Join(cache, "ramo-coder")
+	for _, path := range []string{home, cache, shaders} {
+		if path != home {
+			if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				return ""
+			}
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 ||
+			path == shaders && info.Mode().Perm() != 0700 {
+			return ""
+		}
+	}
+	// Check write access as the ordinary worker user. A read-only home
+	// should still be able to run the verified model without a disk cache.
+	probe, err := os.CreateTemp(shaders, ".probe-")
+	if err != nil {
+		return ""
+	}
+	closeErr := probe.Close()
+	if os.Remove(probe.Name()) != nil || closeErr != nil {
+		return ""
+	}
+	return shaders
+}
+
 func (r *coderRuntime) start(ctx context.Context, server, model string, slots int) (string, <-chan struct{}, error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" || !coderFile(server, true) {
 		return "", nil, errCoderRuntime
@@ -309,7 +334,8 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 	if err != nil {
 		return "", nil, errCoderRuntime
 	}
-	env := []string{"HOME=" + dir, "TMPDIR=" + dir, "MESA_SHADER_CACHE_DISABLE=true"}
+	home, _ := os.UserHomeDir()
+	env := coderWorkerEnv(runtime.GOOS, home, dir)
 	version := exec.CommandContext(ctx, server, "--version")
 	version.Dir, version.Env = dir, env
 	output, err := version.CombinedOutput()
@@ -329,6 +355,11 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 		"--n-gpu-layers", "99", "--fit", "off", "--temp", "0", "--seed", "42",
 		"--no-cache-prompt", "--cache-ram", "0", "--sleep-idle-seconds", "240",
 		"--verbosity", "4", "--log-colors", "off")
+	if runtime.GOOS == "linux" {
+		// The authenticated readiness probe below already executes real
+		// Vulkan inference. Avoid a second synthetic pass at process launch.
+		cmd.Args = append(cmd.Args, "--no-warmup")
+	}
 	trace := new(coderTrace)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, trace, trace
 	if cmd.Start() != nil {

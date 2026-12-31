@@ -3,6 +3,7 @@
 Start local-only and cluster trials on the same bridge by choosing the same
 port twice. The local side always sends X-Ramo-Local-Only. Only the original
 public tasks are submitted. Grading starts after all timed trials.
+Only a full mixed-budget run can qualify for the strict 80% target.
 
 Example
   python3 native_coder.py --local-port 19427 --cluster-port 19427 --warmup
@@ -90,7 +91,7 @@ def forward(port, local, prompt, cap):
         if placement not in ("local", "remote") or local and placement != "local":
             raise TrialError("Missing or unexpected Ramo placement.")
         timing = dict(placement=placement)
-        for key in ("Queue", "Run"):
+        for key in ("Queue", "Run", "Estimate"):
             value = res.getheader("X-Ramo-" + key + "-Ms")
             if value is not None:
                 if not re.fullmatch(r"[0-9]{1,7}", value):
@@ -203,6 +204,7 @@ def total(tasks, elapsed):
     return dict(elapsed_ms=elapsed, tasks=len(tasks), solved=sum(x["solved"] for x in tasks),
                 solved_at_least_128_tokens=sum(x["solved"] and x["completion_tokens"] >= 128 for x in tasks),
                 solved_at_least_256_tokens=sum(x["solved"] and x["completion_tokens"] >= 256 for x in tasks),
+                solved_at_least_384_tokens=sum(x["solved"] and x["completion_tokens"] >= 384 for x in tasks),
                 passed=sum(x["passed"] for x in tasks), cases=sum(x["cases"] for x in tasks),
                 truncated=sum(x["status"] == "truncated" for x in tasks),
                 completion_tokens=sum(x["completion_tokens"] for x in tasks),
@@ -211,10 +213,21 @@ def total(tasks, elapsed):
 
 def rates(local, cluster):
     result = quality_rates.compare_rates(local, cluster)
-    # Strictly more than 60%, evaluated before rounding the displayed rates.
-    result["over_60_percent"] = (local["solved"] > 0 and
-                                5*cluster["solved"]*local["elapsed_ms"] > 8*local["solved"]*cluster["elapsed_ms"])
+    # Compare exact throughput ratios before rounding the displayed rates.
+    baseline = local["solved"] * cluster["elapsed_ms"]
+    measured = cluster["solved"] * local["elapsed_ms"]
+    result["over_60_percent"] = baseline > 0 and 5 * measured > 8 * baseline
+    result["over_80_percent"] = baseline > 0 and 5 * measured > 9 * baseline
     return result
+
+
+def valid_timing(task, elapsed):
+    """Queue and execution must fit inside the observed request and batch."""
+    run, queue = task.get("run_ms"), task.get("queue_ms")
+    start, end = task.get("arrival_ms"), task.get("end_ms")
+    return (type(run) is int and run > 0 and type(queue) is int and queue >= 0
+            and type(start) in (float, int) and type(end) in (float, int)
+            and 0 <= start < end <= elapsed + 0.5 and queue + run <= end - start + 1)
 
 
 def score_pair(cycle, first, sides, caps, image):
@@ -228,7 +241,7 @@ def score_pair(cycle, first, sides, caps, image):
             grades = quality_trials.score_group(cap, rows, elapsed, image)["tasks"]
             for row, grade in zip(rows, grades):
                 info = {k: row[k] for k in ("finish", "prompt_tokens", "completion_tokens", "placement",
-                                            "arrival_ms", "end_ms", "queue_ms", "run_ms") if k in row}
+                                            "arrival_ms", "end_ms", "queue_ms", "run_ms", "estimate_ms") if k in row}
                 tasks.append(dict(grade, cap=cap, **info))
         totals.append(total(tasks, elapsed))
         details[side] = tasks
@@ -243,22 +256,26 @@ def score_pair(cycle, first, sides, caps, image):
     # include queueing and transport. A run must start no later than end-run
     # and end no earlier than arrival+queue+run, allowing 1ms for rounding.
     def active(x):
-        if not x.get("run_ms") or "queue_ms" not in x:
-            return 0, 0
         return x["end_ms"] - x["run_ms"] + 1, x["arrival_ms"] + x["queue_ms"] + x["run_ms"] - 1
 
-    def peak(side):
-        spans = [active(x) for x in details[side]]
-        return max(sum(start <= t < end for start, end in spans) for t, _ in spans)
+    verified = {side: [x for x in tasks if valid_timing(x, sides[side][0])] for side, tasks in details.items()}
+    timing_verified = all(len(verified[side]) == len(details[side]) for side in details)
 
-    local = [active(x) for x in details["cluster"] if x["placement"] == "local"]
-    remote = [active(x) for x in details["cluster"] if x["placement"] == "remote"]
+    def peak(side):
+        spans = [active(x) for x in verified[side]]
+        return max((sum(start <= t < end for start, end in spans) for t, _ in spans), default=0)
+
+    local = [active(x) for x in verified["cluster"] if x["placement"] == "local"]
+    remote = [active(x) for x in verified["cluster"] if x["placement"] == "remote"]
     mixed = any(max(a, c) < min(b, d) for a, b in remote for c, d in local)
     peaks = {side: peak(side) for side in details}
     result = rates(*totals)
+    comparable = mixed and peaks["local"] == 4 and matching and not regressions
     return dict(cycle=cycle, first=first, details=details, identical_texts=same, matching_prompt_tokens=matching,
-                mixed_in_flight=mixed, concurrent_runs=peaks, regressions=regressions,
-                qualifies=mixed and peaks["local"] == 4 and matching and not regressions and result["over_60_percent"], **result)
+                mixed_in_flight=mixed, concurrent_runs=peaks, timing_verified=timing_verified, regressions=regressions,
+                qualifies=comparable and result["over_60_percent"],
+                qualifies_80=comparable and timing_verified and sorted(caps) == sorted(CAPS) and result["over_80_percent"],
+                **result)
 
 
 def summarize(rows, caps):
@@ -281,6 +298,8 @@ def summarize(rows, caps):
                 identical_texts=sum(r["identical_texts"] for r in rows),
                 quality_preserved=all(not r["regressions"] for r in rows),
                 stable_over_60_percent=repeated and summary["over_60_percent"] and all(r["qualifies"] for r in rows),
+                stable_over_80_percent=(repeated and sorted(caps) == sorted(CAPS) and summary["over_80_percent"]
+                                        and all(r.get("qualifies_80", False) for r in rows)),
                 **summary)
 
 

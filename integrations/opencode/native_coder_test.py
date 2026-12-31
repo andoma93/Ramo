@@ -51,6 +51,7 @@ def bridge(observed):
             self.send_header("X-Ramo-Placement", "local" if local or i < 2 else "remote")
             self.send_header("X-Ramo-Queue-Ms", "0")
             self.send_header("X-Ramo-Run-Ms", "1")
+            self.send_header("X-Ramo-Estimate-Ms", "2")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -110,7 +111,9 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(report["summary"]["cluster"]["remote_completions"], 6)
         self.assertEqual(report["summary"]["identical_texts"], 12)
         self.assertEqual(report["rows"][0]["details"]["cluster"][0]["run_ms"], 1)
+        self.assertEqual(report["rows"][0]["details"]["cluster"][0]["estimate_ms"], 2)
         self.assertFalse(report["summary"]["stable_over_60_percent"])
+        self.assertFalse(report["summary"]["stable_over_80_percent"])
 
     @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
     def test_exact_threshold_and_both_orders(self, _):
@@ -123,6 +126,9 @@ class NativeTests(unittest.TestCase):
         self.assertFalse(n.summarize(rows[:-1], n.CAPS)["stable_over_60_percent"])
         summary = n.summarize(rows, n.CAPS)
         self.assertTrue(summary["stable_over_60_percent"])
+        self.assertEqual(summary["gain_percent"], 80)
+        self.assertFalse(summary["over_80_percent"])
+        self.assertFalse(summary["stable_over_80_percent"])
         self.assertEqual(summary["cluster"]["elapsed_ms"], 6000)
         self.assertEqual(summary["cluster"]["solved_per_minute"], 720)
         self.assertEqual(summary["by_budget"][512]["local"]["solved"], 24)
@@ -134,17 +140,96 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(rows[-1]["regressions"], ["replay"])
         self.assertFalse(n.summarize(rows, n.CAPS)["stable_over_60_percent"])
 
+    def test_strict_rate_uses_solved_counts_before_rounding(self):
+        def rates(solved, elapsed):
+            return n.rates(dict(solved=solved, elapsed_ms=elapsed),
+                           dict(solved=9, elapsed_ms=6_000_000))
+        for delta in (-1, 0, 1):
+            result = rates(5, 6_000_000 + delta)
+            self.assertEqual(result["gain_percent"], 80)
+            self.assertEqual(result["over_80_percent"], delta > 0)
+        self.assertIsNone(rates(0, 6_000_000)["gain_percent"])
+        self.assertFalse(rates(0, 6_000_000)["over_80_percent"])
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_eighty_requires_every_mixed_pair_in_both_orders(self, _):
+        def series(caps):
+            return [n.score_pair(i, first, sides(2100), caps, "fake")
+                    for i in range(1, 4) for first in ("cluster", "local")]
+        rows = series(n.CAPS)
+        self.assertTrue(n.summarize(rows, n.CAPS)["stable_over_80_percent"])
+        self.assertFalse(n.summarize(rows[:-1], n.CAPS)["stable_over_80_percent"])
+        self.assertFalse(n.summarize(rows[:-1] + [rows[-2]], n.CAPS)["stable_over_80_percent"])
+        single = series((512,))
+        self.assertTrue(n.summarize(single, (512,))["stable_over_60_percent"])
+        self.assertFalse(n.summarize(single, (512,))["stable_over_80_percent"])
+        # A good pool can hide one pair at exactly 80% or a quality loss.
+        bad = sides(2100)
+        bad["cluster"][1][512][0].update(finish="length", completion_tokens=512)
+        for timed in (sides(1800), bad):
+            rows[-1] = n.score_pair(3, "local", timed, n.CAPS, "fake")
+            self.assertFalse(rows[-1]["qualifies_80"])
+            summary = n.summarize(rows, n.CAPS)
+            self.assertTrue(summary["over_80_percent"])
+            self.assertFalse(summary["stable_over_80_percent"])
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_long_solutions_use_actual_tokens(self, _):
+        timed = sides(2100)
+        for _, groups in timed.values():
+            for row, tokens in zip(groups[512], (383, 384, 490, 512)):
+                row.update(completion_tokens=tokens, finish="length" if tokens == 512 else "stop")
+        pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+        summary = n.summarize([pair], n.CAPS)
+        for side in ("local", "cluster"):
+            self.assertEqual(summary[side]["solved_at_least_384_tokens"], 2)
+            self.assertEqual(summary["by_budget"][512][side]["solved_at_least_384_tokens"], 2)
+            self.assertEqual(summary["by_budget"][256][side]["solved_at_least_384_tokens"], 0)
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_eighty_rejects_impossible_timings_even_with_valid_overlaps(self, _):
+        for side in ("local", "cluster"):
+            for invalid in (dict(run_ms=10_000), dict(queue_ms=-1), dict(run_ms=True),
+                            dict(end_ms=3000), dict(arrival_ms=-1), dict(queue_ms=None)):
+                timed = sides(2100)
+                timed[side][1][128][0].update(invalid)
+                pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+                self.assertTrue(pair["mixed_in_flight"])
+                self.assertTrue(pair["over_80_percent"])
+                self.assertFalse(pair["timing_verified"])
+                self.assertFalse(pair["qualifies_80"])
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_eighty_rejects_serial_control_or_nonoverlapping_peer(self, _):
+        for side in ("local", "cluster"):
+            timed = sides(2100)
+            for group in timed[side][1].values():
+                for i, task in enumerate(group):
+                    delay = 22 * i if side == "local" else 22 * (task["placement"] == "remote")
+                    task["arrival_ms"] += delay
+                    task["end_ms"] += delay
+            pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+            self.assertTrue(pair["timing_verified"])
+            self.assertTrue(pair["over_80_percent"])
+            self.assertEqual(pair["concurrent_runs"]["local"], 1 if side == "local" else 4)
+            self.assertEqual(pair["mixed_in_flight"], side == "local")
+            self.assertFalse(pair["qualifies_80"])
+
     @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
     def test_cannot_claim_unmatched_or_local_only_win(self, _):
-        timed = sides()
+        timed = sides(2100)
         row = timed["cluster"][1][128][2]
         row["prompt_tokens"] += 1
-        self.assertFalse(n.score_pair(1, "local", timed, n.CAPS, "fake")["qualifies"])
+        pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+        self.assertFalse(pair["qualifies"])
+        self.assertFalse(pair["qualifies_80"])
         row["prompt_tokens"] -= 1
         for rows in timed["cluster"][1].values():
             for reply in rows:
                 reply["placement"] = "local"
-        self.assertFalse(n.score_pair(1, "local", timed, n.CAPS, "fake")["qualifies"])
+        pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+        self.assertFalse(pair["qualifies"])
+        self.assertFalse(pair["qualifies_80"])
         timed["local"][1][128][0]["placement"] = "remote"
         with self.assertRaises(n.TrialError):
             n.score_pair(1, "local", timed, n.CAPS, "fake")

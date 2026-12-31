@@ -17,8 +17,11 @@ type coderCall struct {
 	batch       *agentBatch
 	pin, link   string
 	localOnly   bool
+	deferred    bool
 	limit, size int
 	queued      time.Time
+	started     time.Time
+	estimate    time.Duration
 	ready       chan clusterRoute
 }
 
@@ -51,22 +54,52 @@ func (a *agent) coderTargetsLocked(now time.Time) []clusterRoute {
 // slots for refills. Avoid bringing another GPU into a group that fits
 // in the free local slots. A busy peer can still take refills.
 func (n *coderNode) choose(c *coderCall, peers []clusterRoute, local bool) (clusterRoute, bool) {
+	return n.chooseAt(time.Now(), c, peers, local)
+}
+
+func (n *coderNode) chooseAt(now time.Time, c *coderCall, peers []clusterRoute, local bool) (clusterRoute, bool) {
+	c.deferred = false
 	running := n.occupied[""]
 	available := local && running < 4
+	var best clusterRoute
+	var fastest time.Duration
+	var here time.Duration
+	if local {
+		here = n.localFinish(now, c)
+	}
 	if !c.localOnly {
 		for _, p := range peers {
 			used := n.occupied[p.pin]
+			if used >= p.coderSlots {
+				continue
+			}
 			if available && used == 0 && running+len(n.queue) <= 4 {
 				continue
 			}
-			if available && p.coderSlots >= 4 && len(n.queue) > 0 && running+len(n.queue) >= 4+p.coderSlots &&
-				n.queue[len(n.queue)-1].limit < c.limit && used == 0 {
+			there := n.forecast.predict(now, c, p)
+			faster := here > 0 && there > 0 && there*5 < here*4
+			// A nearly free local lane can beat a slower peer for the last
+			// request. Keep filling devices while more work waits behind it.
+			if len(n.queue) == 1 && here > 0 && there*4 > here*5 && now.Sub(c.queued) < 2*time.Second {
+				c.deferred = !available
 				continue
 			}
-			if used < p.coderSlots && (!available || used < running && len(n.queue)+running+used >= 3) {
-				return p, true
+			if !faster && available && p.coderSlots >= 4 && len(n.queue) > 0 && running+len(n.queue) >= 4+p.coderSlots &&
+				n.forecast.units(n.queue[len(n.queue)-1])*5 < n.forecast.units(c)*4 && used == 0 {
+				continue
+			}
+			if !available || faster || used < running && len(n.queue)+running+used >= 3 {
+				// With no comparable history, retain authenticated latency
+				// order. Leave a margin for timing noise between similar GPUs.
+				if best.pin == "" || (there > 0 && fastest > 0 && there*10 < fastest*9) {
+					best, fastest = p, there
+				}
 			}
 		}
+	}
+	if best.pin != "" {
+		c.deferred = false
+		return best, true
 	}
 	return clusterRoute{}, available
 }
@@ -78,8 +111,18 @@ func (a *agent) launchCoderLocked() {
 	}
 	now := time.Now()
 	peers := a.coderTargetsLocked(now)
+	if a.cluster != nil {
+		n.forecast.refresh(a.cluster.ActiveID, peers, now)
+	}
 	local := a.coderCapacityLocked(false)
-	slices.SortStableFunc(n.queue, func(a, b *coderCall) int { return b.priority(now) - a.priority(now) })
+	slices.SortStableFunc(n.queue, func(a, b *coderCall) int {
+		if now.Sub(a.queued) < 2*time.Second && now.Sub(b.queued) < 2*time.Second {
+			if order := cmp.Compare(n.forecast.units(b), n.forecast.units(a)); order != 0 {
+				return order
+			}
+		}
+		return b.priority(now) - a.priority(now)
+	})
 	for i := 0; i < len(n.queue); {
 		c := n.queue[i]
 		if !a.coderAllowedLocked(c) {
@@ -87,7 +130,7 @@ func (a *agent) launchCoderLocked() {
 			n.queue = slices.Delete(n.queue, i, i+1)
 			continue
 		}
-		target, ok := n.choose(c, peers, local)
+		target, ok := n.chooseAt(now, c, peers, local)
 		if !ok {
 			if !local && (c.localOnly || len(peers) == 0) {
 				a.team.active[c.batch]()
@@ -98,6 +141,7 @@ func (a *agent) launchCoderLocked() {
 			continue
 		}
 		c.pin = target.pin
+		c.started, c.estimate = now, n.forecast.predict(now, c, target)
 		n.occupied[target.pin]++
 		n.queue = slices.Delete(n.queue, i, i+1)
 		if target.pin == "" {
@@ -129,6 +173,7 @@ func (a *agent) enqueueCoderLocked(c *coderCall) {
 
 func (a *agent) releaseCoderLocked(c *coderCall) {
 	n := a.coder
+	c.started = time.Time{}
 	n.occupied[c.pin]--
 	if c.pin == "" {
 		a.team.local--
@@ -201,6 +246,10 @@ func (c *coderCall) run(turns []openCodeTurn) (coderAnswer, time.Time, error) {
 				err = errUnavailable
 			}
 			a.mu.Lock()
+			if err == nil && a.coderAllowedLocked(c) {
+				now := time.Now()
+				a.coder.forecast.record(now, target.pin, target.peer, c.limit, now.Sub(start), answer)
+			}
 			retry := err != nil && !submitted && a.coderAllowedLocked(c)
 			if retry {
 				a.coder.cooldown[target.pin] = time.Now().Add(20 * time.Second)
@@ -254,6 +303,9 @@ func (b *openCodeBridge) serveCoderChat(w http.ResponseWriter, r *http.Request, 
 		placement = "remote"
 	}
 	w.Header().Set("X-Ramo-Placement", placement)
+	if call.estimate > 0 {
+		w.Header().Set("X-Ramo-Estimate-Ms", strconv.FormatInt(call.estimate.Milliseconds(), 10))
+	}
 	w.Header().Set("X-Ramo-Queue-Ms", strconv.FormatInt(start.Sub(call.queued).Milliseconds(), 10))
 	w.Header().Set("X-Ramo-Run-Ms", strconv.FormatInt(time.Since(start).Milliseconds(), 10))
 	job := &openCodeJob{limit: req.limit(), promptTokens: answer.PromptTokens, updates: make(chan openCodeUpdate, 1), allowed: call.allowed}
