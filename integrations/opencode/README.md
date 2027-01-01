@@ -6,7 +6,7 @@ The [Ramo Agents source preview](AGENT_TASKS.md) adds [parallel OpenCode child s
 
 For code tasks with longer replies, the [isolated DeepSeek Q4 profile](AGENT_TASKS.md#longer-answers-with-q4) supports up to 512 reply tokens per child. It requires a source build and verified Q4 experts. Use the [quality benchmark](QUALITY.md) to compare correctly solved tasks per minute alongside latency, truncation and answer parity.
 
-For [Qwen Coder](QWEN_CODER.md) select the **ramo-coder** source preview. It can distribute concurrent text requests across an Apple silicon Mac and Linux AMD providers using Ramo's own connection. Each provider sees the full conversation for its assignment.
+For [Qwen Coder](QWEN_CODER.md) select **ramo-coder** for 7B or [**ramo-qwen35** for 9B](QWEN_CODER.md#use-qwen35-9b) in the source preview. It can distribute concurrent text requests across an Apple silicon Mac and Linux AMD providers using Ramo's own connection. Each provider sees the full conversation for its assignment.
 
 ## Connect
 

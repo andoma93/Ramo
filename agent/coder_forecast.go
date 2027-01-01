@@ -105,7 +105,7 @@ func (f *coderForecast) refresh(group string, peers []clusterRoute, now time.Tim
 // Estimate when the next local lane can actually finish a waiting job.
 // Never hold a request without a running local completion to wake it up.
 func (n *coderNode) localFinish(now time.Time, c *coderCall) time.Duration {
-	duration := n.forecast.predict(now, c, clusterRoute{})
+	duration := n.quality.adjust(now, c.limit, clusterRoute{}, n.forecast.predict(now, c, clusterRoute{}))
 	if duration == 0 || n.occupied[""] < 4 {
 		return duration
 	}

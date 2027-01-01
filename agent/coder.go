@@ -14,8 +14,6 @@ import (
 	"github.com/andoma93/Ramo/agent/hardware"
 )
 
-const coderModel = "worker-qwen2.5-coder-7b-instruct-q4-k-m"
-const coderFileName = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 const coderInstruction = "Complete the task in full."
 
 // A large output ceiling alone does not mean the user wants a program.
@@ -28,6 +26,25 @@ var coderSorting = regexp.MustCompile(`(?i)\b(sort|sorted|sorting|unsorted|reord
 var coderOriginalOrder = regexp.MustCompile(`(?i)\b((original|initial|source)( input)? (order|positions?|index|indices)|(ordine|posizion[ei]|indic[ei]) (original[ei]|inizial[ei]))\b`)
 
 func coderGenerationTurns(turns []openCodeTurn, limit int) []openCodeTurn {
+	return coderGenerationFor(coderModel, turns, limit)
+}
+
+// Keep the full token budget for the implementation on the 9B profile.
+// Only add the code-only instruction when the user requested that format
+// and explicitly ruled out imports. Never rewrite a follow-up conversation.
+const coder35Python = "Write a correct and concise Python solution. Follow the requested return types and ordering exactly. Use exactly one short one-line docstring with complexity if requested. No other comments, examples, imports or explanation. Return only code."
+
+var coderOnlyCode = regexp.MustCompile(`(?i)\b((only (output |return |write )?|(output|return|write) (only |just ))(the )?(python )?(function|code)|(function|code) only)\b`)
+var coderNoImports = regexp.MustCompile(`(?i)\b(no|without) (any )?imports\b`)
+
+func coderGenerationFor(model string, turns []openCodeTurn, limit int) []openCodeTurn {
+	if model == coder35Model && len(turns) == 2 && limit >= 128 {
+		request := turns[1].Text
+		if coderPython.MatchString(request) && coderImplementation.MatchString(request) &&
+			coderOnlyCode.MatchString(request) && coderNoImports.MatchString(request) {
+			return []openCodeTurn{{"system", coder35Python}, turns[1]}
+		}
+	}
 	if limit < 256 || len(turns) < 2 {
 		return turns
 	}
@@ -86,6 +103,7 @@ func coderTranscript(prompt string) ([]openCodeTurn, bool) {
 type coderNode struct {
 	engine   *coderEngine
 	forecast coderForecast
+	quality  coderQuality
 	access   string
 	provider bool
 	running  map[*agentBatch]*coderCall // includes queued requests
@@ -99,13 +117,13 @@ type coderNode struct {
 // Running an earlier benchmark or placing weights on disk grants no access.
 func desktopCoder() *coderNode {
 	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
+	if coderModel == "" || err != nil || !filepath.IsAbs(home) {
 		return nil
 	}
 	root := filepath.Join(home, ".ramo-coder")
 	slots := 4
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		if !coderVRAM(6144) {
+		if !coderVRAM(activeCoder.vram(4)) {
 			slots = 2
 		}
 	} else if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
@@ -115,7 +133,11 @@ func desktopCoder() *coderNode {
 	if !coderFile(server, true) || !coderFile(model, false) {
 		return nil
 	}
-	return newCoderNode(newCoderEngine(server, model, slots), filepath.Join(root, "access"), runtime.GOOS == "linux")
+	node := newCoderNode(newCoderEngine(server, model, slots), filepath.Join(root, activeCoder.access), runtime.GOOS == "linux")
+	if !node.provider {
+		node.quality = loadCoderQuality(coderModel)
+	}
+	return node
 }
 
 func newCoderNode(e *coderEngine, access string, provider bool) *coderNode {
@@ -188,15 +210,15 @@ func (a *agent) coderCapacityLocked(incoming bool) bool {
 	}
 	budget := budgetFor(a.hardware.TotalMiB, hardware.AvailableMiB(), false)
 	if incoming {
-		return a.riskCapacityLocked(budget) >= 1024 && (n.engine.warm() || n.occupied[""] > 0 || coderVRAM(int64(5120+256*n.engine.slots)))
+		return a.riskCapacityLocked(budget) >= 1024 && (n.engine.warm() || n.occupied[""] > 0 || coderVRAM(activeCoder.vram(n.engine.slots)))
 	}
-	if budget.MaximumMiB < 1024 || metalWorkingSetMiB() < 5632 {
+	if !activeCoder.canReuseMac(budget.MaximumMiB) || metalWorkingSetMiB() < activeCoder.metalMiB {
 		return false
 	}
 	if n.engine.warm() || n.occupied[""] > 0 {
 		return true
 	}
-	return !a.managedRisk() && budget.MaximumMiB >= 5632 || a.managedRisk() && a.riskCapacityLocked(budget) >= 5632
+	return !a.managedRisk() && budget.MaximumMiB >= activeCoder.macMiB || a.managedRisk() && a.riskCapacityLocked(budget) >= activeCoder.macMiB
 }
 
 func (a *agent) coderAvailableLocked(pin string) bool {
@@ -233,7 +255,7 @@ func (a *agent) checkCoderLocked() {
 	}
 	// A predicted completion may be late. Reconsider a held request on
 	// the first regular tick after promotion, even on an otherwise idle LAN.
-	if q := a.coder.queue; len(q) == 1 && q[0].deferred && time.Since(q[0].queued) >= 2*time.Second {
+	if q := a.coder.queue; len(q) > 0 && q[0].deferred && time.Since(q[0].queued) >= 2*time.Second {
 		a.launchCoderLocked()
 	}
 }
@@ -304,9 +326,9 @@ func (c *coderCall) generate(ctx context.Context, turns []openCodeTurn, limit in
 		b := budgetFor(total, hardware.AvailableMiB(), hardware.Pressure())
 		room := b.MaximumMiB * percent / 100
 		if c.link != "" {
-			return room >= 1024 && coderVRAM(int64(5120+engine.slots*256))
+			return room >= 1024 && coderVRAM(activeCoder.vram(engine.slots))
 		}
-		return room >= 5632 && metalWorkingSetMiB() >= 5632
+		return room >= activeCoder.macMiB && metalWorkingSetMiB() >= activeCoder.metalMiB
 	})
 }
 
@@ -330,5 +352,9 @@ func (a *agent) setCoderLocked(c command) {
 		a.notice = "Enable OpenCode first and check access to the private model folder."
 		return
 	}
-	a.notice = "Select ramo-coder in OpenCode. Independent tasks can use trusted computers in the selected cluster."
+	profile := "ramo-coder"
+	if coderModel == coder35Model {
+		profile = "ramo-qwen35"
+	}
+	a.notice = "Select " + profile + " in OpenCode. Independent tasks can use trusted computers in the selected cluster."
 }

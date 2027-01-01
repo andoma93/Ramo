@@ -77,7 +77,7 @@ func (n *coderNode) chooseAt(now time.Time, c *coderCall, peers []clusterRoute, 
 			if available && used == 0 && running+len(n.queue) <= 4 {
 				continue
 			}
-			there := n.forecast.predict(now, c, p)
+			there := n.quality.adjust(now, c.limit, p, n.forecast.predict(now, c, p))
 			faster := here > 0 && there > 0 && there*5 < here*4
 			// A nearly free local lane can beat a slower peer for the last
 			// request. Keep filling devices while more work waits behind it.
@@ -114,6 +114,7 @@ func (a *agent) launchCoderLocked() {
 	peers := a.coderTargetsLocked(now)
 	if a.cluster != nil {
 		n.forecast.refresh(a.cluster.ActiveID, peers, now)
+		n.quality.refresh(a.cluster.ActiveID, peers, now)
 	}
 	local := a.coderCapacityLocked(false)
 	slices.SortStableFunc(n.queue, func(a, b *coderCall) int {
@@ -124,14 +125,21 @@ func (a *agent) launchCoderLocked() {
 		}
 		return b.priority(now) - a.priority(now)
 	})
+	plan := n.firstWave(now, peers, local)
 	for i := 0; i < len(n.queue); {
 		c := n.queue[i]
 		if !a.coderAllowedLocked(c) {
 			a.team.active[c.batch]()
+			plan = nil
 			n.queue = slices.Delete(n.queue, i, i+1)
 			continue
 		}
-		target, ok := n.chooseAt(now, c, peers, local)
+		target, ok := plan[c]
+		if plan == nil {
+			target, ok = n.chooseAt(now, c, peers, local)
+		} else {
+			c.deferred = !ok
+		}
 		if !ok {
 			if !local && (c.localOnly || len(peers) == 0) {
 				a.team.active[c.batch]()
@@ -256,6 +264,7 @@ func (c *coderCall) run(turns []openCodeTurn) (coderAnswer, time.Time, error) {
 			if err == nil && a.coderAllowedLocked(c) {
 				now := time.Now()
 				a.coder.forecast.record(now, target.pin, target.peer, c.limit, now.Sub(start), answer)
+				a.coder.quality.record(now, target.pin, target.peer, c.limit, answer)
 			}
 			retry := err != nil && !submitted && a.coderAllowedLocked(c)
 			if retry {

@@ -178,7 +178,7 @@ func (f coderHTTPFunc) RoundTrip(req *http.Request) (*http.Response, error) { re
 func syntheticCoder(t *testing.T, handler coderHTTPFunc) (*coderEngine, *coderRuntime) {
 	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
-	r := &coderRuntime{ctx: ctx, stop: stop, ready: make(chan struct{}), done: make(chan struct{}), key: "test", client: &http.Client{Transport: handler}}
+	r := &coderRuntime{ctx: ctx, stop: stop, ready: make(chan struct{}), done: make(chan struct{}), modelID: coderModel, key: "test", client: &http.Client{Transport: handler}}
 	close(r.ready)
 	go func() { <-ctx.Done(); close(r.done) }()
 	e := newCoderEngine("", "", 2)

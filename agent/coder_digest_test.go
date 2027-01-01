@@ -45,8 +45,9 @@ func TestCoderInstalledDigest(t *testing.T) {
 	defer f.Close()
 	start := time.Now()
 	h := sha256.New()
-	if n, err := io.CopyBuffer(h, f, make([]byte, 1<<20)); err != nil || n != coderModelBytes ||
-		hex.EncodeToString(h.Sum(nil)) != coderModelSHA256 {
+	weights := coderWeightsFor(path)
+	if n, err := io.CopyBuffer(h, f, make([]byte, 1<<20)); err != nil || n != weights.size ||
+		hex.EncodeToString(h.Sum(nil)) != weights.sha256 {
 		t.Fatal("Whole-file digest mismatch")
 	}
 	t.Log("Whole file", time.Since(start))
@@ -54,7 +55,7 @@ func TestCoderInstalledDigest(t *testing.T) {
 	ok := verifyCoderModel(t.Context(), path)
 	t.Log("Parallel ranges", time.Since(start))
 	if os.Getenv("RAMO_PRINT_CODER_DIGESTS") == "1" {
-		for _, digest := range coderReference(t, f, coderModelBytes, len(coderChunkDigests)) {
+		for _, digest := range coderReference(t, f, weights.size, len(coderChunkDigests)) {
 			t.Logf("%q,", digest)
 		}
 	}

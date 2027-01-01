@@ -29,13 +29,13 @@ RECEIPTS = ("finish", "arrival_ms", "end_ms", "queue_ms", "run_ms", "estimate_ms
             "review", "review_ms", "review_tokens", "draft_tokens")
 
 
-def measure(port, local, review, *, sets=SETS):
+def measure(port, local, review, *, sets=SETS, qwen35=False, shared=False):
     relays = {}
     for key, dataset in sets.items():
-        relay = native.Relay(port, local, CAP, review=review and not local)
+        relay = native.Relay(port, local, CAP, review=review and not local, qwen35=qwen35)
         relay.prompts = dataset.PROMPTS
         relays[key] = relay
-    return native.measure_wave(relays)
+    return native.measure_wave(relays, shared=shared)
 
 
 def counts(tasks, elapsed):
@@ -95,6 +95,9 @@ def main(argv=None):
     parser.add_argument("--cycles", type=int, choices=range(1, 9), help="Default 3, or 1 for --single-order.")
     parser.add_argument("--single-order", action="store_true")
     parser.add_argument("--cluster-first", action="store_true")
+    parser.add_argument("--shared-server", action="store_true",
+                        help="Use one isolated OpenCode process per side with independent parent groups.")
+    parser.add_argument("--qwen35", action="store_true", help="Require Qwen3.5 9B for both sides.")
     parser.add_argument("--warmup", action="store_true")
     parser.add_argument("--review", action="store_true", help="Request optional review on the cluster only.")
     parser.add_argument("--image", default=quality_trials.DEFAULT_IMAGE)
@@ -111,13 +114,15 @@ def main(argv=None):
         image, _ = quality_trials.resolve_image(args.image)
         if args.warmup:
             for side in orders:
-                warmups[side] = native.warmup(ports[side], side == "local")
+                warmups[side] = native.warmup(ports[side], side == "local", qwen35=args.qwen35)
                 print("Warmup", side, warmups[side], file=sys.stderr, flush=True)
         for cycle in range(1, cycles + 1):
             for first in orders[:1] if args.single_order else orders:
                 sides = {}
                 for side in (first, "cluster" if first == "local" else "local"):
-                    elapsed, groups = sides[side] = measure(ports[side], side == "local", args.review, sets=sets)
+                    elapsed, groups = sides[side] = measure(
+                        ports[side], side == "local", args.review, sets=sets,
+                        qwen35=args.qwen35, shared=args.shared_server)
                     tasks = [x for group in groups.values() for x in group]
                     remote = sum(x["placement"] == "remote" for x in tasks)
                     revised = sum(x.get("review") == "revised" for x in tasks)
@@ -127,8 +132,8 @@ def main(argv=None):
         print("Scoring in isolated containers.", file=sys.stderr, flush=True)
         rows = [score_pair(*trial, image, sets=sets) for trial in timed]
         digests = {key: quality_trials.prompt_digest(data.PROMPTS) for key, data in sets.items()}
-        print(json.dumps(dict(model=native.MODEL, cap=CAP, review_requested=args.review,
-                              prompt_digests=digests, warmups=warmups, rows=rows,
+        print(json.dumps(dict(model=native.coder_model(args.qwen35), cap=CAP, review_requested=args.review,
+                              shared_server=args.shared_server, prompt_digests=digests, warmups=warmups, rows=rows,
                               summary=summarize(rows, sets=sets)), indent=2))
     except native.TrialError as error:
         parser.error(str(error))

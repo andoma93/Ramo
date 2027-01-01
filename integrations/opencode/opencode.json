@@ -60,6 +60,18 @@
       },
       "description": "One independent task on a trusted Ramo worker. Omits automatic OpenCode environment metadata.",
       "model": "ramo/worker-deepseek-v2-lite-chat-bf16"
+    },
+    "ramo-qwen35": {
+      "mode": "primary",
+      "prompt": "Complete the task in full.",
+      "permission": {
+        "*": "deny"
+      },
+      "tools": {
+        "*": false
+      },
+      "description": "Text-only requests with Qwen3.5 9B. Trusted cluster members can read the conversation.",
+      "model": "ramo/worker-qwen3.5-9b-q4-k-m"
     }
   },
   "provider": {
@@ -133,6 +145,15 @@
           "limit": {
             "context": 512,
             "output": 64
+          }
+        },
+        "worker-qwen3.5-9b-q4-k-m": {
+          "name": "Qwen3.5 9B Q4_K_M · Ramo",
+          "tool_call": false,
+          "reasoning": false,
+          "limit": {
+            "context": 2048,
+            "output": 512
           }
         }
       }

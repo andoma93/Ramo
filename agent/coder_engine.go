@@ -50,6 +50,7 @@ type coderRuntime struct {
 	stop        context.CancelFunc
 	ready, done chan struct{}
 	startErr    error // published by closing ready
+	modelID     string
 	key         string
 	client      *http.Client
 	// Guarded by the engine lock. A canceled caller never stops a sibling.
@@ -207,7 +208,8 @@ func coderFile(path string, executable bool) bool {
 }
 
 func verifyCoderModel(ctx context.Context, path string) bool {
-	return verifyCoderDigest(ctx, path, coderModelBytes, coderChunkDigests[:])
+	weights := coderWeightsFor(path)
+	return verifyCoderDigest(ctx, path, weights.size, weights.digests)
 }
 
 // Only the startup trace is retained, in memory, to verify real GPU
@@ -215,6 +217,7 @@ func verifyCoderModel(ctx context.Context, path string) bool {
 // the desktop protocol or its logs, even if server startup fails.
 type coderTrace struct {
 	mu      sync.Mutex
+	modelID string
 	data    []byte
 	discard bool
 }
@@ -241,7 +244,11 @@ func (l *coderTrace) gpu(osName string) bool {
 	trace := l.data
 	l.data, l.discard = nil, true
 	device := coderBuffer.FindSubmatch(trace)
-	return coderLayers.Match(trace) && !coderSoftware.Match(trace) && len(device) == 2 &&
+	layers := coderLayers
+	if l.modelID == coder35Model {
+		layers = coder35Layers
+	}
+	return layers.Match(trace) && !coderSoftware.Match(trace) && len(device) == 2 &&
 		(osName == "darwin" && (string(device[1]) == "Metal" || string(device[1]) == "MTL") ||
 			osName == "linux" && string(device[1]) == "Vulkan")
 }
@@ -328,6 +335,7 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 	if !verifyCoderModel(ctx, model) {
 		return "", nil, errCoderDigest
 	}
+	r.modelID = coderWeightsFor(model).id
 	// Short private path fits sockaddr_un on both platforms. This build
 	// accepts a .sock host, so there is no TCP port to discover or claim.
 	dir, err := os.MkdirTemp("/tmp", "ramo-coder-")
@@ -349,19 +357,26 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 	}
 	r.client = coderClient(socket)
 	cmd := exec.CommandContext(r.ctx, server,
-		"--model", model, "--alias", coderModel, "--host", socket, "--api-key-file", auth,
+		"--model", model, "--alias", r.modelID, "--host", socket, "--api-key-file", auth,
 		"--offline", "--no-webui", "--no-agent", "--no-slots", "--parallel", strconv.Itoa(slots),
 		"--ctx-size", strconv.Itoa((coderMaxPrompt+coderMaxReply)*slots), "--no-context-shift",
 		"--n-gpu-layers", "99", "--fit", "off", "--temp", "0", "--seed", "42",
 		"--no-cache-prompt", "--cache-ram", "0", "--sleep-idle-seconds", "240",
 		"--verbosity", "4", "--log-colors", "off")
-	cmd.Args = append(cmd.Args, coderSpeculativeArgs(runtime.GOOS, runtime.GOARCH, model)...)
+	if r.modelID == coder35Model {
+		cmd.Args = append(cmd.Args, coder35Args()...)
+	} else {
+		cmd.Args = append(cmd.Args, coderSpeculativeArgs(runtime.GOOS, runtime.GOARCH, model)...)
+	}
 	if runtime.GOOS == "linux" {
 		// The authenticated readiness probe below already executes real
 		// Vulkan inference. Avoid a second synthetic pass at process launch.
 		cmd.Args = append(cmd.Args, "--no-warmup")
 	}
-	trace := new(coderTrace)
+	if runtime.GOOS == "darwin" && r.modelID == coder35Model && !r.watchCoder35() {
+		return dir, nil, errCoderRuntime
+	}
+	trace := &coderTrace{modelID: r.modelID}
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, trace, trace
 	if cmd.Start() != nil {
 		return dir, nil, errCoderRuntime
@@ -442,7 +457,11 @@ func (r *coderRuntime) chat(ctx context.Context, messages []coderMessage, limit 
 	// Count the complete model-specific chat template, including role markers,
 	// before starting inference. Never let a long history shorten the reply.
 	var template struct{ Prompt string }
-	if err := r.request(ctx, "/apply-template", map[string]any{"messages": messages}, &template); err != nil {
+	payload := map[string]any{"messages": messages}
+	if r.modelID == coder35Model {
+		payload["chat_template_kwargs"] = map[string]bool{"enable_thinking": false}
+	}
+	if err := r.request(ctx, "/apply-template", payload, &template); err != nil {
 		return coderAnswer{}, err
 	}
 	if template.Prompt == "" {
@@ -455,8 +474,9 @@ func (r *coderRuntime) chat(ctx context.Context, messages []coderMessage, limit 
 	if len(ids.Tokens) < 1 || len(ids.Tokens) > coderMaxPrompt {
 		return coderAnswer{}, errCoderInput
 	}
-	payload := map[string]any{"model": coderModel, "messages": messages, "max_tokens": limit,
-		"temperature": 0, "seed": 42, "stream": false, "cache_prompt": false}
+	payload["model"], payload["max_tokens"] = r.modelID, limit
+	payload["temperature"], payload["seed"] = 0, 42
+	payload["stream"], payload["cache_prompt"] = false, false
 	var reply struct {
 		Model   string
 		Error   any
@@ -465,6 +485,8 @@ func (r *coderRuntime) chat(ctx context.Context, messages []coderMessage, limit 
 				Role, Content string
 				Tools         []json.RawMessage `json:"tool_calls"`
 				Function      any               `json:"function_call"`
+				Thinking      string            `json:"reasoning_content"`
+				Reasoning     string            `json:"reasoning"`
 			}
 			Finish string `json:"finish_reason"`
 		}
@@ -476,11 +498,14 @@ func (r *coderRuntime) chat(ctx context.Context, messages []coderMessage, limit 
 	if err := r.request(ctx, "/v1/chat/completions", payload, &reply); err != nil {
 		return coderAnswer{}, err
 	}
-	if reply.Model != coderModel || reply.Error != nil || len(reply.Choices) != 1 {
+	if reply.Model != r.modelID || reply.Error != nil || len(reply.Choices) != 1 {
 		return coderAnswer{}, errCoderReply
 	}
 	c := reply.Choices[0]
 	m := c.Message
+	if r.modelID == coder35Model && (m.Thinking != "" || m.Reasoning != "" || strings.HasPrefix(strings.TrimSpace(m.Content), "<think>")) {
+		return coderAnswer{}, errCoderReply
+	}
 	answer := coderAnswer{Text: m.Content, PromptTokens: reply.Usage.Prompt,
 		CompletionTokens: reply.Usage.Completion, Finish: c.Finish}
 	if m.Role != "assistant" || len(m.Tools) != 0 || m.Function != nil || !validCoderReply(answer, limit) {

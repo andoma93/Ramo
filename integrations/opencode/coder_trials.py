@@ -128,11 +128,11 @@ def worker(command, slots=2):
                     process.kill()
 
 
-def task_id(doc, tasks, cap):
+def task_id(doc, tasks, cap, *, model=MODEL):
     # Match the exact OpenCode 1.18.35 text-only envelope used by Ramo.
     # Do not forward the environment, messages, credentials, or tools.
     messages = doc["messages"]
-    expected = dict(model=MODEL, stream=True, stream_options={"include_usage": True},
+    expected = dict(model=model, stream=True, stream_options={"include_usage": True},
                     max_tokens=cap, messages=messages)
     if (doc != expected or type(doc["max_tokens"]) is not int or doc["stream"] is not True
             or doc["stream_options"]["include_usage"] is not True or not isinstance(messages, list) or len(messages) != 2
@@ -143,7 +143,7 @@ def task_id(doc, tasks, cap):
     keys = ("Working directory", "Workspace root folder", "Is directory a git repo", "Platform", "Today's date")
     if lines != [parallel.Q4_INSTRUCTION] and (
             len(lines) != 10 or lines[:4] != [parallel.Q4_INSTRUCTION,
-                f"You are powered by the model named {MODEL}. The exact model ID is ramo/{MODEL}",
+                f"You are powered by the model named {model}. The exact model ID is ramo/{model}",
                 "Here is some useful information about the environment you are running in:", "<env>"]
             or lines[-1] != "</env>" or any(not lines[4+i].startswith(f"  {k}: ") for i, k in enumerate(keys))):
         raise ValueError("Unexpected OpenCode instructions.")

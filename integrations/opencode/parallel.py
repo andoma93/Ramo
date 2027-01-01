@@ -4,7 +4,7 @@ Use --isolated for a fresh temporary server, or start OpenCode with the
 dedicated Ramo profile in an empty directory. Existing servers save sessions
 locally. Prompts can reach trusted cluster members.
 Each argument is one task. Only pass text you intend to share.
-Use --isolated --qwen-coder for independent Qwen Coder requests.
+Use --isolated with --qwen-coder for Qwen2.5 Coder or --qwen35 for Qwen3.5 9B.
 
 Examples
   python3 integrations/opencode/parallel.py --isolated "Explain BFS" "Explain DFS"
@@ -37,6 +37,7 @@ MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-bf16"}
 MIXED_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-mixed-q4"}
 Q4_MODEL = {"providerID": "ramo", "modelID": "worker-deepseek-v2-lite-chat-q4"}
 QWEN_CODER_MODEL = {"providerID": "ramo", "modelID": "worker-qwen2.5-coder-7b-instruct-q4-k-m"}
+QWEN35_MODEL = {"providerID": "ramo", "modelID": "worker-qwen3.5-9b-q4-k-m"}
 Q4_INSTRUCTION = "Complete the task in full."
 CODER_PROMPT_TOKENS = 1536
 CODER_CONTEXT = CODER_PROMPT_TOKENS + 512
@@ -45,14 +46,31 @@ DENY = [{"permission": "*", "pattern": "*", "action": "deny"}]
 MAX_REPLY = 1 << 20
 
 
-def worker_model(mixed_q4, q4, qwen_coder=False):
-    if sum(map(bool, (mixed_q4, q4, qwen_coder))) > 1:
+def worker_model(mixed_q4, q4, qwen_coder=False, qwen35=False):
+    if sum(map(bool, (mixed_q4, q4, qwen_coder, qwen35))) > 1:
         raise ValueError("Choose one worker profile.")
+    if qwen35:
+        return QWEN35_MODEL
     if qwen_coder:
         return QWEN_CODER_MODEL
     if q4:
         return Q4_MODEL
     return MIXED_MODEL if mixed_q4 else MODEL
+
+
+# OpenCode uses the alias in session receipts, and its id in API requests.
+# Keep the real checkpoint and the output ceiling fixed for each alias.
+SHARED_CAPS = (128, 256, 512)
+
+
+def shared_model(model, cap):
+    if model not in (QWEN_CODER_MODEL, QWEN35_MODEL) or type(cap) is not int or cap not in SHARED_CAPS:
+        raise ValueError("Invalid shared OpenCode model or budget.")
+    return dict(model, modelID=f"{model['modelID']}-budget-{cap}")
+
+
+def shared_entry(entry, model, cap):
+    return dict(entry, id=model["modelID"], limit=dict(entry["limit"], output=cap))
 
 
 def request(port, path, body=None, *, password=None):
@@ -88,10 +106,11 @@ def request(port, path, body=None, *, password=None):
     return doc
 
 
-def check_profile(config, *, mixed_q4=False, q4=False, qwen_coder=False):
+def check_profile(config, *, mixed_q4=False, q4=False, qwen_coder=False, qwen35=False, shared_cap=None):
     """Check routing and permissions before submitting any task text."""
-    expected = worker_model(mixed_q4, q4, qwen_coder)
-    extended = q4 or qwen_coder
+    expected = worker_model(mixed_q4, q4, qwen_coder, qwen35)
+    coder = qwen_coder or qwen35
+    extended = q4 or coder
     instruction = Q4_INSTRUCTION if extended else "Answer briefly."
     try:
         worker = config["agent"][AGENT]
@@ -104,12 +123,18 @@ def check_profile(config, *, mixed_q4=False, q4=False, qwen_coder=False):
                 and provider["npm"] == "@ai-sdk/openai-compatible"
                 and host and 1 <= int(host[1]) <= 65535 and worker["prompt"] == instruction
                 and model["tool_call"] is False and type(limit) is int and 1 <= limit <= (512 if extended else 64)
-                and model["limit"]["context"] == (CODER_CONTEXT if qwen_coder else 1024 if extended else 512)
+                and model["limit"]["context"] == (CODER_CONTEXT if coder else 1024 if extended else 512)
                 and worker["model"] == "ramo/" + expected["modelID"] and worker["mode"] == "subagent"
                 and not worker.get("disable") and worker["permission"] == {"*": "deny"}
                 and worker["tools"].get("*") is False and len(worker["tools"]) == 1
                 and all(config["agent"][key]["disable"] is True for key in ("title", "summary"))):
-            return limit
+            if shared_cap is None:
+                return limit
+            alias = shared_model(expected, shared_cap)
+            configured = provider["models"][alias["modelID"]]
+            if (limit == 512 and type(configured["limit"]["output"]) is int
+                    and configured == shared_entry(model, expected, shared_cap)):
+                return shared_cap
     except (TypeError, KeyError, AttributeError):
         pass
     raise ValueError("Use the dedicated Ramo profile with a loopback provider and text-only subagents.")
@@ -127,8 +152,13 @@ def session(send, title, parent=None):
     return sid
 
 
-def answer(doc, sid, limit, *, mixed_q4=False, q4=False, qwen_coder=False):
-    expected = worker_model(mixed_q4, q4, qwen_coder)
+def answer(doc, sid, limit, *, mixed_q4=False, q4=False, qwen_coder=False, qwen35=False, shared_cap=None):
+    expected = worker_model(mixed_q4, q4, qwen_coder, qwen35)
+    if shared_cap is not None:
+        expected = shared_model(expected, shared_cap)
+        if limit != shared_cap:
+            raise ValueError("Unexpected shared model limit.")
+    input_limit = CODER_PROMPT_TOKENS if qwen_coder or qwen35 else 448
     try:
         info, parts = doc["info"], doc["parts"]
         tokens = info["tokens"]
@@ -136,7 +166,7 @@ def answer(doc, sid, limit, *, mixed_q4=False, q4=False, qwen_coder=False):
                 or info["agent"] != AGENT or any(info[k] != v for k, v in expected.items())
                 or not re.fullmatch(r"msg_[a-zA-Z0-9]{1,80}", info["id"])
                 or info["finish"] not in ("stop", "length")
-                or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= (CODER_PROMPT_TOKENS if qwen_coder else 448)
+                or type(tokens["input"]) is not int or not 1 <= tokens["input"] <= input_limit
                 or type(tokens["output"]) is not int or not 1 <= tokens["output"] <= limit
                 or not isinstance(parts, list)):
             raise ValueError("OpenCode did not complete the requested Ramo subagent task.")
@@ -161,12 +191,16 @@ def validate(prompts):
         raise ValueError("Provide 1 to 8 nonempty prompts of up to 4096 UTF-8 bytes each.")
 
 
-def run(port, prompts, *, password=None, mixed_q4=False, q4=False, qwen_coder=False):
+def run(port, prompts, *, password=None, mixed_q4=False, q4=False, qwen_coder=False, qwen35=False,
+        shared_cap=None):
     if not 1 <= port <= 65535:
         raise ValueError("Invalid OpenCode server port.")
     validate(prompts)
-    profile = dict(mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder)
+    profile = dict(mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder, qwen35=qwen35)
     model = worker_model(**profile)
+    if shared_cap is not None:
+        model = shared_model(model, shared_cap)
+        profile["shared_cap"] = shared_cap
     send = partial(request, port, password=password) if password is not None else partial(request, port)
     start = time.monotonic()
     limit = check_profile(send("/config"), **profile)
@@ -217,12 +251,16 @@ def server_port(server):
 
 
 @contextmanager
-def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen_coder=False):
+def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen_coder=False, qwen35=False,
+             shared=False):
     """Start a temporary, authenticated OpenCode server with a private session store."""
     if not 1 <= ramo_port <= 65535:
         raise ValueError("Invalid Ramo server port.")
-    model = worker_model(mixed_q4, q4, qwen_coder)
-    maximum = 512 if q4 or qwen_coder else 64
+    model = worker_model(mixed_q4, q4, qwen_coder, qwen35)
+    coder = qwen_coder or qwen35
+    if shared and (not coder or max_tokens != 512):
+        raise ValueError("Shared OpenCode trials require a 512-token Qwen profile.")
+    maximum = 512 if q4 or coder else 64
     if max_tokens is not None and (type(max_tokens) is not int or not 1 <= max_tokens <= maximum):
         raise ValueError(f"Choose a reply limit between 1 and {maximum} tokens.")
     executable = shutil.which("opencode")
@@ -234,9 +272,14 @@ def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen
     provider["options"]["baseURL"] = f"http://127.0.0.1:{ramo_port}/v1"
     models = provider["models"]
     entry = models.pop(MODEL["modelID"])
-    if q4 or qwen_coder:
-        entry["name"] = "Qwen2.5 Coder 7B Instruct · Q4_K_M" if qwen_coder else "DeepSeek V2 Lite Chat · Q4 experts"
-        entry["limit"] = {"context": CODER_CONTEXT if qwen_coder else 1024, "output": 128}
+    if q4 or coder:
+        if qwen35:
+            entry["name"] = "Qwen3.5 9B · Q4_K_M"
+        elif qwen_coder:
+            entry["name"] = "Qwen2.5 Coder 7B Instruct · Q4_K_M"
+        else:
+            entry["name"] = "DeepSeek V2 Lite Chat · Q4 experts"
+        entry["limit"] = {"context": CODER_CONTEXT if coder else 1024, "output": 128}
         config["agent"][AGENT]["prompt"] = Q4_INSTRUCTION
         # A long reply can remain queued behind another child. No partial
         # answer reaches OpenCode while the worker is generating.
@@ -247,7 +290,13 @@ def isolated(ramo_port=19427, *, max_tokens=None, mixed_q4=False, q4=False, qwen
         entry["limit"]["output"] = max_tokens
     models[model["modelID"]] = entry
     config["agent"][AGENT]["model"] = "ramo/" + model["modelID"]
-    check_profile(config, mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder)
+    profile = dict(mixed_q4=mixed_q4, q4=q4, qwen_coder=qwen_coder, qwen35=qwen35)
+    check_profile(config, **profile)
+    if shared:
+        for cap in SHARED_CAPS:
+            alias = shared_model(model, cap)
+            models[alias["modelID"]] = shared_entry(entry, model, cap)
+            check_profile(config, **profile, shared_cap=cap)
     password = secrets.token_urlsafe(32)
     with tempfile.TemporaryDirectory() as home:
         env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin", NO_COLOR="1",
@@ -281,7 +330,7 @@ def main(argv=None):
     mode.add_argument("--isolated", action="store_true", help="Run OpenCode with temporary settings and sessions.")
     parser.add_argument("--ramo-port", type=int, help="Local Ramo port with --isolated (default 19427).")
     parser.add_argument("--max-tokens", type=int,
-                        help="Reply limit per child with --isolated (1 to 64, or 1 to 512 with --q4 or --qwen-coder).")
+                        help="Limit per child with --isolated (1 to 64, or 1 to 512 with --q4 or either Qwen model).")
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--mixed-q4", action="store_true",
                            help="Allow verified 4-bit routed experts on the Vulkan peer with --isolated. Answers may change.")
@@ -289,19 +338,22 @@ def main(argv=None):
                            help="Require 4-bit routed experts on every worker with --isolated. Defaults to 128 reply tokens.")
     precision.add_argument("--qwen-coder", action="store_true",
                            help="Use Qwen2.5 Coder on Ramo with --isolated. Defaults to 512 reply tokens.")
+    precision.add_argument("--qwen35", action="store_true",
+                           help="Use Qwen3.5 9B on Ramo with --isolated. Defaults to 512 reply tokens.")
     parser.add_argument("prompts", nargs="+", help="One quoted prompt per subagent.")
     args = parser.parse_args(argv)
     try:
         if args.isolated:
             validate(args.prompts)
             port = 19427 if args.ramo_port is None else args.ramo_port
-            profile = dict(mixed_q4=args.mixed_q4, q4=args.q4, qwen_coder=args.qwen_coder)
-            limit = 512 if args.qwen_coder and args.max_tokens is None else args.max_tokens
+            profile = dict(mixed_q4=args.mixed_q4, q4=args.q4, qwen_coder=args.qwen_coder, qwen35=args.qwen35)
+            limit = 512 if (args.qwen_coder or args.qwen35) and args.max_tokens is None else args.max_tokens
             with isolated(port, max_tokens=limit, **profile) as (port, password):
                 result = run(port, args.prompts, password=password, **profile)
         else:
-            if args.ramo_port is not None or args.max_tokens is not None or args.mixed_q4 or args.q4 or args.qwen_coder:
-                parser.error("--ramo-port, --max-tokens, --mixed-q4, --q4 and --qwen-coder require --isolated.")
+            if (args.ramo_port is not None or args.max_tokens is not None or args.mixed_q4
+                    or args.q4 or args.qwen_coder or args.qwen35):
+                parser.error("--ramo-port, --max-tokens and model options require --isolated.")
             result = run(args.port, args.prompts)
         print(json.dumps(result, indent=2))
     except ValueError as exc:

@@ -1,4 +1,4 @@
-"""Measure Qwen Coder on Ramo's native OpenCode bridge.
+"""Measure Qwen2.5 Coder or Qwen3.5 9B on Ramo's native OpenCode bridge.
 
 Start local-only and cluster trials on the same bridge by choosing the same
 port twice. The local side always sends X-Ramo-Local-Only. Only the original
@@ -16,6 +16,7 @@ import http.client
 import http.server
 import json
 import re
+import statistics
 import sys
 import threading
 import time
@@ -35,7 +36,11 @@ class TrialError(RuntimeError):
     """Fixed diagnostic messages that exclude untrusted input and output."""
 
 
-def parse_stream(raw, cap):
+def coder_model(qwen35):
+    return parallel.QWEN35_MODEL["modelID"] if qwen35 else MODEL
+
+
+def parse_stream(raw, cap, *, model=MODEL):
     """Accept only the bridge's text-only stream ending in one usage event."""
     text, finish, usage, done = [], None, None, False
     for line in raw.decode("utf-8").split("\n"):
@@ -48,7 +53,7 @@ def parse_stream(raw, cap):
             done = True
             continue
         frame = json.loads(line[6:])
-        if (frame["model"] != MODEL or frame["object"] != "chat.completion.chunk"
+        if (frame["model"] != model or frame["object"] != "chat.completion.chunk"
                 or frame.get("error") or usage is not None):
             raise TrialError("Unexpected model, stream error or repeated usage.")
         if not frame["choices"]:
@@ -73,10 +78,11 @@ def parse_stream(raw, cap):
     return dict(text=answer, finish=finish, prompt_tokens=prompt, completion_tokens=reply)
 
 
-def forward(port, local, prompt, cap, *, review=False):
+def forward(port, local, prompt, cap, *, review=False, qwen35=False):
     # Rebuild the validated envelope. No credentials, working directory,
     # session identifiers or other OpenCode environment data cross this hop.
-    payload = dict(model=MODEL, stream=True, max_tokens=cap, stream_options={"include_usage": True},
+    model = coder_model(qwen35)
+    payload = dict(model=model, stream=True, max_tokens=cap, stream_options={"include_usage": True},
                    messages=[dict(role="system", content=parallel.Q4_INSTRUCTION), dict(role="user", content=prompt)])
     headers = {"Content-Type": "application/json"}
     if review:
@@ -119,7 +125,7 @@ def forward(port, local, prompt, cap, *, review=False):
         raw = res.read(MAX_STREAM + 1)
         if len(raw) > MAX_STREAM:
             raise TrialError("Oversized Ramo stream.")
-        answer = parse_stream(raw, cap)
+        answer = parse_stream(raw, cap, model=model)
         if review:
             source = "review_tokens" if timing["review"] == "revised" else "draft_tokens"
             if answer["completion_tokens"] != timing[source]:
@@ -129,11 +135,11 @@ def forward(port, local, prompt, cap, *, review=False):
         conn.close()
 
 
-def warmup(port, local):
+def warmup(port, local, *, qwen35=False):
     start = time.monotonic_ns()
 
     def request(i):
-        _, _, timing = forward(port, local, f"Reply with only the number {i}.", 16)
+        _, _, timing = forward(port, local, f"Reply with only the number {i}.", 16, qwen35=qwen35)
         return timing["placement"]
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -144,9 +150,11 @@ def warmup(port, local):
 class Relay:
     """One loopback-only observer per budget. All scheduling belongs to Ramo."""
 
-    def __init__(self, port, local, cap, *, review=False):
+    def __init__(self, port, local, cap, *, review=False, qwen35=False):
         self.port, self.local, self.cap = port, local, cap
         self.review = review
+        self.qwen35 = qwen35
+        self.profile = {"qwen35": True} if qwen35 else {"qwen_coder": True}
         self.prompts = quality_trials.workload(cap)
         self.lock = threading.Lock()
         self.receipts = {}
@@ -154,13 +162,15 @@ class Relay:
 
     def dispatch(self, doc):
         try:
-            index = coder_trials.task_id(doc, self.prompts, self.cap)
+            index = coder_trials.task_id(doc, self.prompts, self.cap, model=coder_model(self.qwen35))
             with self.lock:
                 if index in self.receipts:
                     raise TrialError("Duplicate OpenCode child request.")
                 self.receipts[index] = None
             start = time.monotonic_ns()
             options = {"review": True} if self.review else {}
+            if self.qwen35:
+                options["qwen35"] = True
             raw, answer, timing = forward(self.port, self.local, self.prompts[index], self.cap, **options)
             end = time.monotonic_ns()
             with self.lock:
@@ -179,7 +189,7 @@ class Relay:
             server.dispatch = self.dispatch
             threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
             try:
-                with parallel.isolated(server.server_port, max_tokens=self.cap, qwen_coder=True) as credentials:
+                with parallel.isolated(server.server_port, max_tokens=self.cap, **self.profile) as credentials:
                     yield credentials
             finally:
                 server.shutdown()
@@ -200,23 +210,64 @@ class Relay:
         return rows
 
 
-def measure(port, local, caps):
-    # Three independent servers have different output ceilings. Include the
-    # parent and child sessions from the shared start to the last response.
-    return measure_wave({cap: Relay(port, local, cap) for cap in caps})
+def measure(port, local, caps, *, qwen35=False, shared=False):
+    # Each parent has its own output ceiling. Include all session creation
+    # from the common start through the last child response.
+    return measure_wave({cap: Relay(port, local, cap, qwen35=qwen35) for cap in caps}, shared=shared)
 
 
-def measure_wave(relays):
+@contextmanager
+def shared_server(relays):
+    """Use one temporary OpenCode process and keep each group's receipts separate."""
+    first = next(iter(relays.values()))
+    routes = {}
+    for relay in relays.values():
+        if (relay.profile != first.profile or relay.port != first.port or relay.local != first.local
+                or len(relay.prompts) != 4 or relay.cap not in CAPS):
+            raise TrialError("Inconsistent shared OpenCode groups.")
+        for prompt in relay.prompts:
+            key = (relay.cap, prompt)
+            if key in routes:
+                raise TrialError("Ambiguous shared OpenCode request.")
+            routes[key] = relay
+
+    def dispatch(doc):
+        try:
+            relay = routes[doc["max_tokens"], doc["messages"][1]["content"]]
+        except (KeyError, TypeError, IndexError):
+            raise TrialError("Unknown shared OpenCode request.") from None
+        # The selected relay checks the full envelope and exact model ID.
+        return relay.dispatch(doc)
+
+    class Server(http.server.ThreadingHTTPServer):
+        request_queue_size = 32
+
+    with Server(("127.0.0.1", 0), coder_trials.Handler) as server:
+        server.dispatch = dispatch
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        try:
+            with parallel.isolated(server.server_port, max_tokens=512, **first.profile, shared=True) as credentials:
+                yield credentials
+        finally:
+            server.shutdown()
+
+
+def measure_wave(relays, *, shared=False):
     """Start independent parents together and stop after the last answer."""
     caps = tuple(relays)
     with ExitStack() as stack:
-        servers = {cap: stack.enter_context(relay.server()) for cap, relay in relays.items()}
+        if shared:
+            servers = dict.fromkeys(caps, stack.enter_context(shared_server(relays)))
+        else:
+            servers = {cap: stack.enter_context(relay.server()) for cap, relay in relays.items()}
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(caps)))
 
         def run(cap):
             server, password = servers[cap]
-            result = parallel.run(server, relays[cap].prompts, password=password, qwen_coder=True)
-            return time.monotonic_ns(), result["results"]
+            relay = relays[cap]
+            profile = dict(relay.profile, shared_cap=relay.cap) if shared else relay.profile
+            result = parallel.run(server, relay.prompts, password=password, **profile)
+            return time.monotonic_ns(), result
 
         origin = time.monotonic_ns()
         try:
@@ -227,7 +278,12 @@ def measure_wave(relays):
                     raise relay.error from None
             raise
         elapsed = round((max(end for end, _ in groups.values()) - origin)/1e6)
-        replies = {cap: relays[cap].validate(origin, results) for cap, (_, results) in groups.items()}
+        if shared:
+            ids = [r["parent_id"] for _, r in groups.values()]
+            ids.extend(x["session_id"] for _, r in groups.values() for x in r["results"])
+            if len(set(ids)) != 5 * len(caps):
+                raise TrialError("Shared OpenCode sessions must be distinct.")
+        replies = {cap: relays[cap].validate(origin, result["results"]) for cap, (_, result) in groups.items()}
     return elapsed, replies
 
 
@@ -309,12 +365,19 @@ def compare_receipts(cycle, first, details, totals, same, *, complete):
     local = [active(x) for x in verified["cluster"] if x["placement"] == "local"]
     remote = [active(x) for x in verified["cluster"] if x["placement"] == "remote"]
     mixed = any(max(a, c) < min(b, d) for a, b in remote for c, d in local)
+    # Both timestamps come from the same client. A positive gap means the
+    # last local response arrived later. This does not measure GPU idle time.
+    gap = None
+    if timing_verified and mixed and not any(x.get("review") for x in details["cluster"]):
+        def last(place):
+            return max(x["end_ms"] for x in details["cluster"] if x["placement"] == place)
+        gap = round(last("local") - last("remote"), 3)
     peaks = {side: peak(side) for side in details}
     result = rates(*totals)
     comparable = mixed and peaks["local"] == 4 and matching and not regressions
     return dict(cycle=cycle, first=first, details=details, identical_texts=same, matching_prompt_tokens=matching,
                 mixed_in_flight=mixed, concurrent_runs=peaks, timing_verified=timing_verified, regressions=regressions,
-                qualifies=comparable and result["over_60_percent"],
+                last_local_minus_remote_ms=gap, qualifies=comparable and result["over_60_percent"],
                 qualifies_80=comparable and timing_verified and complete and result["over_80_percent"],
                 **result)
 
@@ -339,7 +402,9 @@ def summarize_pairs(rows, caps, *, complete):
     cycles = {r["cycle"] for r in rows}
     repeated = len(cycles) >= 3 and len(rows) == len(cycles)*2 and (
         {(r["cycle"], r["first"]) for r in rows} == {(c, s) for c in cycles for s in ("local", "cluster")})
+    gaps = [abs(r["last_local_minus_remote_ms"]) for r in rows if r.get("last_local_minus_remote_ms") is not None]
     return dict(pairs=len(rows), both_orders_three_cycles=repeated, by_budget=by_budget,
+                median_finish_gap_ms=statistics.median(gaps) if len(gaps) == len(rows) else None,
                 identical_texts=sum(r["identical_texts"] for r in rows),
                 quality_preserved=all(not r["regressions"] for r in rows),
                 stable_over_60_percent=repeated and summary["over_60_percent"] and all(r["qualifies"] for r in rows),
@@ -357,6 +422,9 @@ def main(argv=None):
     parser.add_argument("--single-order", action="store_true", help="Run just the first pair of each cycle.")
     parser.add_argument("--cluster-first", action="store_true")
     parser.add_argument("--suite", choices=CAPS, type=int, help="Test one four-child group instead of the full queue.")
+    parser.add_argument("--shared-server", action="store_true",
+                        help="Use one isolated OpenCode process per side with independent parent groups.")
+    parser.add_argument("--qwen35", action="store_true", help="Require Qwen3.5 9B for both sides.")
     parser.add_argument("--warmup", action="store_true", help="Send six separate short prompts per side before timing.")
     parser.add_argument("--image", default=quality_trials.DEFAULT_IMAGE)
     args = parser.parse_args(argv)
@@ -371,20 +439,22 @@ def main(argv=None):
         image, _ = quality_trials.resolve_image(args.image)
         if args.warmup:
             for side in orders:
-                warmups[side] = warmup(ports[side], side == "local")
+                warmups[side] = warmup(ports[side], side == "local", qwen35=args.qwen35)
                 print("Warmup", side, warmups[side], file=sys.stderr, flush=True)
         for cycle in range(1, cycles+1):
             for first in orders[:1] if args.single_order else orders:
                 sides = {}
                 for side in (first, "cluster" if first == "local" else "local"):
-                    elapsed, replies = sides[side] = measure(ports[side], side == "local", caps)
+                    elapsed, replies = sides[side] = measure(
+                        ports[side], side == "local", caps, qwen35=args.qwen35, shared=args.shared_server)
                     remote = sum(r["placement"] == "remote" for rows in replies.values() for r in rows)
                     print("Cycle", cycle, side, elapsed, "ms,", remote, "remote", file=sys.stderr, flush=True)
                 timed.append((cycle, first, sides))
         print("Scoring in isolated containers.", file=sys.stderr, flush=True)
         rows = [score_pair(*trial, caps, image) for trial in timed]
         digests = {cap: quality_trials.prompt_digest(quality_trials.workload(cap)) for cap in caps}
-        print(json.dumps(dict(model=MODEL, prompt_digests=digests, warmups=warmups, rows=rows,
+        print(json.dumps(dict(model=coder_model(args.qwen35), shared_server=args.shared_server,
+                              prompt_digests=digests, warmups=warmups, rows=rows,
                               summary=summarize(rows, caps)), indent=2))
     except TrialError as error:
         parser.error(str(error))

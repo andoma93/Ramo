@@ -123,26 +123,28 @@ class ChallengeTests(unittest.TestCase):
 
     @patch.object(native.quality_trials, "check", return_value=("pass", True, 7))
     def test_full_wave_and_private_report(self, check):
-        for extra in (False, True):
-            with self.subTest(transfer=extra):
+        for extra, qwen35 in ((True, True), (False, False), (True, False)):
+            with self.subTest(transfer=extra, qwen35=qwen35):
                 check.reset_mock()
-                self.run_wave(check, extra)
+                self.run_wave(check, extra, qwen35)
 
-    def run_wave(self, check, extra):
+    def run_wave(self, check, extra, qwen35):
+        model = "worker-qwen3.5-9b-q4-k-m" if qwen35 else native.MODEL
         sent, output = [], io.StringIO()
         sets = dict(challenge.SETS, transfer=challenge.coder_transfer) if extra else challenge.SETS
         simultaneous = threading.Barrier(len(sets), timeout=5)
 
-        def forward(port, local, prompt, cap, *, review=False):
-            sent.append((local, review, prompt))
+        def forward(port, local, prompt, cap, *, review=False, qwen35=False):
+            sent.append((local, review, prompt, qwen35))
             row = answer()
             return row, row, dict(placement="local" if local else "remote", queue_ms=0, run_ms=1)
 
         def run(relay, prompts, **kwargs):
             simultaneous.wait()
             time.sleep(0.002)
+            worker = native.parallel.worker_model(False, False, kwargs.get("qwen_coder"), kwargs.get("qwen35"))
             return dict(results=[relay.dispatch(dict(
-                model=native.MODEL, stream=True, max_tokens=512, stream_options={"include_usage": True},
+                model=worker["modelID"], stream=True, max_tokens=512, stream_options={"include_usage": True},
                 messages=[dict(role="system", content=native.parallel.Q4_INSTRUCTION), dict(role="user", content=p)]
             )) for p in prompts])
 
@@ -151,12 +153,13 @@ class ChallengeTests(unittest.TestCase):
                 patch.object(native, "forward", side_effect=forward), \
                 patch.object(native.parallel, "run", side_effect=run), contextlib.redirect_stdout(output):
             args = ["--local-port", "1", "--cluster-port", "1", "--single-order", "--review", "--cluster-first"]
-            challenge.main(args + (["--transfer"] if extra else []))
+            challenge.main(args + (["--transfer"] if extra else []) + (["--qwen35"] if qwen35 else []))
         report = json.loads(output.getvalue())
+        self.assertEqual(report["model"], model)
         prompts = [p for dataset in sets.values() for p in dataset.PROMPTS]
         self.assertEqual(len(set(prompts)), 12 if extra else 8)
         self.assertEqual(set(report["prompt_digests"]), set(sets))
-        self.assertCountEqual(sent, [(local, not local, p) for p in prompts for local in (True, False)])
+        self.assertCountEqual(sent, [(local, not local, p, qwen35) for p in prompts for local in (True, False)])
         self.assertEqual(check.call_count, len(prompts) * 2)
         self.assertEqual(report["rows"][0]["first"], "cluster")
         self.assertEqual(report["summary"]["cluster"]["cases"], 7 * len(prompts))

@@ -8,7 +8,7 @@ import (
 // Read the local opt-in only at worker startup. Never forward the setting
 // itself or take llama.cpp arguments from the client or a cluster peer.
 func coderSpeculativeArgs(platform, arch, model string) []string {
-	if platform != "darwin" || arch != "arm64" || filepath.Base(model) != coderFileName ||
+	if platform != "darwin" || arch != "arm64" || filepath.Base(model) != coder25FileName ||
 		os.Getenv("RAMO_CODER_SPECULATIVE") != "ngram" {
 		return nil
 	}

@@ -1194,16 +1194,18 @@ struct DevicesSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if let snapshot = model.snapshot, let access = snapshot.openCode, let enabled = access.coder {
+                            let qwen35 = access.coderModel == "worker-qwen3.5-9b-q4-k-m"
+                            let agentName = qwen35 ? "ramo-qwen35" : "ramo-coder"
                             VStack(alignment: .leading, spacing: 6) {
                                 Toggle(isOn: Binding(get: { enabled }, set: {
                                     model.setCoder($0, fingerprint: snapshot.fingerprint)
                                 })) {
-                                    Label("Qwen Coder 7B", systemImage: "chevron.left.forwardslash.chevron.right")
+                                    Label(qwen35 ? "Qwen3.5 9B" : "Qwen Coder 7B", systemImage: "chevron.left.forwardslash.chevron.right")
                                         .font(.headline)
                                 }
                                 .toggleStyle(.switch)
                                 .disabled(!access.enabled && !enabled)
-                                Text(access.enabled ? "Choose ramo-coder in OpenCode. Independent tasks can send the full conversation to trusted computers in this cluster." : "Enable OpenCode to use Qwen Coder.")
+                                Text(access.enabled ? "Choose \(agentName) in OpenCode. Independent tasks can send the full conversation to trusted computers in this cluster." : "Enable OpenCode to use Qwen Coder.")
                                     .fixedSize(horizontal: false, vertical: true)
                                 if enabled && access.active {
                                     Text((access.coderPeers ?? 0) > 0 ? "Ready on this Mac and \(access.coderPeers ?? 0) more" : "This Mac only")

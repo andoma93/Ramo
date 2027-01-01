@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import coder_challenge as challenge
 import native_coder as n
 
 
@@ -18,9 +19,12 @@ def receipt(i):
 
 
 def fake_run(port, prompts, **kwargs):
+    model = n.parallel.worker_model(False, False, kwargs.get("qwen_coder"), kwargs.get("qwen35"))["modelID"]
+    cap = kwargs.get("shared_cap") or next(x for x in n.CAPS if prompts == n.quality_trials.workload(x))
+    group = str(id(prompts))
+
     def task(i):
-        cap = next(x for x in n.CAPS if prompts == n.quality_trials.workload(x))
-        data = dict(model=n.MODEL, stream=True, max_tokens=cap, stream_options={"include_usage": True},
+        data = dict(model=model, stream=True, max_tokens=cap, stream_options={"include_usage": True},
                     messages=[dict(role="system", content=n.parallel.Q4_INSTRUCTION),
                               dict(role="user", content=prompts[i])])
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
@@ -28,9 +32,9 @@ def fake_run(port, prompts, **kwargs):
             res = conn.getresponse()
             if res.status != 200:
                 raise ValueError("Fake bridge failure.")
-            return n.parse_stream(res.read(), cap)
+            return dict(n.parse_stream(res.read(), cap, model=model), session_id=f"ses_{group}child{i}")
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(results=list(pool.map(task, range(4))))
+        return dict(parent_id=f"ses_{group}", results=list(pool.map(task, range(4))))
 
 
 @contextlib.contextmanager
@@ -44,8 +48,8 @@ def bridge(observed):
             local = self.headers.get("X-Ramo-Local-Only")
             cap = doc["max_tokens"]
             i = n.quality_trials.workload(cap).index(doc["messages"][1]["content"])
-            observed.append((local, cap, i, doc["messages"][0]["content"]))
-            raw = n.coder_trials.events(receipt(i), i)
+            observed.append((local, cap, i, doc["messages"][0]["content"], doc["model"]))
+            raw = n.coder_trials.events(receipt(i), i).replace(n.MODEL.encode(), doc["model"].encode())
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("X-Ramo-Placement", "local" if local or i < 2 else "remote")
@@ -94,17 +98,103 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(n.TrialError):
             n.parse_stream(raw, 39)
 
+    def test_qwen35_rejects_mismatched_stream_and_model_metadata(self):
+        model = "worker-qwen3.5-9b-q4-k-m"
+        raw = n.coder_trials.events(receipt(0), 0)
+        with self.assertRaises(n.TrialError):
+            n.parse_stream(raw, 128, model=model)
+        with self.assertRaises(n.TrialError):
+            n.parse_stream(raw.replace(n.MODEL.encode(), model.encode()), 128)
+        tasks = n.quality_trials.workload(128)
+        metadata = [n.parallel.Q4_INSTRUCTION,
+                    f"You are powered by the model named {model}. The exact model ID is ramo/{model}",
+                    "Here is some useful information about the environment you are running in:", "<env>",
+                    "  Working directory: a", "  Workspace root folder: b", "  Is directory a git repo: no",
+                    "  Platform: test", "  Today's date: today", "</env>"]
+        doc = dict(model=model, stream=True, max_tokens=128, stream_options={"include_usage": True},
+                   messages=[dict(role="system", content="\n".join(metadata)), dict(role="user", content=tasks[0])])
+        self.assertEqual(n.coder_trials.task_id(doc, tasks, 128, model=model), 0)
+        with self.assertRaises(ValueError):
+            n.coder_trials.task_id(doc, tasks, 128)
+        doc["messages"][0]["content"] = doc["messages"][0]["content"].replace(model, n.MODEL)
+        with self.assertRaises(ValueError):
+            n.coder_trials.task_id(doc, tasks, 128, model=model)
+
+    def test_warmup_uses_selected_model(self):
+        for selected in (True, False):
+            with patch.object(n, "forward", return_value=(None, None, {"placement": "local"})) as forward:
+                n.warmup(1, True, qwen35=selected)
+            self.assertEqual(forward.call_count, 6)
+            for request in forward.call_args_list:
+                self.assertEqual(request.kwargs, {"qwen35": selected})
+
+    def test_shared_server_routes_three_concurrent_child_groups(self):
+        for cli, flags, expected_caps in [(n, [], n.CAPS), (challenge, ["--qwen35", "--transfer"], (512,) * 3)]:
+            model = n.coder_model(cli is challenge)
+            observed, output = [], io.StringIO()
+            simultaneous = threading.Barrier(12, timeout=4)
+
+            def forward(port, local, prompt, cap, **kwargs):
+                observed.append((local, cap, prompt, n.coder_model(kwargs.get("qwen35"))))
+                index = simultaneous.wait()
+                row = receipt(index)
+                raw = n.coder_trials.events(row, index).replace(n.MODEL.encode(), model.encode())
+                return raw, row, dict(placement="local" if local else "remote", queue_ms=0, run_ms=1)
+
+            def isolated(port, **kwargs):
+                return contextlib.nullcontext((port, ""))
+
+            with self.subTest(model=model), \
+                    patch.object(n.quality_trials, "resolve_image", return_value=("fake", "")), \
+                    patch.object(n.parallel, "isolated", side_effect=isolated) as launch, \
+                    patch.object(n.parallel, "run", side_effect=fake_run), \
+                    patch.object(n, "forward", side_effect=forward), \
+                    patch.object(n.quality_trials, "check", return_value=("pass", True, 7)), \
+                    contextlib.redirect_stdout(output):
+                cli.main(["--shared-server", "--local-port", "1", "--cluster-port", "1", "--single-order", *flags])
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["shared_server"])
+            self.assertEqual(report["model"], model)
+            self.assertEqual(launch.call_count, 2)
+            self.assertTrue(all(call.kwargs["shared"] for call in launch.call_args_list))
+            for local, side in ((True, "local"), (False, "cluster")):
+                rows = [(cap, p, m) for home, cap, p, m in observed if home == local]
+                self.assertEqual(len(set(rows)), 12)
+                self.assertCountEqual([cap for cap, _, m in rows if m == model], list(expected_caps) * 4)
+                self.assertEqual(report["summary"][side]["cases"], 84)
+            self.assertNotIn("ses_", output.getvalue())
+            self.assertNotIn("private answer", output.getvalue())
+
+    def test_shared_server_rejects_ambiguous_routes_and_reused_sessions(self):
+        same = n.Relay(1, True, 512)
+        with patch.object(n.parallel, "isolated") as launch:
+            for other in (n.Relay(1, True, 512), n.Relay(1, False, 256), n.Relay(1, True, 128, qwen35=True)):
+                with self.assertRaises(n.TrialError):
+                    n.measure_wave({"first": same, "other": other}, shared=True)
+            launch.assert_not_called()
+        repeated = dict(parent_id="ses_parent", results=[dict(session_id=f"ses_child{i}") for i in range(4)])
+        with patch.object(n.parallel, "isolated", return_value=contextlib.nullcontext((1, ""))), \
+                patch.object(n.parallel, "run", return_value=repeated), \
+                self.assertRaisesRegex(n.TrialError, "distinct"):
+            n.measure(1, True, n.CAPS, shared=True)
+
     def test_native_client_passes_through_all_three_budgets(self):
+        for flag, model in [(["--qwen35"], "worker-qwen3.5-9b-q4-k-m"), ([], n.MODEL)]:
+            with self.subTest(model=model):
+                self.run_budgets(flag, model)
+
+    def run_budgets(self, flag, model):
         requests, output = [], io.StringIO()
         with bridge(requests) as port, patch.object(n.quality_trials, "resolve_image", return_value=("fake", "")), \
                 patch.object(n.parallel, "isolated", side_effect=lambda p, **kw: contextlib.nullcontext((p, ""))), \
                 patch.object(n.parallel, "run", side_effect=fake_run), \
                 patch.object(n.quality_trials, "check", return_value=("pass", True, 7)), \
                 contextlib.redirect_stdout(output):
-            n.main(["--local-port", str(port), "--cluster-port", str(port), "--single-order"])
-        self.assertCountEqual(requests, [(local, cap, i, n.parallel.Q4_INSTRUCTION)
+            n.main(["--local-port", str(port), "--cluster-port", str(port), "--single-order", *flag])
+        self.assertCountEqual(requests, [(local, cap, i, n.parallel.Q4_INSTRUCTION, model)
                                          for cap in n.CAPS for i in range(4) for local in ("1", None)])
         report = json.loads(output.getvalue())
+        self.assertEqual(report["model"], model)
         self.assertNotIn("private answer", output.getvalue())
         self.assertNotIn("Write one Python", output.getvalue())
         self.assertEqual(report["summary"]["local"]["tasks"], 12)
@@ -185,6 +275,20 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(summary[side]["solved_at_least_384_tokens"], 2)
             self.assertEqual(summary["by_budget"][512][side]["solved_at_least_384_tokens"], 2)
             self.assertEqual(summary["by_budget"][256][side]["solved_at_least_384_tokens"], 0)
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_finish_gap_keeps_direction_and_requires_every_timing(self, _):
+        timed = sides(2100)
+        a = n.score_pair(1, "local", timed, n.CAPS, "fake")
+        self.assertEqual(a["last_local_minus_remote_ms"], 2)
+        timed["cluster"][1][512][0].update(run_ms=27, end_ms=539)
+        b = n.score_pair(1, "cluster", timed, n.CAPS, "fake")
+        self.assertEqual(b["last_local_minus_remote_ms"], -4)
+        self.assertEqual(n.summarize([a, b], n.CAPS)["median_finish_gap_ms"], 3)
+        timed["cluster"][1][512][0].update(run_ms=90)
+        c = n.score_pair(2, "cluster", timed, n.CAPS, "fake")
+        self.assertIsNone(c["last_local_minus_remote_ms"])
+        self.assertIsNone(n.summarize([a, b, c], n.CAPS)["median_finish_gap_ms"])
 
     @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
     def test_eighty_rejects_impossible_timings_even_with_valid_overlaps(self, _):

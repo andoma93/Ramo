@@ -339,6 +339,7 @@ struct OpenCodeStatus: Decodable, Equatable {
     let status: String
     var coder: Bool?
     var coderPeers: Int?
+    var coderModel: String?
 }
 
 struct ClusterGeneration: Decodable, Equatable {

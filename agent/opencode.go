@@ -20,6 +20,7 @@ const openCodeAddr = "127.0.0.1:19427"
 type openCodeView struct {
 	Coder      *bool  `json:"coder,omitempty"`
 	CoderPeers int    `json:"coderPeers,omitempty"`
+	CoderModel string `json:"coderModel,omitempty"`
 	Enabled    bool   `json:"enabled"`
 	Active     bool   `json:"active"`
 	Status     string `json:"status"`
@@ -40,6 +41,7 @@ func (a *agent) openCodeViewLocked() *openCodeView {
 	if a.coder != nil && !a.coder.provider {
 		enabled := a.coder.permitted("")
 		v.Coder = &enabled
+		v.CoderModel = coderModel
 		if enabled && v.Active {
 			v.CoderPeers = len(a.coderTargetsLocked(time.Now()))
 		}

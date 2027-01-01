@@ -4,6 +4,13 @@ set -eu
 umask 077
 root="$HOME/.ramo-coder"
 model=qwen2.5-coder-7b-instruct-q4_k_m.gguf
+digest=509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c
+if [ "${1:-}" = --qwen35 ]; then
+  shift
+  model=qwen3.5-9b-q4_k_m.gguf
+  digest=03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
+fi
+[ "$#" -le 1 ] || { echo 'Usage: prepare-coder.sh [--qwen35] [archive]' >&2; exit 1; }
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
     arch=macos-arm64
@@ -19,7 +26,7 @@ test -d "$root" && test ! -L "$root" && test -f "$root/$model" && test ! -L "$ro
   echo "Place the official $model file in ~/.ramo-coder first." >&2; exit 1;
 }
 cd "$root"
-printf '%s  %s\n' 509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c "$model" | checksum
+printf '%s  %s\n' "$digest" "$model" | checksum
 test ! -e b13837 && test ! -L b13837 || { echo 'Runtime folder already exists. No changes made.' >&2; exit 1; }
 stage=$(mktemp -d .runtime.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT

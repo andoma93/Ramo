@@ -38,12 +38,12 @@ func (p clusterAdvert) valid() bool {
 
 // The long profile is additive and requires the original Q4 transport.
 func (device *clusterRoute) readAgentCapabilities(answer packet) {
-	device.coder = answer.Caller == coderCapability || answer.Caller == coderFourCapability
+	device.coder = answer.Caller != "" && (answer.Caller == coderCapability || answer.Caller == coderFourCapability)
 	device.coderSlots = 0
 	if device.coder {
 		device.coderSlots = 2
 	}
-	if answer.Caller == coderFourCapability {
+	if device.coder && answer.Caller == coderFourCapability {
 		device.coderSlots = 4
 	}
 	device.agents = answer.Id == agentCapability

@@ -1,10 +1,35 @@
 # Qwen Coder in Ramo for OpenCode
 
-Run independent coding conversations on an Apple silicon Mac and a trusted Linux AMD computer. Select **ramo-coder** for one conversation or start several children together. Ramo places whole requests on available GPUs. Each computer needs the same weights. A single answer runs on one GPU.
+Run independent coding conversations on an Apple silicon Mac and a trusted Linux AMD computer. Choose **ramo-coder** for 7B or **ramo-qwen35** for 9B and start one or several conversations. Ramo places whole requests on available GPUs. Each computer needs the same weights. A single answer runs on one GPU.
 
 This is a **source preview**. Use matching [Mac](../../macOS/build.sh) and [Linux](../../desktop/README.md#run-from-source) builds. The 0.39.0 downloads predate this feature. The default OpenCode agent and existing DeepSeek permissions stay unchanged.
 
-## Prepare each computer
+[See the M5 and Radeon RX 580 results](#qwen35-9b-on-the-m5-and-radeon-rx-580) for throughput, accuracy and limits.
+
+## Use Qwen3.5 9B
+
+This optional profile runs **one selected checkpoint per process**. Start both endpoints with the same profile. A 7B permission cannot enable the 9B model. Neither selection changes the default OpenCode agent.
+
+1. On each computer create `~/.ramo-coder` with private permissions under the account running Ramo. Download the [pinned Unsloth Q4_K_M file](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/tree/3885219b6810b007914f3a7950a8d1b469d598a5) there as `qwen3.5-9b-q4_k_m.gguf`. Allow 5.30 GiB per computer for the model. The exact length is 5,680,522,464 bytes and the SHA-256 digest is `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`. The runtime refuses incomplete or mismatched files.
+2. If b13837 is already installed for 7B, keep it. Otherwise run `sh integrations/opencode/prepare-coder.sh --qwen35` from the repository root. The optional second argument is a local runtime archive.
+3. Set `RAMO_CODER_MODEL=qwen3.5-9b` in the environment that starts each Ramo process. For a service use its service environment. For a Mac source build quit the running app and launch `RAMO_CODER_MODEL=qwen3.5-9b dist/Ramo.app/Contents/MacOS/Ramo` from the repository root. Unset the variable and restart for 7B. Unknown profiles disable the worker.
+4. On the Mac enable OpenCode and **Qwen3.5 9B**. On Linux follow [Add a Linux provider](#add-a-linux-provider) using `access-qwen35` instead of `access` as the destination of the permission file. Remove that specific file to revoke. The Mac needs 5,760 MiB after reserve and applicable risk limits for a cold launch and a recommended Metal working set of at least 7 GiB. Reusing a live 9B worker with four preallocated slots requires at least 512 MiB above the host reserve. A replacement must pass the full cold-start check again. While the process is running the Mac checks memory every 200 ms. Pressure or less than 385 MiB of headroom above the host reserve stops this worker. Linux requires 6.75 GiB of available VRAM for two slots or 7.25 GiB for four. The worker checks offload before sending the first conversation.
+5. Choose **ramo-qwen35** in the [OpenCode profile](opencode.json) or use `parallel.py --isolated --qwen35`. The profile ID is `worker-qwen3.5-9b-q4-k-m`. The worker disables thinking in the model template, with the same 1,536 input and 512 reply token limits as the 7B profile. The optional n-gram setting has no effect on 9B.
+
+A first-turn Python implementation request that explicitly requires code only and excludes imports gets concise guidance on the 9B profile at limits of 128 tokens or higher. Other requests and follow-up turns use the existing guidance. Both computers apply the same instruction. The original conversation, grading rules and output ceiling stay unchanged.
+
+Run each comparison with both sides pointing to the **same** local coordinator. The first command measures the mixed workload. The second measures the separate twelve long tasks. Prepare the [local grading image](QUALITY.md#grading-boundary) first.
+
+```sh
+python3 integrations/opencode/native_coder.py --local-port 19427 --cluster-port 19427 \
+  --warmup --cycles 3 --shared-server --qwen35 > mixed-9b.json
+python3 integrations/opencode/coder_challenge.py --local-port 19427 --cluster-port 19427 \
+  --warmup --cycles 3 --shared-server --qwen35 --transfer > long-9b.json
+```
+
+Use `--shared-server` to run a single isolated OpenCode process per measured side. Three parent sessions still launch four distinct children each. The process uses local aliases to preserve each output budget and sends the real model ID to Ramo. Both modes verify the full request, token counts, timing and returned text. The JSON records `shared_server`. Omit the option for a separate process per group. Compare like with like.
+
+## Prepare Qwen2.5 Coder 7B
 
 1. Use the account that runs Ramo. Create a private directory with `mkdir -m 700 ~/.ramo-coder` if needed. Save the [official Qwen2.5 Coder 7B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/tree/13fb94bfda8c8cf22497dc57b78f391a9acb426a) there as `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (4.36 GiB). Use a regular file writable only by its owner. Copy it here instead of using a symbolic or hard link.
 2. From the Ramo repository root run `sh integrations/opencode/prepare-coder.sh`. This checks the model and installs the pinned [llama.cpp b13837](https://github.com/ggml-org/llama.cpp/releases/tag/b13837) runtime for macOS arm64 or Linux x86-64. To work offline, pass the absolute path to the matching release archive. The script verifies both SHA-256 digests and refuses to replace an existing runtime directory. The runtime runs as your account, so keep its folder private.
@@ -69,6 +94,16 @@ When both devices have recent measurements, a peer that is over 20% faster can t
 
 Each GPU can keep its model warm for up to three idle minutes. Requests start with fresh contexts. Memory pressure can release the worker earlier. Model files stay on their respective machines. SSH and the earlier Python placement adapter are unnecessary during inference.
 
+### Balancing a burst and avoiding incomplete answers
+
+With recent speed samples, Ramo estimates a finish time for every slot at the start of a burst and after each completion. For busy slots it includes the estimated remaining time. It considers the largest requests first, assigning each to the slot that would finish earliest including work already planned there. This can leave a medium job for a second local wave while a slower GPU starts shorter work now. Only the first job per free slot is dispatched. A waiting job gains priority after two seconds. A late forecast or a wait of 30 seconds returns to the ordinary queue policy. When a job finishes, actual availability determines the next placement. New devices, local controls and aged requests keep the normal queue policy.
+
+Ramo keeps recent counts of incomplete responses separately by device and reply budget. With at least eight results at the same limit on each device, similar average input lengths and a truncation gap of at least 40 percentage points, it raises the cost of the less reliable route by up to 50%. Stale samples, restarts and cluster changes invalidate this history. A complete answer may still be wrong. Ramo never runs model-generated tests in the inference process.
+
+For optional correctness calibration, start the coordinator with `RAMO_CODER_QUALITY` set to the absolute path of a local paired JSON report and `RAMO_CODER_QUALITY_PEER` set to the **public fingerprint** of the single provider used for the entire report. Reports omit identity, so only use one for which you know that association. The file must be regular, at most 1 MiB and writable only by its owner. The coordinator reads it once at startup. No grades come from providers.
+
+The report must match the selected model, have both orders in at least three cycles, valid concurrent timings and no review. A preference requires four distinct remote tasks in both orders at the same limit, at least three consistent wins and no opposite wins. Repeats cannot invent extra tasks. An accepted preference takes precedence over observed truncation for that budget while that provider is the only one available. Remove both environment variables and restart to clear it. Neither source of quality information changes the reply limit or the timings reported by the benchmark.
+
 ## Measure correct answers per minute
 
 Use the [isolated evaluator](QUALITY.md#grading-boundary) with a locally prepared Docker image. Run on idle machines on power. Use the same Ramo bridge twice to keep the runtime, GPU settings and model identical on the Mac.
@@ -81,6 +116,8 @@ python3 integrations/opencode/native_coder.py --local-port 19427 \
 The local control explicitly forbids peer work. A loopback observer matches each result to a real OpenCode child session and records placement and timing. Three parents launch four children each, with 128, 256 and 512 reply token budgets available concurrently. Time includes parent and child creation, queueing, network and the last answer. Model preparation, optional warm-up, starting OpenCode and offline grading are separate. The JSON omits prompts, generated code and device identifiers.
 
 Each task must meet all seven [checks](quality_cases.py), finish within budget, and follow the requested format and documentation rules. Divide total solved tasks by total elapsed minutes for each configuration. The `stable_over_80_percent` check requires all three budgets, both orders in at least three cycles, a gain strictly above 80% in every pair and overall, four overlapping Mac control runs, overlapping local and remote work, complete timing receipts, matched input token counts and no task-level quality regression. The previous 60% check remains available. The twelve [public tasks](quality_workloads.json) repeat across cycles. A budget is a ceiling. The report counts correct answers actually reaching 128, 256 and 384 tokens. When enough history exists, `estimate_ms` is the predicted run time before dispatch, excluding queue time.
+
+In a verified, overlapping cluster run without review, `last_local_minus_remote_ms` is the difference between the last local and remote response arrival times at the coordinator. A positive value means the Mac finished later. The summary reports the median absolute difference in `median_finish_gap_ms` only when every pair has this measurement. This includes transport time and does not establish how long either GPU was idle.
 
 For separate quality checks, run two additional groups of four programming tasks. Each group runs alongside four unscored requests. The report distinguishes assignments for the two groups. Only use the main mixed run for the speed comparison.
 
@@ -172,6 +209,46 @@ python3 integrations/opencode/coder_mlx.py --model "$SNAPSHOT" --image "$IMAGE" 
 ```
 
 This general-purpose model runs three batches of four. It uses the public long tasks and the original eight additional exercises. Append `--transfer` to evaluate the four independent exercises as a separate fourth group. The `new_tasks` summary always covers the same original eight. The `summary` field includes every selected group. Timing covers generation only. Native OpenCode uses a different runtime, tokenizer and instruction selection, including an extra hint for some sorting requests. Compare the number of correct answers and the effect of instructions within each configuration. Use the paired OpenCode runs for cluster speed.
+
+## Qwen3.5 9B on the M5 and Radeon RX 580
+
+These measurements used OpenCode 1.18.35, llama.cpp b13837, a 24 GiB Apple M5, an 8 GiB RX 580 and the same temporary Ramo coordinator on both sides. Each device held a full verified checkpoint. The 9B workers confirmed 33 of 33 layers on the GPU. Each comparison used separate temporary trust and model approvals, a selected LAN route and one isolated OpenCode process per measured side (`--shared-server`). No stored grades or peer review were used. All timings below are for warm workers.
+
+### Twelve concurrent tasks with mixed output budgets
+
+Each row aggregates six pairs, three cycles in both orders. Each side ran the same twelve Python tasks six times. The control explicitly restricted work to the M5. Ramo recorded four concurrent requests in the control and eight across the cluster in each pair.
+
+| Profile | M5 correct/min | Cluster correct/min | Gain | Range by pair | Solved on each side | Median finish gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 Coder 7B | 10.58 | 17.02 | +60.90% | +56.94% to +64.18% | 36/72 | 2.14 s |
+| Qwen3.5 9B | 11.89 | 19.95 | +67.84% | +62.32% to +75.53% | 48/72 | 0.54 s |
+
+Neither profile met the strict 80% target. The Radeon handled 47 of 72 requests in the 9B cluster. All six 9B pairs preserved task quality relative to the same model on the Mac. The two sides passed 372 and 396 of 504 checks respectively. The 7B profile used the optional Mac n-gram setting. The 9B profile used its own chat template and concise guidance for eligible requests. The 7B repeat ran during the 9B download. Differences between profiles include all these factors. The previous 7B run used three separate OpenCode processes and an earlier scheduler, with a median finish gap of 2.74 seconds.
+
+| Output ceiling | 7B cluster solved | 9B cluster solved | 7B cluster checks | 9B cluster checks |
+| --- | ---: | ---: | ---: | ---: |
+| 128 tokens | 18/24 | 24/24 | 144/168 | 168/168 |
+| 256 tokens | 6/24 | 12/24 | 84/168 | 108/168 |
+| 512 tokens | 12/24 | 12/24 | 150/168 | 120/168 |
+
+The mixed-suite improvement came from the two shorter budgets. At 512 the 9B profile solved the same number of tasks but passed fewer checks. No correct mixed-suite answer reached 384 generated tokens on either profile.
+
+### Separate long-task workload
+
+The instruction trial compared ten variants locally before the paired tests. It used the four longest mixed tasks and the eight regression and validation tasks. The selected guidance passed 56 of 84 checks with one cut at the 512-token limit. The earlier guidance passed seven checks with eleven cuts. Only the four transfer problems were held back from this comparison. All tasks, limits and scoring criteria stayed fixed throughout the paired tests.
+
+Each side attempted twelve tasks at 512 tokens in each of six runs. Both solved the same three exercises each time, including one of the four transfer tasks. An earlier 7B pair solved none. The 9B improvement applies to exercises with a high token ceiling. None of the 22 Mac or 24 cluster answers actually reaching 384 tokens passed all requirements.
+
+| 9B placement | Correct/min | Solved | Checks | Cut short | Regression checks | Validation checks | Transfer checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M5 only | 1.98 | 18/72 | 276/504 | 16 | 78/168 | 156/168 | 42/168 |
+| M5 + RX 580 | 2.68 | 18/72 | 262/504 | 14 | 64/168 | 156/168 | 42/168 |
+
+Correct answers per minute rose by 35.90%. Five of six pairs lost checks on one or more exercises. The median finish gap was 17.47 seconds. The slower side was the Mac when the PC took four tasks and the PC when it took six. Placement, simultaneous decoding and backend can affect the output. Some losses occurred even on Mac-produced answers. A device preference based on raw count of completed responses would miss these differences.
+
+An additional single pair used `--review` on the cluster. It replaced three drafts. Both sides solved 3/12 and passed 45/84 checks, taking 97.03 seconds on the Mac and 73.66 seconds on the cluster. This separate trial does not establish a quality benefit and is excluded from the six pairs.
+
+In the mixed suite the remaining gap is much smaller. At equal solved counts, exceeding 80% in aggregate requires less than 22.44 seconds per batch on average, compared with 24.06 measured. Even subtracting the entire final response gap from each cluster run would imply only +73.16% for this sample. That calculation holds everything else constant and is not a measured speedup.
 
 ## Results with speculative decoding and peer review
 

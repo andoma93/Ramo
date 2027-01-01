@@ -57,7 +57,8 @@ class ParallelTests(unittest.TestCase):
         self.assertNotEqual(password, "stale")
         self.assertNotIn(password, " ".join(cmd))
         self.assertNotIn(password, output.getvalue())
-        run.assert_called_once_with(4141, ["One", "Two"], password=password, mixed_q4=False, q4=False, qwen_coder=False)
+        run.assert_called_once_with(4141, ["One", "Two"], password=password,
+                                    mixed_q4=False, q4=False, qwen_coder=False, qwen35=False)
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(parallel.check_profile(config), 24)
         self.assertEqual(config["provider"]["ramo"]["options"]["baseURL"], "http://127.0.0.1:19428/v1")
@@ -88,14 +89,15 @@ class ParallelTests(unittest.TestCase):
     def test_long_profile_limits_and_receipts(self):
         for profile, expected, other in [
                 ({"q4": True}, parallel.Q4_MODEL, parallel.QWEN_CODER_MODEL),
-                ({"qwen_coder": True}, parallel.QWEN_CODER_MODEL, parallel.Q4_MODEL)]:
+                ({"qwen_coder": True}, parallel.QWEN_CODER_MODEL, parallel.Q4_MODEL),
+                ({"qwen35": True}, parallel.QWEN35_MODEL, parallel.QWEN_CODER_MODEL)]:
             for cap in (None, 1, 128, 256, 512):
                 with self.subTest(profile=profile, cap=cap), patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
                         patch.object(parallel.subprocess, "Popen") as launch, \
                         patch.object(parallel, "server_port", return_value=4141):
                     with parallel.isolated(max_tokens=cap, **profile):
                         config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
-                    context, budget = (2048, 1536) if profile.get("qwen_coder") else (1024, 448)
+                    context, budget = (1024, 448) if profile.get("q4") else (2048, 1536)
                     limit = cap or 128
                     self.assertEqual(parallel.check_profile(config, **profile), limit)
                     self.assertEqual(config["agent"]["ramo-worker"]["prompt"], "Complete the task in full.")
@@ -126,6 +128,38 @@ class ParallelTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             parallel.check_profile(config, **profile)
 
+    def test_shared_model_aliases_pin_checkpoint_and_budget(self):
+        for profile, model in [({"qwen_coder": True}, parallel.QWEN_CODER_MODEL),
+                               ({"qwen35": True}, parallel.QWEN35_MODEL)]:
+            with patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+                    patch.object(parallel.subprocess, "Popen") as launch, \
+                    patch.object(parallel, "server_port", return_value=4141):
+                with parallel.isolated(shared=True, max_tokens=512, **profile):
+                    config = json.loads(launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+            for cap in (128, 256, 512):
+                alias = parallel.shared_model(model, cap)
+                selected = dict(profile, shared_cap=cap)
+                self.assertEqual(parallel.check_profile(config, **selected), cap)
+                entry = config["provider"]["ramo"]["models"][alias["modelID"]]
+                self.assertEqual(entry["id"], model["modelID"])
+                for key, value in [("id", "other"), ("tool_call", True), ("limit", {"context": 2048, "output": 1})]:
+                    with patch.dict(entry, {key: value}), self.assertRaises(ValueError):
+                        parallel.check_profile(config, **selected)
+                doc = reply("ses_a")
+                doc["info"].update(model)
+                with self.assertRaises(ValueError):
+                    parallel.answer(doc, "ses_a", cap, **selected)
+                doc["info"].update(alias)
+                parent = dict(id="ses_parent", permission=parallel.DENY)
+                child = dict(parent, id="ses_a", parentID=parent["id"])
+                with patch.object(parallel, "request", side_effect=[config, parent, child, doc]) as request:
+                    parallel.run(1, ["A"], **selected)
+                self.assertEqual(request.call_args.args[2]["model"], alias)
+            with self.assertRaises(ValueError):
+                parallel.shared_model(model, 64)
+        with self.assertRaises(ValueError):
+            parallel.shared_model(parallel.Q4_MODEL, 128)
+
     def test_qwen_coder_primary_is_opt_in_and_text_only(self):
         self.assertEqual(parallel.QWEN_CODER_MODEL["modelID"], "worker-qwen2.5-coder-7b-instruct-q4-k-m")
         model = parallel.QWEN_CODER_MODEL["modelID"]
@@ -145,20 +179,40 @@ class ParallelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parallel.check_profile(PROFILE, qwen_coder=True)
 
+    def test_qwen35_profile(self):
+        agent = PROFILE["agent"]["ramo-qwen35"]
+        model = parallel.QWEN35_MODEL["modelID"]
+        self.assertEqual(agent["model"], "ramo/" + model)
+        self.assertEqual(agent["permission"], {"*": "deny"})
+        self.assertEqual(agent["tools"], {"*": False})
+        self.assertEqual(agent["prompt"], parallel.Q4_INSTRUCTION)
+        entry = PROFILE["provider"]["ramo"]["models"][model]
+        self.assertEqual(entry["limit"], {"context": 2048, "output": 512})
+        self.assertFalse(entry["reasoning"] or entry["tool_call"])
+
     def test_qwen_coder_isolated_cli(self):
-        for extra, limit in [([], 512), (["--max-tokens", "200"], 200)]:
-            with self.subTest(limit=limit), patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
+        for flag, extra, limit in [("--qwen35", [], 512), ("--qwen35", ["--max-tokens", "200"], 200),
+                                   ("--qwen-coder", [], 512), ("--qwen-coder", ["--max-tokens", "200"], 200)]:
+            qwen35 = flag == "--qwen35"
+            with self.subTest(flag=flag, limit=limit), \
+                    patch.object(parallel.shutil, "which", return_value="/bin/opencode"), \
                     patch.object(parallel.subprocess, "Popen") as launch, \
                     patch.object(parallel, "server_port", return_value=4141), \
                     patch.object(parallel, "run", return_value={"results": []}) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
-                parallel.main(["--isolated", "--qwen-coder", *extra, "One", "Two"])
+                parallel.main(["--isolated", flag, *extra, "One", "Two"])
                 env = launch.call_args.kwargs["env"]
                 profile = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                self.assertEqual(parallel.check_profile(profile, qwen_coder=True), limit)
+                self.assertEqual(parallel.check_profile(profile, qwen_coder=not qwen35, qwen35=qwen35), limit)
+                with self.assertRaises(ValueError):
+                    parallel.check_profile(profile, qwen_coder=qwen35, qwen35=not qwen35)
+                if qwen35:
+                    entry = profile["provider"]["ramo"]["models"]["worker-qwen3.5-9b-q4-k-m"]
+                    self.assertIn("Qwen3.5 9B", entry["name"])
+                    self.assertFalse(entry["reasoning"])
                 self.assertEqual(profile["provider"]["ramo"]["options"]["baseURL"], "http://127.0.0.1:19427/v1")
                 run.assert_called_once_with(4141, ["One", "Two"], password=env["OPENCODE_SERVER_PASSWORD"],
-                                            mixed_q4=False, q4=False, qwen_coder=True)
+                                            mixed_q4=False, q4=False, qwen_coder=not qwen35, qwen35=qwen35)
 
     def test_long_workloads_and_mismatched_profiles(self):
         tasks = json.loads(Path(__file__).with_name("long_workloads.json").read_text(encoding="utf-8"))
@@ -174,6 +228,8 @@ class ParallelTests(unittest.TestCase):
                 parallel.run(4141, tasks["128"], qwen_coder=True, q4=True)
             with self.assertRaises(ValueError):
                 parallel.run(4141, tasks["128"], qwen_coder=True, mixed_q4=True)
+            with self.assertRaises(ValueError):
+                parallel.run(4141, tasks["128"], qwen_coder=True, qwen35=True)
             req.assert_not_called()
         with patch.object(parallel, "request", return_value=PROFILE) as req:
             with self.assertRaises(ValueError):
@@ -199,7 +255,9 @@ class ParallelTests(unittest.TestCase):
 
     def test_isolated_options_and_default_port(self):
         with patch.object(parallel.subprocess, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()):
-            for args in [["--qwen-coder"], ["--mixed-q4"], ["--q4"], ["--isolated", "--q4", "--mixed-q4"],
+            for args in [["--qwen35"], ["--isolated", "--qwen35", "--qwen-coder"],
+                         ["--isolated", "--qwen35", "--max-tokens", "513"], ["--qwen-coder"],
+                         ["--mixed-q4"], ["--q4"], ["--isolated", "--q4", "--mixed-q4"],
                          ["--isolated", "--qwen-coder", "--mixed-q4"], ["--isolated", "--qwen-coder", "--q4"],
                          ["--isolated", "--qwen-coder", "--max-tokens", "0"],
                          ["--isolated", "--qwen-coder", "--max-tokens", "513"],

@@ -18,11 +18,9 @@ import (
 // Only a peer advertising this exact profile can receive text. No endpoints,
 // model paths, sampling options or tools travel with a request.
 const (
-	coderCapability     = "qwen-coder-v1"
-	coderFourCapability = "qwen-coder-4-v1"
-	coderTimeout        = 5 * time.Minute
-	coderInputFrame     = 16 << 10
-	coderReplyFrame     = 100 << 10 // Up to six JSON bytes per UTF-8 byte.
+	coderTimeout    = 5 * time.Minute
+	coderInputFrame = 16 << 10
+	coderReplyFrame = 100 << 10 // Up to six JSON bytes per UTF-8 byte.
 )
 
 type coderSubmission struct {
