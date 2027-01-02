@@ -10,7 +10,8 @@ import (
 type coderForecast struct {
 	group string
 	rates map[string]coderRate
-	fill  [3]float64 // fraction of reply budget normally used
+	fill  [3]float64    // fraction of reply budget normally used
+	last  coderDelivery // one completed burst, independent of warm token rates
 }
 
 type coderRate struct {
@@ -89,6 +90,10 @@ func (f *coderForecast) refresh(group string, peers []clusterRoute, now time.Tim
 	if f.group != group {
 		*f = coderForecast{group: group}
 		return
+	}
+	if d := &f.last; d.count != 0 && (now.Sub(d.end()) >= coderDeliveryHorizon ||
+		!slices.ContainsFunc(peers, d.samePeer)) {
+		f.last = coderDelivery{}
 	}
 	for pin, r := range f.rates {
 		if now.Sub(r.seen) > 3*time.Minute || pin != "" && !slices.ContainsFunc(peers, func(p clusterRoute) bool {

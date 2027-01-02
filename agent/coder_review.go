@@ -106,7 +106,8 @@ func (c *coderCall) reviewLane(ctx context.Context) (clusterRoute, bool) {
 		n := a.coder
 		if len(n.queue) == 0 {
 			for _, p := range peers {
-				if n.occupied[p.pin] < p.coderSlots {
+				// Extra adaptive slots are reserved for comparable first passes.
+				if n.occupied[p.pin] < min(p.coderSlots, 4) {
 					c.pin = p.pin
 					n.occupied[p.pin]++
 					a.team.reserved[p.pin] = time.Time{}

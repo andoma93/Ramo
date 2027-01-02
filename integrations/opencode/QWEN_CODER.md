@@ -16,7 +16,17 @@ This optional profile runs **one selected checkpoint per process**. Start both e
 4. On the Mac enable OpenCode and **Qwen3.5 9B**. On Linux follow [Add a Linux provider](#add-a-linux-provider) using `access-qwen35` instead of `access` as the destination of the permission file. Remove that specific file to revoke. The Mac needs 5,760 MiB after reserve and applicable risk limits for a cold launch and a recommended Metal working set of at least 7 GiB. Reusing a live 9B worker with four preallocated slots requires at least 512 MiB above the host reserve. A replacement must pass the full cold-start check again. While the process is running the Mac checks memory every 200 ms. Pressure or less than 385 MiB of headroom above the host reserve stops this worker. Linux requires 6.75 GiB of available VRAM for two slots or 7.25 GiB for four. The worker checks offload before sending the first conversation.
 5. Choose **ramo-qwen35** in the [OpenCode profile](opencode.json) or use `parallel.py --isolated --qwen35`. The profile ID is `worker-qwen3.5-9b-q4-k-m`. The worker disables thinking in the model template, with the same 1,536 input and 512 reply token limits as the 7B profile. The optional n-gram setting has no effect on 9B.
 
-A first-turn Python implementation request that explicitly requires code only and excludes imports gets concise guidance on the 9B profile at limits of 128 tokens or higher. Other requests and follow-up turns use the existing guidance. Both computers apply the same instruction. The original conversation, grading rules and output ceiling stay unchanged.
+A first-turn Python implementation request that explicitly requires code only and excludes imports gets concise guidance on the 9B profile at limits of 128 tokens or higher. For a single function, limits from 129 through 256 tokens favor compact loops and explicit handling of invalid input. Limits of at least 384 tokens add a reminder to verify the result against the specification. Other requests and follow-up turns use the existing guidance. Both computers apply the same instruction. The original conversation, grading rules and output ceiling stay unchanged.
+
+### Experimental Linux parallelism
+
+For the optional 9B profile, set `RAMO_CODER_PARALLEL=6` on the **Linux provider** before starting Ramo. Restart without it to restore the usual configuration. Keep the 7B settings unchanged. Six contexts need at least 7,936 MiB of free VRAM at startup. The provider chooses four if at least 7,424 MiB are available and otherwise selects two, which still require 6,912 MiB to start. Existing memory, model and access checks apply. The provider allocates the selected context count even when the coordinator sends fewer jobs.
+
+A coordinator uses the extra slots only with one eligible provider, a ready Mac and more than ten simultaneous jobs. They must have equal reply limits of at least 384 tokens and similar input sizes. Mixed workloads, smaller batches and optional reviews keep the usual four-slot ceiling. These are independent conversations with full weights on each device. A single answer does not span both GPUs.
+
+An unexpected Linux inference process exit makes that provider unavailable for five minutes. Its next cold start requires fresh capacity and GPU placement checks. It then uses at most two slots until the agent restarts. A planned eviction, idle timeout or user cancellation does not trigger the pause. The pause applies to this worker only. It cannot detect every GPU fault or prevent the driver from resetting a device. See the [pilot results](#9b-scheduling-and-quality-pilot) before enabling the experimental setting.
+
+### Compare the two configurations
 
 Run each comparison with both sides pointing to the **same** local coordinator. The first command measures the mixed workload. The second measures the separate twelve long tasks. Prepare the [local grading image](QUALITY.md#grading-boundary) first.
 
@@ -86,7 +96,9 @@ The agent accepts text only and has no tools or file access. Keep the formatted 
 
 ## How scheduling works
 
-The coordinator briefly groups new work (55 ms), prioritizes predicted work and promotes waiting requests after two seconds. It considers selected links, available GPU slots, model permissions, memory and active jobs. When all waiting jobs fit on the Mac it avoids starting a second GPU. When the Mac is full or short of memory, a compatible peer can pick up work. In a mixed queue it prefers the Mac for the longest replies when a wide peer can process the next group. Free slots take waiting work without a fixed split. The Mac has four slots. Each Linux provider can offer two or four. A failed reservation can fall back locally before any conversation is submitted. A submitted request is never silently replayed.
+The coordinator briefly groups new work (55 ms), prioritizes predicted work and promotes waiting requests after two seconds. It considers selected links, available GPU slots, model permissions, memory and active jobs. When all waiting jobs fit on the Mac it avoids starting a second GPU. When the Mac is full or short of memory, a compatible peer can pick up work. In a mixed queue it prefers the Mac for the longest replies when a wide peer can process the next group. Free slots take waiting work without a fixed split. The Mac has four slots. Each Linux provider normally offers two or four. The [optional 9B mode](#experimental-linux-parallelism) can offer six. A failed reservation can fall back locally before any conversation is submitted. A submitted request is never silently replayed.
+
+When a comparable long batch exceeds the combined slot count, the coordinator also measures how long each device took to return all its assignments. It remembers one completed batch for up to four minutes. It blends the time per completed job with the current estimate only when the group, provider session, slot count, batch size and limit still match. Cancelled or rerouted work cannot replace this sample. On a refill the coordinator can briefly wait for the other device to free a slot. The wait is capped at five seconds per batch. Shorter or mixed batches keep the ordinary scheduler.
 
 The coordinator estimates work from input size and the fraction of the output budget typically used in three bands (up to 128, up to 256 and above 256). It uses the running cost per token after three eligible completions on a device. Short probes, invalid replies and stale device rates do not count. A change of active cluster resets this history. The estimator stores aggregate costs in memory without prompts, prompt fingerprints or task names. Estimates never shorten a reply limit.
 
@@ -295,3 +307,27 @@ Neither pair has a defined relative gain in correct answers. The first pair fini
 The existing Qwen3 4B Instruct 2507 four-bit snapshot was tested with MLX-LM 0.32.2. Standard instructions solved 0/8, passed 4/56 checks and truncated six replies. Concise instructions solved 1/8, passed 17/56 checks and truncated two replies. The one correct answer used 384 tokens. Qwen2.5 Coder passed more individual checks on those eight tasks but did not solve a whole task.
 
 On the four independent exercises, concise instructions solved 1/4 and passed 12/28 checks. The same 408-token solution to the ranking problem passed in the original, reversed and half-rotated batch orders. Standard instructions passed 0/28 in both original and reversed order. These are repeated measurements on four problems. In total the concise configuration solved 2/12 distinct additional tasks and passed 29/84 checks, compared with 0/12 and 30/84 in the native run. This warrants a larger comparison before changing the model or the default instructions.
+
+### 9B scheduling and quality pilot
+
+These results come from local inference tests and one OpenCode fallback session. The last completed paired results remain **+67.84% mixed** and **+35.90% long** with the preceding code. The current pilot cannot establish a gain over the M5 alone.
+
+The instruction tests used four simultaneous functions at a time. At 256 tokens both GPUs moved from 2/4 solved to 4/4. Both repeated 4/4 in reverse order. The 512-token set for this pilot combines four public exercises from the mixed suite with the regression and validation groups. It excludes the transfer group. The public exercises informed the instructions, so these results measure fit to that set.
+
+| Native pilot | Solved | Checks | Cut short | Solved among replies ≥384 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| M5, previous instructions | 4/12 | 56/84 | 1 | 0/2 |
+| M5, new instructions | 5/12 | 62/84 | 0 | 1/2 |
+| RX 580, new instructions | 4/12 | 56/84 | 0 | 0/1 |
+
+The reverse-order long repeat on the M5 stopped before yielding a complete group. The ordinary runtime settings stayed in place. Across eight short and medium requests, changes to sampling, KV layout, attention, CPU threads and n-gram speculation produced the same answers as the reference on each device. None beat the fastest reference time on that device.
+
+For six simultaneous long tasks, four Linux contexts took 51.55, 50.12 and 62.62 seconds. Six took 48.83, 51.70 and 50.28 seconds with identical answers. Four were faster in both eight-request mixed trials. Six contexts remain experimental. The real scheduler still needs a paired test of its refill choices.
+
+When the Mac lacked cold-start headroom, all 24 OpenCode requests went to the RX 580. The provider had six contexts allocated and the coordinator dispatched at most four requests at a time. The mixed wave solved 5/12 in 72.79 seconds. The separate long wave including transfer solved 1/12 in 185.19 seconds. Both were warm. These waves used different task combinations and concurrency from the instruction pilot.
+
+The repeat with the default provider configuration failed to establish a route during severe LAN delays. A subsequent standalone twelve-task stress test at four contexts triggered an AMD compute timeout during inference. The driver restored the GPU and discarded its VRAM. The six-context phase of that stress test was skipped. The cause remains unresolved. The new provider pause and reduced restart width were added after this incident and tested with simulated worker exits.
+
+Use the JSON fields `at_least_384_tokens` and `by_cluster_placement` for future comparisons. The first includes cut replies in its denominator. The second matches each task to its own Mac control and pools all remote providers. It reports differences in solved tasks and checks, waiting time, prediction errors and which device finished last. Assignment alone cannot establish what caused a regression.
+
+After five minutes a fresh Linux test process loaded all 33 layers on the GPU with two contexts and completed one 16-token smoke request. The test took 8.95 seconds including startup. The kernel recorded no further reset. This checks basic recovery only. Sustained parallel inference on the recovered device remains unverified.

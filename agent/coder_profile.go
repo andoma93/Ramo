@@ -34,6 +34,33 @@ func (p coderProfile) vram(slots int) int64 {
 	return p.vramBaseMiB + int64(slots)*256
 }
 
+// The Linux provider chooses its own context allocation at startup. A peer
+// can use fewer lanes, but can never ask the provider to allocate more.
+func (p coderProfile) providerSlots(extended bool, room func(int64) bool) int {
+	if extended && p.model == coder35Model && room(p.vram(6)) {
+		return 6
+	}
+	if room(p.vram(4)) {
+		return 4
+	}
+	return 2
+}
+
+func (p coderProfile) advertisedSlots(status packet, platform string) int {
+	switch {
+	case p.model == "" || status.Caller == "":
+		return 0
+	case status.Caller == p.two:
+		return 2
+	case status.Caller == p.four:
+		if p.model == coder35Model && platform == "Linux" && status.Adaptive {
+			return 6
+		}
+		return 4
+	}
+	return 0
+}
+
 // A loaded 9B worker already owns all four context slots. Its continuous
 // memory monitor stays active during reuse and stops it at a lower threshold.
 // A second cold start must pass the full policy again under the engine lock.

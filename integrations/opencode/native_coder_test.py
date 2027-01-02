@@ -275,6 +275,34 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(summary[side]["solved_at_least_384_tokens"], 2)
             self.assertEqual(summary["by_budget"][512][side]["solved_at_least_384_tokens"], 2)
             self.assertEqual(summary["by_budget"][256][side]["solved_at_least_384_tokens"], 0)
+            self.assertEqual(summary["at_least_384_tokens"][side],
+                             dict(tasks=3, solved=2, passed=14, cases=21, truncated=1))
+
+    @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
+    def test_quality_and_estimates_follow_original_placement(self, _):
+        timed = sides()
+        tasks = timed["cluster"][1][512]
+        tasks[0].update(estimate_ms=15, finish="length", completion_tokens=512)
+        tasks[1].update(estimate_ms=23)
+        tasks[2].update(estimate_ms=0, finish="length", completion_tokens=512)
+        tasks[3].update(estimate_ms=True)
+        pair = n.score_pair(1, "local", timed, n.CAPS, "fake")
+        summary = n.summarize([pair], n.CAPS)
+        placements = summary["by_cluster_placement"]
+        self.assertEqual(summary["at_least_384_tokens"]["local"]["tasks"], 0)
+        for place in ("local", "remote"):
+            p = placements[place]
+            self.assertEqual((p["tasks"], p["regressions"], p["solved_delta"], p["checks_delta"]), (6, 1, -1, -7))
+            self.assertEqual(p["at_least_384_tokens"], dict(tasks=1, solved=0, passed=0, cases=7, truncated=1))
+            self.assertEqual((p["median_queue_ms"], p["median_run_ms"]), (0, 20))
+        self.assertEqual(placements["remote"]["estimates"], 2)
+        self.assertEqual(placements["remote"]["median_run_minus_estimate_ms"], 1)
+        self.assertEqual(placements["remote"]["median_absolute_error_ms"], 4)
+        self.assertEqual(placements["local"]["estimates"], 0)
+        self.assertIsNone(placements["local"]["median_absolute_error_ms"])
+        self.assertIsNone(placements["local"]["median_run_minus_estimate_ms"])
+        pair["details"]["cluster"][0]["task"] = "different"
+        self.assertIsNone(n.summarize([pair], n.CAPS)["by_cluster_placement"])
 
     @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
     def test_finish_gap_keeps_direction_and_requires_every_timing(self, _):
@@ -285,10 +313,15 @@ class NativeTests(unittest.TestCase):
         b = n.score_pair(1, "cluster", timed, n.CAPS, "fake")
         self.assertEqual(b["last_local_minus_remote_ms"], -4)
         self.assertEqual(n.summarize([a, b], n.CAPS)["median_finish_gap_ms"], 3)
+        placements = n.summarize([a, b], n.CAPS)["by_cluster_placement"]
+        for key, gap in (("local", 2), ("remote", 4)):
+            self.assertEqual(placements[key]["finished_last"], 1)
+            self.assertEqual(placements[key]["median_late_by_ms"], gap)
         timed["cluster"][1][512][0].update(run_ms=90)
         c = n.score_pair(2, "cluster", timed, n.CAPS, "fake")
         self.assertIsNone(c["last_local_minus_remote_ms"])
         self.assertIsNone(n.summarize([a, b, c], n.CAPS)["median_finish_gap_ms"])
+        self.assertIsNone(n.summarize([a, b, c], n.CAPS)["by_cluster_placement"])
 
     @patch.object(n.quality_trials, "check", return_value=("pass", True, 7))
     def test_eighty_rejects_impossible_timings_even_with_valid_overlaps(self, _):

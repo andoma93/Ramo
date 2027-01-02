@@ -38,14 +38,8 @@ func (p clusterAdvert) valid() bool {
 
 // The long profile is additive and requires the original Q4 transport.
 func (device *clusterRoute) readAgentCapabilities(answer packet) {
-	device.coder = answer.Caller != "" && (answer.Caller == coderCapability || answer.Caller == coderFourCapability)
-	device.coderSlots = 0
-	if device.coder {
-		device.coderSlots = 2
-	}
-	if device.coder && answer.Caller == coderFourCapability {
-		device.coderSlots = 4
-	}
+	device.coderSlots = activeCoder.advertisedSlots(answer, device.OS)
+	device.coder = device.coderSlots > 0
 	device.agents = answer.Id == agentCapability
 	device.paired = device.agents && answer.Revision == agentPairCapability
 	device.continuous = device.agents && device.OS == "Linux" && (answer.Revision == continuousCapability || answer.Revision == q4Capability)
@@ -82,8 +76,11 @@ func (a *agent) nodeResponseLocked(p packet, pin string) *packet {
 	// Coder has an independent approval and no large-model bit.
 	if a.coderAvailableLocked(pin) {
 		out.Caller = coderCapability
-		if a.coder.engine.slots == 4 {
+		if width := a.coder.engine.width(); width >= 4 {
 			out.Caller = coderFourCapability
+			// Old requesters still see four lanes. Adaptive on the 9B
+			// status reply offers two additional lanes for long bursts.
+			out.Adaptive = coderModel == coder35Model && width == 6
 		}
 	}
 	if info.Ready != 0 {

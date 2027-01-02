@@ -42,6 +42,8 @@ class ChallengeTests(unittest.TestCase):
         self.assertFalse(challenge.summarize(rows[:-1])["stable_over_80_percent"])
         self.assertEqual(summary["local"]["solved_at_least_256_tokens"], 36)
         self.assertEqual(summary["cluster"]["solved_at_least_384_tokens"], 12)
+        self.assertEqual(summary["at_least_384_tokens"]["cluster"]["tasks"], 12)
+        self.assertIsNone(summary["by_cluster_placement"])  # Peer review can replace a local draft.
         self.assertEqual(summary["by_group"]["regression"]["local"]["tasks"], 24)
         self.assertEqual(summary["cluster"]["review_tokens"], 72)
         self.assertEqual(summary["cluster"]["reviews_kept"], 24)

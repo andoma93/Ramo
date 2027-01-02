@@ -33,16 +33,31 @@ func coderGenerationTurns(turns []openCodeTurn, limit int) []openCodeTurn {
 // Only add the code-only instruction when the user requested that format
 // and explicitly ruled out imports. Never rewrite a follow-up conversation.
 const coder35Python = "Write a correct and concise Python solution. Follow the requested return types and ordering exactly. Use exactly one short one-line docstring with complexity if requested. No other comments, examples, imports or explanation. Return only code."
+const coder35CompactFunction = "Write correct, compact Python. Treat the specification literally, especially invalid inputs, updates and tie-breaking. Use explicit loops and familiar built-ins. Where requested include a single-line docstring with the algorithm and time complexity. Return the function only. No imports, tests or comments."
+const coder35LongFunction = "Write a correct and concise Python solution. Follow the requested return types and ordering exactly. Verify each step, including ties, invalid inputs and repeated values. Use exactly one short one-line docstring with complexity if requested. No other comments, examples, imports or explanation. Return only code."
 
 var coderOnlyCode = regexp.MustCompile(`(?i)\b((only (output |return |write )?|(output|return|write) (only |just ))(the )?(python )?(function|code)|(function|code) only)\b`)
 var coderNoImports = regexp.MustCompile(`(?i)\b(no|without) (any )?imports\b`)
+var coderSingleFunction = regexp.MustCompile(`(?i)\b(?:a|one|single|the) (?:python(?:3)? )?function\b`)
+
+func coder35Guidance(request string, limit int) string {
+	if coderSingleFunction.MatchString(request) {
+		if limit >= 384 {
+			return coder35LongFunction
+		}
+		if coderBand(limit) == 1 {
+			return coder35CompactFunction
+		}
+	}
+	return coder35Python
+}
 
 func coderGenerationFor(model string, turns []openCodeTurn, limit int) []openCodeTurn {
 	if model == coder35Model && len(turns) == 2 && limit >= 128 {
 		request := turns[1].Text
 		if coderPython.MatchString(request) && coderImplementation.MatchString(request) &&
 			coderOnlyCode.MatchString(request) && coderNoImports.MatchString(request) {
-			return []openCodeTurn{{"system", coder35Python}, turns[1]}
+			return []openCodeTurn{{"system", coder35Guidance(request, limit)}, turns[1]}
 		}
 	}
 	if limit < 256 || len(turns) < 2 {
@@ -123,9 +138,7 @@ func desktopCoder() *coderNode {
 	root := filepath.Join(home, ".ramo-coder")
 	slots := 4
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		if !coderVRAM(activeCoder.vram(4)) {
-			slots = 2
-		}
+		slots = activeCoder.providerSlots(os.Getenv("RAMO_CODER_PARALLEL") == "6", coderVRAM)
 	} else if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return nil
 	}
@@ -210,7 +223,7 @@ func (a *agent) coderCapacityLocked(incoming bool) bool {
 	}
 	budget := budgetFor(a.hardware.TotalMiB, hardware.AvailableMiB(), false)
 	if incoming {
-		return a.riskCapacityLocked(budget) >= 1024 && (n.engine.warm() || n.occupied[""] > 0 || coderVRAM(activeCoder.vram(n.engine.slots)))
+		return !n.engine.paused() && a.riskCapacityLocked(budget) >= 1024 && (n.engine.warm() || n.occupied[""] > 0 || coderVRAM(activeCoder.vram(n.engine.width())))
 	}
 	if !activeCoder.canReuseMac(budget.MaximumMiB) || metalWorkingSetMiB() < activeCoder.metalMiB {
 		return false
@@ -286,7 +299,7 @@ func (a *agent) evictCoderLocked() {
 // lane must decline while local fallback is still safe.
 func (a *agent) reserveProvidedCoderLocked(scope context.Context, pin, link string) *coderCall {
 	n := a.coder
-	if !a.coderProviderLocked(scope, link, pin) || !a.coderAvailableLocked(pin) || n.occupied[""] >= n.engine.slots {
+	if !a.coderProviderLocked(scope, link, pin) || !a.coderAvailableLocked(pin) || n.occupied[""] >= n.engine.width() {
 		return nil
 	}
 	a.purgeIdleLocked()
@@ -326,7 +339,7 @@ func (c *coderCall) generate(ctx context.Context, turns []openCodeTurn, limit in
 		b := budgetFor(total, hardware.AvailableMiB(), hardware.Pressure())
 		room := b.MaximumMiB * percent / 100
 		if c.link != "" {
-			return room >= 1024 && coderVRAM(activeCoder.vram(engine.slots))
+			return room >= 1024 && coderVRAM(activeCoder.vram(engine.width()))
 		}
 		return room >= activeCoder.macMiB && metalWorkingSetMiB() >= activeCoder.metalMiB
 	})

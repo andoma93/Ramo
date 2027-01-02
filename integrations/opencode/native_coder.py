@@ -386,6 +386,57 @@ def summarize(rows, caps):
     return summarize_pairs(rows, caps, complete=sorted(caps) == sorted(CAPS))
 
 
+def long_answers(tasks):
+    """Include truncated answers in the denominator, even when none passed."""
+    counts = total([x for x in tasks if x["completion_tokens"] >= 384], 0)
+    return {k: counts[k] for k in ("tasks", "solved", "passed", "cases", "truncated")}
+
+
+def placement_diagnostics(rows):
+    """Compare each cluster job with its own local control. Remote jobs
+    are pooled because the reports omit provider identities. A change in
+    score cannot establish which device or scheduling decision caused it.
+    """
+    groups = {"local": [], "remote": []}
+    for row in rows:
+        # A reviewer may have replaced the original answer.
+        if (row.get("last_local_minus_remote_ms") is None or not row["matching_prompt_tokens"]
+                or not row["timing_verified"] or not row["mixed_in_flight"]):
+            return None
+        details = row["details"]
+        if len(details["local"]) != len(details["cluster"]):
+            return None
+        for a, b in zip(details["local"], details["cluster"]):
+            if (a["placement"] != "local" or b["placement"] not in groups or b.get("review")
+                    or not valid_timing(a, row["local"]["elapsed_ms"])
+                    or not valid_timing(b, row["cluster"]["elapsed_ms"])
+                    or any(a.get(k) != b.get(k) for k in ("task", "group", "cap", "prompt_tokens"))):
+                return None
+            groups[b["placement"]].append((a, b))
+    result = {}
+    for place, pairs in groups.items():
+        if not pairs:
+            return None
+        tasks = [b for _, b in pairs]
+        # Forecasts exclude queueing. Missing estimates are not zeroes.
+        errors = [x["run_ms"] - x["estimate_ms"] for x in tasks
+                  if type(x.get("estimate_ms")) is int and x["estimate_ms"] > 0]
+        direction = 1 if place == "local" else -1
+        gaps = (direction * r["last_local_minus_remote_ms"] for r in rows)
+        late = [gap for gap in gaps if gap > 0]
+        result[place] = dict(
+            tasks=len(tasks), at_least_384_tokens=long_answers(tasks),
+            regressions=sum(quality_rates._regressed(a, b, a["cap"]) for a, b in pairs),
+            checks_delta=sum(b["passed"] - a["passed"] for a, b in pairs),
+            solved_delta=sum(b["solved"] - a["solved"] for a, b in pairs),
+            median_run_ms=statistics.median(x["run_ms"] for x in tasks),
+            median_queue_ms=statistics.median(x["queue_ms"] for x in tasks),
+            estimates=len(errors), median_run_minus_estimate_ms=statistics.median(errors) if errors else None,
+            median_absolute_error_ms=statistics.median(map(abs, errors)) if errors else None,
+            finished_last=len(late), median_late_by_ms=round(statistics.median(late), 4) if late else None)
+    return result
+
+
 def summarize_pairs(rows, caps, *, complete):
     if not rows:
         raise TrialError("No complete native comparisons.")
@@ -404,6 +455,9 @@ def summarize_pairs(rows, caps, *, complete):
         {(r["cycle"], r["first"]) for r in rows} == {(c, s) for c in cycles for s in ("local", "cluster")})
     gaps = [abs(r["last_local_minus_remote_ms"]) for r in rows if r.get("last_local_minus_remote_ms") is not None]
     return dict(pairs=len(rows), both_orders_three_cycles=repeated, by_budget=by_budget,
+                at_least_384_tokens={side: long_answers(x for r in rows for x in r["details"][side])
+                                     for side in ("local", "cluster")},
+                by_cluster_placement=placement_diagnostics(rows),
                 median_finish_gap_ms=statistics.median(gaps) if len(gaps) == len(rows) else None,
                 identical_texts=sum(r["identical_texts"] for r in rows),
                 quality_preserved=all(not r["regressions"] for r in rows),

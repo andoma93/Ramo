@@ -2,12 +2,45 @@ package main
 
 import "time"
 
+func validCoderWidth(slots int) bool {
+	return slots == 2 || slots == 4 || slots == 6
+}
+
+// Use the last two lanes only for a comparable long burst. A mixed queue
+// benefits from shorter refills. Keep the advertised width intact in the
+// route cache and in the forecast so local controls do not erase history.
+func (n *coderNode) limitWidths(peers []clusterRoute) {
+	for i, peer := range peers {
+		if peer.coderSlots != 6 {
+			continue
+		}
+		if len(peers) == 1 && len(n.queue) > 0 {
+			d := n.queue[0].delivery
+			if d != nil && !d.invalid && d.samePeer(peer) {
+				continue
+			}
+		}
+		peers[i].coderSlots = 4
+	}
+}
+
 // Compare predicted finishes across all slots at the start of a burst and
 // on each refill. In particular a medium job can finish sooner in a second
 // local wave than in the first wave on a slower peer. A shorter job can
 // then use that peer immediately. Commit only the head of each idle lane.
 func (n *coderNode) firstWave(now time.Time, peers []clusterRoute, local bool) map[*coderCall]clusterRoute {
-	if !local || len(peers) == 0 || len(n.queue)+n.occupied[""] <= 4 {
+	if !local || len(peers) == 0 || len(n.queue) == 0 {
+		return nil
+	}
+	if d := n.queue[0].delivery; len(peers) == 1 && d != nil {
+		if !d.until.IsZero() && !now.Before(d.until) {
+			return nil // resume ordinary scheduling after one bounded wait
+		}
+		if plan := n.balanceDelivery(now, peers[0]); plan != nil {
+			return plan
+		}
+	}
+	if len(n.queue)+n.occupied[""] <= 4 {
 		return nil
 	}
 	type lane struct {
@@ -42,7 +75,7 @@ func (n *coderNode) firstWave(now time.Time, peers []clusterRoute, local bool) m
 		return nil
 	}
 	for _, p := range peers {
-		if p.coderSlots != 2 && p.coderSlots != 4 || !add(p, p.coderSlots) {
+		if !validCoderWidth(p.coderSlots) || !add(p, p.coderSlots) {
 			return nil
 		}
 	}

@@ -333,3 +333,40 @@ func TestCoderInstalledRuntime(t *testing.T) {
 		t.Fatalf("Local GPU inference failed: %v", err)
 	}
 }
+
+func TestCoderUnexpectedProviderExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, r := syntheticCoder(t, nil)
+		r.onFailure = e.pauseProvider
+		e.slots = 4
+		if e.width() != 4 || e.paused() || e.acquireIf(nil) != r {
+			t.Fatal("healthy worker was unavailable")
+		}
+		r.workerExited()
+		e.release(r)
+		if !e.paused() || e.warm() || e.current != nil {
+			t.Fatal("failed worker still advertised")
+		}
+		rechecked := false
+		cold := func() bool { rechecked = true; return false }
+		time.Sleep(coderTimeout - time.Nanosecond)
+		if e.acquireIf(cold) != nil || rechecked {
+			t.Fatal("new work admitted while paused")
+		}
+		time.Sleep(time.Nanosecond)
+		if e.paused() || e.width() != 2 || e.acquireIf(cold) != nil || !rechecked {
+			t.Fatal("resumption bypassed cold policy")
+		}
+	})
+}
+
+func TestCoderPlannedExitKeepsProviderAvailable(t *testing.T) {
+	e, r := syntheticCoder(t, nil)
+	r.onFailure = e.pauseProvider
+	e.slots = 4
+	e.evict()
+	r.workerExited()
+	if e.paused() || e.width() != 4 {
+		t.Fatal("planned eviction penalized the provider")
+	}
+}

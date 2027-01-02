@@ -18,19 +18,26 @@ func TestCoder35CodeOnlyGuidance(t *testing.T) {
 		{"Create a Python function. Only output the function, without imports.", true},
 		{"Write Python code. Return only code and use imports as needed.", false},
 		{"Write a Python function without imports, then explain the edge cases.", false},
+		{"Write two Python functions. Code only, no imports.", false},
 		{"Write a Go function. Only output the code. No imports.", false},
 		{"Explain a Python function. Code only, no imports.", false},
 	} {
 		turns := []openCodeTurn{first, {"user", tc.prompt}}
 		original := slices.Clone(turns)
-		for _, limit := range []int{64, 128, 256, 512} {
+		for _, limit := range []int{64, 128, 129, 256, 257, 383, 384, 512} {
 			old := coderGenerationFor(coder25Model, turns, limit)
 			got := coderGenerationFor(coder35Model, turns, limit)
 			if !slices.Equal(turns, original) || !slices.Equal(got[1:], turns[1:]) {
 				t.Fatal("instruction changed the input")
 			}
 			if tc.match && limit >= 128 {
-				if got[0].Text != coder35Python || got[0].Text == old[0].Text {
+				expected := coder35Python
+				if limit >= 129 && limit <= 256 {
+					expected = coder35CompactFunction
+				} else if limit >= 384 {
+					expected = coder35LongFunction
+				}
+				if got[0].Text != expected || got[0].Text == old[0].Text {
 					t.Fatal("missing model-specific guidance", tc.prompt, limit)
 				}
 			} else if !slices.Equal(got, old) {
@@ -40,6 +47,20 @@ func TestCoder35CodeOnlyGuidance(t *testing.T) {
 		history := []openCodeTurn{first, {"user", "Use comments."}, {"assistant", "OK"}, turns[1]}
 		if !slices.Equal(coderGenerationFor(coder35Model, history, 512), coderGenerationFor(coder25Model, history, 512)) {
 			t.Fatal("lost preceding constraints")
+		}
+	}
+}
+
+func TestCoder35PreservesOtherCodeFormats(t *testing.T) {
+	for _, prompt := range []string{
+		"Write Python code with two functions. Code only, no imports.",
+		"Implement a Python class. Code only, no imports.",
+	} {
+		for _, limit := range []int{128, 256, 512} {
+			original := []openCodeTurn{{"system", coderInstruction}, {"user", prompt}}
+			if coderGenerationFor(coder35Model, original, limit)[0].Text != coder35Python {
+				t.Fatal("instruction requested a single function for another format", prompt)
+			}
 		}
 	}
 }

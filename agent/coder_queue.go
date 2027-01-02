@@ -22,6 +22,7 @@ type coderCall struct {
 	queued      time.Time
 	started     time.Time
 	estimate    time.Duration
+	delivery    *coderDelivery
 	ready       chan clusterRoute
 	reviewWake  chan struct{}
 }
@@ -125,7 +126,9 @@ func (a *agent) launchCoderLocked() {
 		}
 		return b.priority(now) - a.priority(now)
 	})
-	plan := n.firstWave(now, peers, local)
+	n.trackDelivery(now, peers, local)
+	n.limitWidths(peers)
+	plan := a.planCoderWaveLocked(now, peers, local)
 	for i := 0; i < len(n.queue); {
 		c := n.queue[i]
 		if !a.coderAllowedLocked(c) {
@@ -264,10 +267,16 @@ func (c *coderCall) run(turns []openCodeTurn) (coderAnswer, time.Time, error) {
 			if err == nil && a.coderAllowedLocked(c) {
 				now := time.Now()
 				a.coder.forecast.record(now, target.pin, target.peer, c.limit, now.Sub(start), answer)
+				if c.delivery != nil && !c.localOnly && validCoderReply(answer, c.limit) {
+					a.coder.forecast.delivered(now, c.delivery, target)
+				}
 				a.coder.quality.record(now, target.pin, target.peer, c.limit, answer)
 			}
 			retry := err != nil && !submitted && a.coderAllowedLocked(c)
 			if retry {
+				if c.delivery != nil {
+					c.delivery.invalid = true
+				}
 				a.coder.cooldown[target.pin] = time.Now().Add(20 * time.Second)
 			}
 			a.releaseCoderLocked(c)

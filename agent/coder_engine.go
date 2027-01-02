@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -43,6 +44,7 @@ type coderEngine struct {
 	mu            sync.Mutex
 	closed        bool
 	current       *coderRuntime
+	retryAfter    atomic.Pointer[time.Time]
 }
 
 type coderRuntime struct {
@@ -54,12 +56,43 @@ type coderRuntime struct {
 	key         string
 	client      *http.Client
 	// Guarded by the engine lock. A canceled caller never stops a sibling.
-	users int
-	idle  *time.Timer
+	users     int
+	idle      *time.Timer
+	onFailure func()
 }
 
 func newCoderEngine(server, model string, slots int) *coderEngine {
 	return &coderEngine{server: server, model: model, slots: slots}
+}
+
+// An unexpected Linux worker exit can mean the device lost its VRAM.
+// Pause for one full request window before considering a new cold launch.
+// The process waiter must never take e.mu. Eviction joins it under that lock.
+func (e *coderEngine) pauseProvider() {
+	until := time.Now().Add(coderTimeout)
+	e.retryAfter.Store(&until)
+}
+
+func (e *coderEngine) paused() bool {
+	until := e.retryAfter.Load()
+	return until != nil && time.Now().Before(*until)
+}
+
+// Keep a recovered provider at the minimum supported width until the
+// operator restarts the agent. This affects both the status hint and the
+// actual allocation, even for requests sent against a cached wider hint.
+func (e *coderEngine) width() int {
+	if e.retryAfter.Load() != nil {
+		return 2
+	}
+	return e.slots
+}
+
+func (r *coderRuntime) workerExited() {
+	if r.ctx.Err() == nil && r.onFailure != nil {
+		r.onFailure()
+	}
+	r.stop()
 }
 
 func (e *coderEngine) evictLocked() {
@@ -90,21 +123,26 @@ func (e *coderEngine) close() {
 func (e *coderEngine) acquireIf(cold func() bool) *coderRuntime {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || (e.slots != 2 && e.slots != 4) {
+	extended := e.slots == 6 && runtime.GOOS == "linux" && coderModel == coder35Model &&
+		filepath.Base(e.model) == coder35FileName
+	if e.closed || e.paused() || (e.slots != 2 && e.slots != 4 && !extended) {
 		return nil
 	}
 	r := e.current
 	if r == nil || r.ctx.Err() != nil {
 		e.evictLocked()
-		if cold != nil && !cold() {
+		if e.paused() || (cold != nil && !cold()) {
 			return nil
 		}
 		ctx, stop := context.WithCancel(context.Background())
 		r = &coderRuntime{ctx: ctx, stop: stop, ready: make(chan struct{}), done: make(chan struct{})}
+		if runtime.GOOS == "linux" {
+			r.onFailure = e.pauseProvider
+		}
 		e.current = r
-		go r.serve(e.server, e.model, e.slots)
+		go r.serve(e.server, e.model, e.width())
 	}
-	if r.users >= e.slots {
+	if r.users >= e.width() {
 		return nil
 	}
 	if r.idle != nil {
@@ -382,7 +420,7 @@ func (r *coderRuntime) start(ctx context.Context, server, model string, slots in
 		return dir, nil, errCoderRuntime
 	}
 	exit := make(chan struct{})
-	go func() { cmd.Wait(); r.stop(); close(exit) }()
+	go func() { cmd.Wait(); r.workerExited(); close(exit) }()
 	for ctx.Err() == nil {
 		probe, stop := context.WithTimeout(ctx, 2*time.Second)
 		var health struct{ Status string }
